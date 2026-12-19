@@ -1,0 +1,611 @@
+import json
+import asyncio
+import discord
+from discord import ui
+from discord.ext import commands
+from utils import db
+from utils import emojis as E
+from utils.ui import sep, error, success, ACCENT
+from utils.banners import banner
+from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view
+from utils import transcript
+
+PLACEHOLDER = "— Ticket category buttons / select menu will appear here —"
+
+
+async def cfg(gid):
+    r = await db.fetchone("SELECT panel_style, panel_data, panel_type, log_channel, parent_category, counter, panel_channel FROM ticket_config WHERE guild_id=?", gid)
+    if not r:
+        return None
+    return {"style": r[0], "data": json.loads(r[1]), "type": r[2], "log": r[3], "parent": r[4], "counter": r[5], "panel_channel": r[6]}
+
+
+def blocks_to_items(blocks, selector=None):
+    """Container builder ke blocks -> V2 components (preview aur panelsend dono yahi use karte hain)."""
+    out = []
+    for b in blocks:
+        t = b["type"]
+        if t == "text":
+            out.append(ui.TextDisplay(b["content"]))
+        elif t == "thumb":
+            out.append(ui.Section(ui.TextDisplay(b["content"]), accessory=ui.Thumbnail(media=b["url"])))
+        elif t == "sep":
+            out.append(sep())
+        elif t == "image":
+            out.append(ui.MediaGallery(discord.MediaGalleryItem(media=b["url"])))
+        elif t == "gallery":
+            out.append(ui.MediaGallery(*[discord.MediaGalleryItem(media=u) for u in b["urls"][:10]]))
+        elif t == "links":
+            r = ui.ActionRow()
+            for label, url in b["items"][:5]:
+                r.add_item(ui.Button(label=label[:80], url=url, style=discord.ButtonStyle.link))
+            out.append(r)
+        elif t == "selector":
+            out.append(selector if selector is not None else ui.TextDisplay(f"-# {PLACEHOLDER}"))
+    return out
+
+
+async def categories(gid):
+    rows = await db.fetchall("SELECT id, name, emoji, questions FROM ticket_categories WHERE guild_id=? ORDER BY id", gid)
+    return [{"id": r[0], "name": r[1], "emoji": r[2], "questions": json.loads(r[3] or "[]")} for r in rows]
+
+
+async def ticket_row(channel_id):
+    r = await db.fetchone("SELECT guild_id, owner_id, number, category_id, claimed_by FROM tickets WHERE channel_id=? AND open=1", channel_id)
+    return {"guild": r[0], "owner": r[1], "number": r[2], "category": r[3], "claimed": r[4]} if r else None
+
+
+async def is_support(member: discord.Member):
+    if member.guild_permissions.manage_guild:
+        return True
+    ids = {r[0] for r in await db.fetchall("SELECT role_id FROM ticket_support WHERE guild_id=?", member.guild.id)}
+    return any(r.id in ids for r in member.roles)
+
+
+def opener_row(cats, kind):
+    r = ui.ActionRow()
+    if kind == "select":
+        r.add_item(ui.Select(custom_id="tkt:select", placeholder="Select a ticket category...", options=[
+            discord.SelectOption(label=c["name"], value=str(c["id"]), emoji=c["emoji"] or None) for c in cats[:25]]))
+    else:
+        for c in cats[:5]:
+            r.add_item(ui.Button(label=c["name"], emoji=c["emoji"] or None, custom_id=f"tkt:open:{c['id']}", style=discord.ButtonStyle.secondary))
+    return r
+
+
+# ------------------------------------------------------------- setup session
+class TicketSetup(Owned):
+    def __init__(self, ctx, existing):
+        super().__init__(ctx)
+        ex = existing or {}
+        self.style = ex.get("style")
+        d = ex.get("data") or {}
+        self.blocks = d.get("blocks") or [{"type": "text", "content": "## Support Tickets\nClick a button below to open a ticket."}, {"type": "selector"}]
+        self.accent = d.get("accent")
+        self.embed = d.get("embed") or {"title": "Support Tickets", "description": "Click a button below to open a ticket.", "color": "FFFFFF"}
+        self.kind = ex.get("type") or "buttons"
+        self.log = ex.get("log")
+        self.parent = ex.get("parent")
+        self.panel_channel = ex.get("panel_channel")
+        self.support = None
+        self.sel = 0
+
+    def start(self):
+        async def go_container(i):
+            self.style = "container"
+            await i.response.edit_message(view=self.builder())
+
+        async def go_embed(i):
+            self.style = "embed"
+
+            async def done(mi, vals):
+                self.embed = {"title": vals[0], "description": vals[1], "color": vals[2] or "FFFFFF"}
+                await mi.response.edit_message(view=self.configure())
+            e = self.embed
+            await i.response.send_modal(TextModal("Ticket Panel Embed", [("Title", e.get("title"), False, False), ("Description", e.get("description"), True, True),
+                                                                          ("Colour (hex)", e.get("color"), False, False)], done))
+
+        return panel(
+            banner("ticket"), ui.TextDisplay("> Choose how your ticket panel will look in the support channel."), sep(),
+            row(button("Container", self.guard(go_container)), button("Embed", self.guard(go_embed)),
+                button("Cancel", self.guard(self.cancel))))
+
+    def preview(self):
+        return blocks_to_items(self.blocks)
+
+    def builder(self):
+        names = {"text": "Text Display", "thumb": "Section with Thumbnail", "sep": "Separator", "image": "Image", "gallery": "Media Gallery",
+                 "links": "Link Buttons Row", "selector": "Ticket Selector — buttons/menu placeholder"}
+        self.sel = min(self.sel, len(self.blocks) - 1)
+        pick = ui.Select(placeholder="Select a component to manage...", options=[
+            discord.SelectOption(label=f"{n + 1}. {names[b['type']]}"[:100], value=str(n), default=n == self.sel,
+                                 description=(b.get("content") or b.get("url") or "")[:90] or None) for n, b in enumerate(self.blocks)])
+
+        async def choose(i):
+            self.sel = int(pick.values[0])
+            await i.response.edit_message(view=self.builder())
+        pick.callback = self.guard(choose)
+
+        add = ui.Select(placeholder="Add a new component...", options=[
+            discord.SelectOption(label="Text Display", value="text", description="A block of formatted text (markdown supported)."),
+            discord.SelectOption(label="Section with Thumbnail", value="thumb", description="Text content with a thumbnail image accessory."),
+            discord.SelectOption(label="Separator", value="sep", description="A spacer line, optionally with a divider."),
+            discord.SelectOption(label="Media Gallery", value="gallery", description="Up to 10 image/video URLs in a gallery."),
+            discord.SelectOption(label="Link Buttons Row", value="links", description="Up to 5 link buttons in a row.")])
+
+        async def add_cb(i):
+            k = add.values[0]
+            if k == "sep":
+                self.blocks.append({"type": "sep"})
+                self.sel = len(self.blocks) - 1
+                return await i.response.edit_message(view=self.builder())
+
+            async def done(mi, vals):
+                if k == "text":
+                    blk = {"type": "text", "content": vals[0]}
+                elif k == "thumb":
+                    blk = {"type": "thumb", "content": vals[0], "url": vals[1]}
+                elif k == "gallery":
+                    blk = {"type": "gallery", "urls": [u.strip() for u in vals[0].splitlines() if u.strip().startswith("http")][:10]}
+                else:
+                    items = []
+                    for line in vals[0].splitlines():
+                        if "|" in line and line.split("|", 1)[1].strip().startswith("http"):
+                            items.append((line.split("|", 1)[0].strip(), line.split("|", 1)[1].strip()))
+                    blk = {"type": "links", "items": items[:5]}
+                if (k in ("gallery", "links") and not (blk.get("urls") or blk.get("items"))) or (k == "thumb" and not vals[1].startswith("http")):
+                    return await mi.response.send_message("That input wasn't valid (URLs must start with http).", ephemeral=True)
+                self.blocks.append(blk)
+                self.sel = len(self.blocks) - 1
+                await mi.response.edit_message(view=self.builder())
+            fields = {"text": [("Content (markdown supported)", None, True, True)],
+                      "thumb": [("Text content", None, True, True), ("Thumbnail image URL", None, False, True)],
+                      "gallery": [("Image/video URLs (one per line, max 10)", None, True, True)],
+                      "links": [("Buttons — one per line: Label | URL (max 5)", None, True, True)]}[k]
+            await i.response.send_modal(TextModal(f"Add {names[k]}"[:45], fields, done))
+        add.callback = self.guard(add_cb)
+
+        async def edit(i):
+            b = self.blocks[self.sel]
+            if b["type"] not in ("text", "image", "thumb"):
+                return await i.response.send_message("Remove this block and add it again to change it.", ephemeral=True)
+
+            async def done(mi, vals):
+                if b["type"] == "image":
+                    b["url"] = vals[0]
+                else:
+                    b["content"] = vals[0]
+                    if b["type"] == "thumb":
+                        b["url"] = vals[1]
+                await mi.response.edit_message(view=self.builder())
+            fields = [("Image URL", b.get("url"), False, True)] if b["type"] == "image" else [("Content (markdown supported)", b["content"], True, True)] + \
+                     ([("Thumbnail image URL", b.get("url"), False, True)] if b["type"] == "thumb" else [])
+            await i.response.send_modal(TextModal("Edit Block", fields, done))
+
+        def mover(d):
+            async def cb(i):
+                j = self.sel + d
+                if 0 <= j < len(self.blocks):
+                    self.blocks[self.sel], self.blocks[j] = self.blocks[j], self.blocks[self.sel]
+                    self.sel = j
+                await i.response.edit_message(view=self.builder())
+            return self.guard(cb)
+
+        async def remove(i):
+            if self.blocks[self.sel]["type"] == "selector":
+                return await i.response.send_message("The ticket selector can't be removed.", ephemeral=True)
+            self.blocks.pop(self.sel)
+            await i.response.edit_message(view=self.builder())
+
+        async def accent(i):
+            async def done(mi, vals):
+                self.accent = vals[0].lstrip("#") or None
+                await mi.response.edit_message(view=self.builder())
+            await i.response.send_modal(TextModal("Accent Color", [("Hex colour (blank = none)", self.accent, False, False)], done))
+
+        async def nxt(i):
+            await i.response.edit_message(view=self.configure())
+
+        return panel(
+            ui.TextDisplay(f"### Ticket Panel — Container Builder\nAccent Color: {('#' + self.accent) if self.accent else 'none'}\nBlocks: {len(self.blocks)}"),
+            sep(), *self.preview(), sep(), row(pick),
+            row(button("Edit", self.guard(edit)), button("Move Up", mover(-1)), button("Move Down", mover(1)),
+                button("Remove", self.guard(remove), discord.ButtonStyle.danger)),
+            row(add),
+            row(button("Accent Color", self.guard(accent)), button("Next » Configure", self.guard(nxt), discord.ButtonStyle.success)))
+
+    def configure(self):
+        panel_ch = ui.ChannelSelect(placeholder="Panel channel...", channel_types=[discord.ChannelType.text],
+                                    default_values=[discord.Object(id=self.panel_channel)] if self.panel_channel else [])
+        parent = ui.ChannelSelect(placeholder="Ticket channel category...", channel_types=[discord.ChannelType.category],
+                                  default_values=[discord.Object(id=self.parent)] if self.parent else [])
+        role = ui.RoleSelect(placeholder="Support role (optional)...", default_values=[discord.Object(id=self.support)] if self.support else [])
+        log = ui.ChannelSelect(placeholder="Log channel (optional)...", channel_types=[discord.ChannelType.text],
+                               default_values=[discord.Object(id=self.log)] if self.log else [])
+
+        def setter(attr, sel):
+            async def cb(i):
+                setattr(self, attr, sel.values[0].id)
+                await i.response.edit_message(view=self.configure())
+            return self.guard(cb)
+        panel_ch.callback, parent.callback = setter("panel_channel", panel_ch), setter("parent", parent)
+        role.callback, log.callback = setter("support", role), setter("log", log)
+
+        async def back(i):
+            await i.response.edit_message(view=self.builder() if self.style == "container" else self.start())
+        txt = lambda v, k: (f"<#{v}>" if k == "c" else f"<@&{v}>") if v else "Not selected"
+        return panel(
+            ui.TextDisplay("## Ticket Setup — Configure"), sep(),
+            ui.TextDisplay(f"Panel channel: {txt(self.panel_channel, 'c')}\nTicket category: {txt(self.parent, 'c')}\n"
+                           f"Support role: {txt(self.support, 'r')}\nLog channel: {txt(self.log, 'c')}"),
+            row(panel_ch), row(parent), row(role), row(log),
+            row(button("Back", self.guard(back)), button("Save & Finish", self.guard(self.save), discord.ButtonStyle.success),
+                button("Cancel", self.guard(self.cancel), discord.ButtonStyle.danger)))
+
+    async def save(self, i):
+        if not self.panel_channel:
+            return await i.response.send_message("Select a panel channel first.", ephemeral=True)
+        data = {"blocks": self.blocks, "accent": self.accent, "embed": self.embed}
+        await db.execute("INSERT INTO ticket_config (guild_id, panel_style, panel_data, panel_type, log_channel, parent_category, counter, panel_channel) "
+                         "VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(guild_id) DO UPDATE SET panel_style=excluded.panel_style, "
+                         "panel_data=excluded.panel_data, panel_type=excluded.panel_type, log_channel=excluded.log_channel, "
+                         "parent_category=excluded.parent_category, panel_channel=excluded.panel_channel",
+                         i.guild_id, self.style, json.dumps(data), self.kind, self.log, self.parent, self.panel_channel)
+        if self.support:
+            await db.execute("INSERT OR IGNORE INTO ticket_support VALUES (?, ?)", i.guild_id, self.support)
+        await i.response.edit_message(view=panel(ui.TextDisplay(
+            "### Configuration Complete\nYou may use `ticket panelsend` command to send ticket panel to the channel.\n"
+            "-# Run `category add` command to add categories to the ticket panel!")))
+
+    async def cancel(self, i):
+        await finish(i, "Setup cancelled.")
+
+
+# ------------------------------------------------------------- cog
+class Tickets(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    async def cog_load(self):
+        await db.conn.executescript("""
+        CREATE TABLE IF NOT EXISTS ticket_config (guild_id INTEGER PRIMARY KEY, panel_style TEXT, panel_data TEXT, panel_type TEXT,
+            log_channel INTEGER, parent_category INTEGER, counter INTEGER DEFAULT 0, panel_channel INTEGER);
+        CREATE TABLE IF NOT EXISTS ticket_categories (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, name TEXT, emoji TEXT, questions TEXT);
+        CREATE TABLE IF NOT EXISTS ticket_support (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
+        CREATE TABLE IF NOT EXISTS tickets (channel_id INTEGER PRIMARY KEY, guild_id INTEGER, owner_id INTEGER, number INTEGER,
+            category_id INTEGER, claimed_by INTEGER, open INTEGER DEFAULT 1);
+        """)
+        try:  # purane DB ke liye column
+            await db.conn.execute("ALTER TABLE ticket_config ADD COLUMN panel_channel INTEGER")
+        except Exception:
+            pass
+        await db.conn.commit()
+
+    async def cog_check(self, ctx):
+        if not ctx.guild:
+            raise commands.NoPrivateMessage()
+        return True
+
+    # ---------------- setup / panel
+    @commands.group(name="ticket", invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
+    async def ticket(self, ctx):
+        """Full-featured support ticket system."""
+        await ctx.invoke(self.bot.get_command("help"), command="ticket")
+
+    @ticket.command(name="setup", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def t_setup(self, ctx):
+        """Design the ticket panel and configure tickets."""
+        await ctx.send(view=TicketSetup(ctx, await cfg(ctx.guild.id)).start())
+
+    @ticket.command(name="reset", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def t_reset(self, ctx):
+        """Reset the whole ticket system."""
+        async def yes(i):
+            for t in ("ticket_config", "ticket_categories", "ticket_support"):
+                await db.execute(f"DELETE FROM {t} WHERE guild_id=?", i.guild_id)
+            await finish(i, "Ticket configuration has been reset.", ctx.guild)
+        await ctx.send(view=confirm_view(ctx, "Do you really want to proceed with the reset?", "Confirm Reset", yes))
+
+    @ticket.command(name="panelsend", extras={"perm": "Manage Server", "usage": "ticket panelsend [#channel]"})
+    @commands.has_permissions(manage_guild=True)
+    async def t_panelsend(self, ctx, channel: discord.TextChannel = None):
+        """Send the ticket panel to a channel."""
+        c = await cfg(ctx.guild.id)
+        if not c:
+            return await ctx.send(view=error("Tickets are not configured. Run `ticket setup` first."))
+        cats = await categories(ctx.guild.id)
+        if not cats:
+            return await ctx.send(view=error("No categories found. Run `category add` first."))
+        channel = channel or (ctx.guild.get_channel(c["panel_channel"]) if c.get("panel_channel") else None) or ctx.channel
+        kind = "select" if len(cats) > 5 else c["type"]
+        if c["style"] == "embed":
+            e = c["data"]["embed"]
+            try:
+                col = int((e.get("color") or "FFFFFF").lstrip("#"), 16)
+            except ValueError:
+                col = 0xFFFFFF
+            v = ui.View(timeout=None)
+            for item in opener_row(cats, kind).children:
+                v.add_item(item)
+            await channel.send(embed=discord.Embed(title=e.get("title"), description=e.get("description"), color=col), view=v)
+        else:
+            parts = blocks_to_items(c["data"]["blocks"], opener_row(cats, kind))
+            acc = c["data"].get("accent")
+            v = ui.LayoutView(timeout=None)
+            v.add_item(ui.Container(*parts, accent_colour=int(acc, 16) if acc else None))
+            await channel.send(view=v)
+        if channel != ctx.channel:
+            await ctx.send(view=success(f"Ticket panel sent to {channel.mention}."))
+
+    # ---------------- categories
+    @commands.group(name="category", invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
+    async def category(self, ctx):
+        """Manage ticket categories."""
+        await ctx.invoke(self.bot.get_command("help"), command="category")
+
+    @category.command(name="add", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def cat_add(self, ctx):
+        """Add a ticket category (with up to 5 questions)."""
+        s = Owned(ctx)
+
+        def add_page():
+            async def open_modal(i):
+                async def done(mi, vals):
+                    name, emoji = vals[0].strip(), (vals[1] or "").strip() or None
+                    cur = await db.conn.execute("INSERT INTO ticket_categories (guild_id, name, emoji, questions) VALUES (?, ?, ?, '[]')", mi.guild_id, name, emoji)
+                    await db.conn.commit()
+                    await mi.response.edit_message(view=added_page(cur.lastrowid, name))
+                await i.response.send_modal(TextModal("Add Ticket Category", [("Category name", None, False, True), ("Emoji (optional)", None, False, False)], done))
+            return panel(ui.TextDisplay("### Add Ticket Category\nEnter a name and optional emoji for the\ncategory.\n-# Click Add Category — you can add\n-# questions to it in the next step."),
+                         sep(), row(button("Add Category", s.guard(open_modal), discord.ButtonStyle.success)))
+
+        def added_page(cat_id, name):
+            async def questions(i):
+                async def done(mi, vals):
+                    qs = [v.strip() for v in vals if v and v.strip()]
+                    await db.execute("UPDATE ticket_categories SET questions=? WHERE id=?", json.dumps(qs), cat_id)
+                    await mi.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} | **{len(qs)}** question(s) saved for **{name}**."),
+                                                              row(button("Add Another Category", s.guard(another), discord.ButtonStyle.primary))))
+                await i.response.send_modal(TextModal("Add Questions (up to 5)", [("Question 1 *", None, False, True, "e.g. Describe your issue (add * at end = required)")] +
+                                                      [(f"Question {n} (optional)", None, False, False, "Leave blank to skip") for n in range(2, 6)], done))
+
+            async def another(i):
+                await i.response.edit_message(view=add_page())
+            return panel(ui.TextDisplay(f"### {E.TICK} Category Added\n**{name}** is ready.\n-# Click Add Questions to ask users for info\n-# when they open a ticket in this category."),
+                         sep(), row(button("Add Questions", s.guard(questions), discord.ButtonStyle.primary),
+                                    button("Add Another Category", s.guard(another))))
+        await ctx.send(view=add_page())
+
+    @category.command(name="remove", extras={"perm": "Manage Server", "usage": "category remove <name>"})
+    @commands.has_permissions(manage_guild=True)
+    async def cat_remove(self, ctx, *, name: str):
+        """Remove a ticket category."""
+        r = await db.fetchone("SELECT id FROM ticket_categories WHERE guild_id=? AND lower(name)=lower(?)", ctx.guild.id, name)
+        if not r:
+            return await ctx.send(view=error(f"No category named **{name}**."))
+        await db.execute("DELETE FROM ticket_categories WHERE id=?", r[0])
+        await ctx.send(view=success(f"Category **{name}** removed. Send the panel again with `ticket panelsend`."))
+
+    @category.command(name="list", extras={"perm": "None"})
+    async def cat_list(self, ctx):
+        """List ticket categories."""
+        cats = await categories(ctx.guild.id)
+        body = "\n".join(f"`{n}.` {c['emoji'] or ''} **{c['name']}** — {len(c['questions'])} question(s)" for n, c in enumerate(cats, 1))
+        await ctx.send(view=panel(ui.TextDisplay(f"### Ticket Categories\n{body or 'No categories found. Run `category add` first.'}"), timeout=None))
+
+    # ---------------- support roles
+    @commands.group(name="supportrole", invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
+    async def supportrole(self, ctx):
+        """Roles that can see and manage tickets."""
+        await ctx.invoke(self.bot.get_command("help"), command="supportrole")
+
+    @supportrole.command(name="add", extras={"perm": "Manage Server", "usage": "supportrole add <@role>"})
+    @commands.has_permissions(manage_guild=True)
+    async def sr_add(self, ctx, *, role: discord.Role):
+        """Add a support role."""
+        await db.execute("INSERT OR IGNORE INTO ticket_support VALUES (?, ?)", ctx.guild.id, role.id)
+        await ctx.send(view=success(f"{role.mention} is now a support role."))
+
+    @supportrole.command(name="remove", extras={"perm": "Manage Server", "usage": "supportrole remove <@role>"})
+    @commands.has_permissions(manage_guild=True)
+    async def sr_remove(self, ctx, *, role: discord.Role):
+        """Remove a support role."""
+        await db.execute("DELETE FROM ticket_support WHERE guild_id=? AND role_id=?", ctx.guild.id, role.id)
+        await ctx.send(view=success(f"{role.mention} is no longer a support role."))
+
+    @supportrole.command(name="list", extras={"perm": "None"})
+    async def sr_list(self, ctx):
+        """List support roles."""
+        rows = await db.fetchall("SELECT role_id FROM ticket_support WHERE guild_id=?", ctx.guild.id)
+        await ctx.send(view=panel(ui.TextDisplay("### Support Roles\n" + ("\n".join(f"<@&{r[0]}>" for r in rows) or "No support roles set.")), timeout=None))
+
+    # ---------------- in-ticket commands
+    async def _in_ticket(self, ctx):
+        t = await ticket_row(ctx.channel.id)
+        if not t:
+            await ctx.send(view=error("This command can only be used inside a ticket."))
+            return None
+        if ctx.author.id != t["owner"] and not await is_support(ctx.author):
+            await ctx.send(view=error("Only support staff can do that."))
+            return None
+        return t
+
+    @ticket.command(name="claim", extras={"perm": "Support Role"})
+    async def t_claim(self, ctx):
+        """Claim this ticket."""
+        if not (t := await self._in_ticket(ctx)) or not await is_support(ctx.author):
+            return
+        await self.claim(ctx.channel, ctx.author, t, lambda **kw: ctx.send(**kw))
+
+    @ticket.command(name="close", extras={"perm": "Support Role / Ticket Owner"})
+    async def t_close(self, ctx):
+        """Close this ticket (saves a transcript)."""
+        if await self._in_ticket(ctx):
+            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} | Closing this ticket in 5 seconds..."), timeout=None))
+            await self.close(ctx.channel, ctx.author)
+
+    @ticket.command(name="rename", extras={"perm": "Support Role", "usage": "ticket rename <name>"})
+    async def t_rename(self, ctx, *, name: str):
+        """Rename this ticket."""
+        if await self._in_ticket(ctx):
+            await ctx.channel.edit(name=name)
+            await ctx.send(view=success(f"Ticket renamed to **{name}**."))
+
+    @ticket.command(name="transfer", extras={"perm": "Support Role", "usage": "ticket transfer <@user>"})
+    async def t_transfer(self, ctx, user: discord.Member):
+        """Transfer the claim to another staff member."""
+        if not await self._in_ticket(ctx) or not await is_support(ctx.author):
+            return
+        await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", user.id, ctx.channel.id)
+        await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
+        await ctx.send(view=panel(ui.TextDisplay(f"{user.mention}\nThis ticket has been transferred to {user.mention}."), timeout=None))
+
+    @ticket.command(name="adduser", extras={"perm": "Support Role", "usage": "ticket adduser <@user>"})
+    async def t_adduser(self, ctx, user: discord.Member):
+        """Add a user to this ticket."""
+        if await self._in_ticket(ctx):
+            await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+            await ctx.send(view=success(f"{user.mention} has been added to the ticket."))
+
+    @ticket.command(name="removeuser", extras={"perm": "Support Role", "usage": "ticket removeuser <@user>"})
+    async def t_removeuser(self, ctx, user: discord.Member):
+        """Remove a user from this ticket."""
+        if await self._in_ticket(ctx):
+            await ctx.channel.set_permissions(user, overwrite=None)
+            await ctx.send(view=success(f"{user.mention} has been removed from the ticket."))
+
+    @ticket.command(name="transcript", extras={"perm": "Support Role / Ticket Owner"})
+    async def t_transcript(self, ctx):
+        """Get a transcript of this ticket in your DMs."""
+        if t := await self._in_ticket(ctx):
+            await self.send_transcript(ctx.channel, t, ctx.author, requested=True)
+            await ctx.send(view=success("Transcript sent to your DMs."))
+
+    # ---------------- core actions
+    async def open_ticket(self, i: discord.Interaction, cat_id: int, answers=None):
+        g = i.guild
+        c = await cfg(g.id)
+        cat = next((x for x in await categories(g.id) if x["id"] == cat_id), None)
+        if not c or not cat:
+            return await i.followup.send("This ticket category no longer exists.", ephemeral=True)
+        existing = await db.fetchone("SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1", g.id, i.user.id)
+        if existing and g.get_channel(existing[0]):
+            return await i.followup.send(f"You already have an open ticket: <#{existing[0]}>", ephemeral=True)
+        await db.execute("UPDATE ticket_config SET counter=counter+1 WHERE guild_id=?", g.id)
+        num = (await db.fetchone("SELECT counter FROM ticket_config WHERE guild_id=?", g.id))[0]
+        ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
+              g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
+              i.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)}
+        for (rid,) in await db.fetchall("SELECT role_id FROM ticket_support WHERE guild_id=?", g.id):
+            if role := g.get_role(rid):
+                ow[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        parent = g.get_channel(c["parent"]) if c["parent"] else None
+        ch = await g.create_text_channel(f"ticket-{num:03d}", overwrites=ow, category=parent if isinstance(parent, discord.CategoryChannel) else None,
+                                         topic=f"Ticket of {i.user} ({i.user.id}) • {cat['name']}")
+        await db.execute("INSERT INTO tickets (channel_id, guild_id, owner_id, number, category_id) VALUES (?, ?, ?, ?, ?)", ch.id, g.id, i.user.id, num, cat_id)
+        parts = [ui.TextDisplay(f"## {cat['emoji'] or '🎫'} {cat['name']}\nHello {i.user.mention}, support will be with you shortly.\n-# Ticket #{num:03d}")]
+        if answers:
+            parts += [sep(), ui.TextDisplay("### Information Provided by User\n" + "\n".join(f"**{q}**\n{a or '—'}" for q, a in answers))]
+        controls = ui.ActionRow()
+        controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
+        controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
+        controls.add_item(ui.Button(label="Transcript", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="tkt:transcript"))
+        parts += [sep(), controls]
+        v = ui.LayoutView(timeout=None)
+        v.add_item(ui.Container(*parts, accent_colour=ACCENT))
+        await ch.send(view=v)
+        await i.followup.send(f"{E.TICK} Your ticket has been created: {ch.mention}", ephemeral=True)
+
+    async def claim(self, channel, member, t, send):
+        if t["claimed"]:
+            return await send(view=error(f"This ticket is already claimed by <@{t['claimed']}>."))
+        await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", member.id, channel.id)
+        await send(view=panel(ui.TextDisplay(f"<@{t['owner']}>\nYour ticket has been claimed by {member.mention}\nPlease be patient!"), timeout=None))
+
+    async def send_transcript(self, channel, t, by, requested=False):
+        g = channel.guild
+        cat = next((x for x in await categories(g.id) if x["id"] == t["category"]), {"name": "Unknown"})
+        fname = f"transcript-{t['number']:03d}.html"
+        data = await transcript.build(channel, f"{g.name} • ticket-{t['number']:03d}", f"Category: {cat['name']} • Owner ID: {t['owner']}")
+        verb = f"A transcript of your ticket in **{g.name}** was requested by {by.mention}" if requested else \
+            f"Your ticket in **{g.name}** has been closed by {by.mention}"
+
+        def view():
+            v = ui.LayoutView(timeout=None)
+            v.add_item(ui.Container(ui.TextDisplay(f"## Ticket Transcript\n-# {verb}\n> **Ticket Category** {cat['name']}"),
+                                    ui.File(media=f"attachment://{fname}")))
+            return v
+        targets = [by] if requested else [x for x in (g.get_member(t["owner"]),) if x]
+        for u in targets:
+            try:
+                data.seek(0)
+                await u.send(view=view(), file=discord.File(data, fname))
+            except discord.HTTPException:
+                pass
+        c = await cfg(g.id)
+        log = g.get_channel(c["log"]) if c and c["log"] else None
+        if log:
+            data.seek(0)
+            try:
+                await log.send(view=view(), file=discord.File(data, fname))
+            except discord.HTTPException:
+                pass
+
+    async def close(self, channel, by):
+        t = await ticket_row(channel.id)
+        if not t:
+            return
+        await db.execute("UPDATE tickets SET open=0 WHERE channel_id=?", channel.id)
+        await self.send_transcript(channel, t, by)
+        await asyncio.sleep(5)
+        try:
+            await channel.delete(reason=f"Ticket closed by {by}")
+        except discord.HTTPException:
+            pass
+
+    # ---------------- button / menu handler (restart ke baad bhi chalta hai)
+    @commands.Cog.listener()
+    async def on_interaction(self, i: discord.Interaction):
+        if i.type != discord.InteractionType.component:
+            return
+        cid = (i.data or {}).get("custom_id", "")
+        if not cid.startswith("tkt:"):
+            return
+        if cid in ("tkt:select",) or cid.startswith("tkt:open:"):
+            cat_id = int(i.data["values"][0]) if cid == "tkt:select" else int(cid.split(":")[2])
+            cat = next((x for x in await categories(i.guild_id) if x["id"] == cat_id), None)
+            if not cat:
+                return await i.response.send_message("This ticket category no longer exists.", ephemeral=True)
+            qs = cat["questions"] or ["Reason"]
+
+            async def done(mi, vals):
+                await mi.response.defer(ephemeral=True, thinking=True)
+                await self.open_ticket(mi, cat_id, list(zip([q.rstrip("*").strip() for q in qs], vals)))
+            fields = [(q.rstrip("*").strip(), None, True, q.endswith("*") or n == 0, None, 1000) for n, q in enumerate(qs[:5])]
+            return await i.response.send_modal(TextModal("Open a Ticket" if not cat["questions"] else cat["name"], fields, done))
+        t = await ticket_row(i.channel_id)
+        if not t:
+            return await i.response.send_message("This ticket is already closed.", ephemeral=True)
+        if cid == "tkt:claim":
+            if not await is_support(i.user):
+                return await i.response.send_message("Only support staff can claim tickets.", ephemeral=True)
+            await i.response.defer()
+            await self.claim(i.channel, i.user, t, lambda **kw: i.followup.send(**kw))
+        elif cid == "tkt:close":
+            if i.user.id != t["owner"] and not await is_support(i.user):
+                return await i.response.send_message("You can't close this ticket.", ephemeral=True)
+            await i.response.send_message(view=panel(ui.TextDisplay(f"{E.WARN} | Closing this ticket in 5 seconds..."), timeout=None))
+            await self.close(i.channel, i.user)
+        elif cid == "tkt:transcript":
+            if i.user.id != t["owner"] and not await is_support(i.user):
+                return await i.response.send_message("You can't do that.", ephemeral=True)
+            await i.response.defer(ephemeral=True, thinking=True)
+            await self.send_transcript(i.channel, t, i.user, requested=True)
+            await i.followup.send("Transcript sent to your DMs.", ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(Tickets(bot))

@@ -1,0 +1,151 @@
+import os
+import sys
+
+# ---------------------------------------------------------------------------
+# Bootstrap (deve girare PRIMA di importare utils/cogs): cartella di lavoro,
+# variabili d'ambiente, storage persistente. Pensato per Railway: basta TOKEN.
+# ---------------------------------------------------------------------------
+os.chdir(os.path.dirname(os.path.abspath(__file__)))  # i percorsi relativi (cogs/, data/, assets/) funzionano da qualunque cwd
+
+import base64
+import shutil
+import logging
+from logging.handlers import RotatingFileHandler
+from dotenv import load_dotenv
+
+load_dotenv()  # in locale legge .env; su Railway le Variables sono gia' nell'ambiente
+try:
+    sys.stdout.reconfigure(line_buffering=True)  # i log compaiono subito nella dashboard di Railway
+except Exception:
+    pass
+
+
+def get_token() -> str:
+    """Accetta TOKEN (consigliato) oppure DISCORD_TOKEN. Toglie spazi/virgolette incollati per errore."""
+    for key in ("TOKEN", "DISCORD_TOKEN", "BOT_TOKEN"):
+        value = (os.getenv(key) or "").strip().strip("\"'")
+        if value:
+            return value
+    sys.exit("[config] Manca il token del bot. Aggiungi la variabile TOKEN (Railway -> Variables).")
+
+
+def setup_persistent_storage():
+    """Se su Railway c'e' un Volume, 'data/' e 'logs/' diventano link al volume.
+
+    Cosi' database, emoji.json ecc. sopravvivono ai redeploy senza toccare il resto del codice.
+    Senza volume il bot funziona lo stesso, ma i dati si azzerano a ogni deploy.
+    """
+    volume = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    if not volume:
+        return
+    for name in ("data", "logs"):
+        try:
+            target = os.path.join(volume, name)
+            os.makedirs(target, exist_ok=True)
+            if os.path.islink(name):
+                if os.path.realpath(name) == os.path.realpath(target):
+                    continue
+                os.unlink(name)
+            elif os.path.isdir(name):  # eventuali file inclusi nel repo (es. data/memes): copiali senza sovrascrivere
+                shutil.copytree(name, target, dirs_exist_ok=True,
+                                copy_function=lambda s, d: None if os.path.exists(d) else shutil.copy2(s, d))
+                shutil.rmtree(name)
+            os.symlink(target, name, target_is_directory=True)
+        except Exception as e:
+            print(f"[storage] impossibile usare il volume per '{name}': {e!r}")
+    print(f"[storage] dati salvati nel volume: {volume}")
+
+
+def default_invite_url(token: str):
+    """L'ID del bot e' codificato nella prima parte del token: ricostruisce il link d'invito."""
+    try:
+        part = token.split(".")[0]
+        client_id = int(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)).decode())
+        return f"https://discord.com/oauth2/authorize?client_id={client_id}&permissions=8&scope=bot+applications.commands"
+    except Exception:
+        return None
+
+
+TOKEN = get_token()
+setup_persistent_storage()
+if not os.getenv("INVITE_URL"):  # il pulsante "Invite Me" funziona anche senza configurarlo
+    _invite = default_invite_url(TOKEN)
+    if _invite:
+        os.environ["INVITE_URL"] = _invite
+
+import discord  # noqa: E402
+from discord.ext import commands  # noqa: E402
+from utils import db  # noqa: E402
+from utils import banners  # noqa: E402
+banners.install()  # setup panel banners ko apne aap attach karta hai
+
+DEFAULT_PREFIX = os.getenv("DEFAULT_PREFIX") or ","
+
+
+async def get_prefix(bot, message):
+    prefixes = [DEFAULT_PREFIX]
+    if message.guild:
+        prefixes = [await db.get_prefix(message.guild.id) or DEFAULT_PREFIX]
+    row = await db.fetchone("SELECT prefix FROM user_prefixes WHERE user_id=?", message.author.id)
+    if row:  # "prefix self" wala personal prefix
+        prefixes.append(row[0])
+    return commands.when_mentioned_or(*prefixes)(bot, message)
+
+
+class Hedwig(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        owners = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
+        super().__init__(
+            command_prefix=get_prefix,
+            intents=intents,
+            help_command=None,
+            case_insensitive=True,
+            strip_after_prefix=True,  # ", help" bhi chalega
+            owner_ids=owners or None,
+        )
+
+    async def setup_hook(self):
+        await db.init()
+        for file in sorted(os.listdir("cogs")):
+            if file.endswith(".py") and not file.startswith("_"):
+                await self.load_extension(f"cogs.{file[:-3]}")
+                print(f"[cog] loaded {file}")
+        synced = await self.tree.sync()
+        print(f"[slash] synced {len(synced)} commands")
+
+    async def close(self):
+        await super().close()
+        if db.conn:  # DB band na ho to shutdown ke baad process atak jata hai
+            conn, db.conn = db.conn, None
+            await conn.close()
+
+    async def on_ready(self):
+        print(f"Logged in as {self.user} ({self.user.id}) | {len(self.guilds)} servers")
+        await self.change_presence(activity=discord.CustomActivity(name=f"keeping watch over {len(self.guilds):,} servers"))
+
+
+def setup_logging():
+    os.makedirs("logs", exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    console = logging.StreamHandler(sys.stdout)  # stdout, cosi' Railway non marca tutto come errore
+    console.setFormatter(fmt)
+    file_handler = RotatingFileHandler("logs/bot.log", maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+    file_handler.setFormatter(fmt)
+    logging.basicConfig(level=logging.INFO, handlers=[console, file_handler], force=True)
+
+
+if __name__ == "__main__":
+    setup_logging()
+    bot = Hedwig()
+    try:
+        bot.run(TOKEN, log_handler=None)  # il logging e' gia' configurato sopra
+    except discord.LoginFailure:
+        sys.exit("[config] Token non valido. Controlla la variabile TOKEN (Developer Portal -> Bot -> Reset Token).")
+    except discord.PrivilegedIntentsRequired:
+        sys.exit("[config] Attiva 'Server Members Intent' e 'Message Content Intent' "
+                 "(Developer Portal -> Bot -> Privileged Gateway Intents), poi rifai il deploy.")
+    if getattr(bot, "restart_requested", False):  # dev restart
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
