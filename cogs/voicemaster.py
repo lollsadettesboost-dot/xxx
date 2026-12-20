@@ -7,7 +7,7 @@ from discord.ext import commands
 from utils import db
 from utils import emojis as E
 from utils.ui import sep, error, ACCENT, not_configured_view, qembed
-from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view
+from utils.components import finish, button, row, panel, Owned, TextModal, confirm_view
 
 NOT_SET = "### Not Configured\nVoice manager isn't set up in this server.\n-# Run `voicemaster setup` first."
 
@@ -123,7 +123,7 @@ class VoiceMaster(commands.Cog):
             async def done(mi, vals):
                 lim = int(vals[1]) if vals[1].isdigit() and int(vals[1]) <= 99 else 0
                 await db.execute("UPDATE vm_config SET name_format=?, default_limit=? WHERE guild_id=?", vals[0] or "{user}'s channel", lim, mi.guild_id)
-                await mi.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} | Voice Manager settings updated.")))
+                await mi.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} · Voice Manager settings updated.")))
             await i.response.send_modal(TextModal("Voice Manager", [("Channel name ({user} = owner)", c[3], False, True), ("Default user limit (0 = none)", str(c[4]), False, True)], done))
         interface_name = f"<#{c[2]}>" if c[2] else "Not configured"
         await ctx.send(view=panel(ui.TextDisplay(f"## Voice Manager\n**Creator:** <#{c[1]}>\n**Interface:** {interface_name}\n**Name format:** `{c[3]}`\n**Default limit:** {c[4] or 'None'}"),

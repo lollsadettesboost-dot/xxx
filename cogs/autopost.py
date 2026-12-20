@@ -7,7 +7,7 @@ from discord.ext import commands, tasks
 from utils import db
 from utils import emojis as E
 from utils.ui import qembed, sep, ACCENT, spaced
-from utils.components import finish, button, row, panel, header, Owned
+from utils.components import finish, button, row, panel, Owned
 
 CATS = ["Male", "Female", "Anime", "Banners"]
 INTERVAL = int(os.getenv("AUTOPOST_INTERVAL") or "300")  # seconds
@@ -127,7 +127,7 @@ class Autopost(commands.Cog):
 
             async def upd(i):
                 await db.execute("UPDATE autopost SET channel_id=? WHERE guild_id=? AND category=?", ch.values[0].id, i.guild_id, cat)
-                await i.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} | {cat} will now post to {ch.values[0].mention}.")))
+                await i.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} · {cat} will now post to {ch.values[0].mention}.")))
             ch.callback = s.guard(upd)
 
             async def toggle(i):

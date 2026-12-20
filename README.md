@@ -112,7 +112,13 @@ Da sapere:
 - logging setup (Auto Configure ya Select Channels) / enable / disable / reset — message, member, moderation, server, voice logs
 - automod setup (10 modules, punishment, word list) / enable / disable / reset / whitelist
 - greet & farewell setup (Normal Message / Embed / Container builder), test, reset, variables
-- Help panel original jaisa: side colour patti (ACCENT_COLOR), bold `help (command)`, Invite button right side, groups underline, poori command list
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0be7a92f9e12f04bc33b6307bd75b01e98fc87fe884d347375ade2e945fd54f5 -->
+
+- Help: pannello con banner liability, categorie e conteggi dei comandi caricati; `help (command)` apre la scheda navigabile. Gli errori di sintassi mostrano un pulsante Help. Il colore predefinito è bianco e si può cambiare con `ACCENT_COLOR`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Phase 2: Moderation
 kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, clearwarn, purge, cleanup, snipe, editsnipe, ghostping, lock, unlock, hide, unhide, slowmode, nick, ar, rr, role add/remove, rolecreate, roledelete, roleinfo, roleicon, list (boosters/bots/bans/roles/inrole), autorole, channel (create/rename/move/topic), delete (channel/role/emoji)

@@ -44,7 +44,7 @@ class LoggingSetup(Owned):
                     ch = await g.create_text_channel(name, category=cat, reason="Logging setup")
                     self.channels[key] = ch.id
             except discord.Forbidden:
-                return await i.edit_original_response(view=panel(ui.TextDisplay(f"{E.CROSS} | I need **Manage Channels** permission.")))
+                return await i.edit_original_response(view=panel(ui.TextDisplay(f"{E.CROSS} · I need **Manage Channels** permission.")))
             await self.save(g.id)
             try:
                 await i.delete_original_response()

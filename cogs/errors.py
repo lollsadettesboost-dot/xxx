@@ -4,7 +4,7 @@ import discord
 from discord.ext import commands
 from utils.checks import NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser, ModerationCommandDisabled
 from utils.ui import error
-from cogs.help import command_embed
+from cogs.help import show_usage
 
 
 class Errors(commands.Cog):
@@ -30,10 +30,10 @@ class Errors(commands.Cog):
         if isinstance(err, commands.CommandOnCooldown):
             return await ctx.send(view=error(f"Try again in **{math.ceil(err.retry_after)} seconds**."))
         if isinstance(err, commands.UserInputError):
-            # MissingRequiredArgument, BadArgument, BadUnionArgument, TooManyArguments, quote errors, etc.
-            # jis command ko argument chahiye aur nahi mila/galat mila - usko poora "Command: ..." help embed dikhao
             if ctx.command is not None:
-                return await ctx.send(embed=command_embed(ctx, ctx.command))
+                if isinstance(err, commands.MissingRequiredArgument):
+                    return await show_usage(ctx, missing=err.param.name)
+                return await show_usage(ctx, invalid=True)
             return
         if isinstance(err, commands.MissingPermissions):
             perms = ", ".join(p.replace("_", " ").title() for p in err.missing_permissions)

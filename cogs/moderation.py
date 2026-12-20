@@ -17,7 +17,7 @@ MAX_TIMEOUT = 28 * 86400
 
 def mod_done(text: str, reason: str | None = None, dm: bool | None = None) -> ui.LayoutView:
     """Channel wala result: '✅ | user has been ... ' + Reason + DM status (video jaisa)."""
-    lines = [f"{E.TICK} | {text}"]
+    lines = [f"{E.TICK} · {text}"]
     if reason:
         lines.append(f"{E.ARROW} **Reason:** {reason}")
     if dm is not None:

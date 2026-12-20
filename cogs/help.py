@@ -1,104 +1,366 @@
 import discord
 from discord import ui
 from discord.ext import commands
+
 from utils import emojis as E
-from utils.catalog import CATEGORIES, PAGE_TITLE
-from utils.ui import sep, INVITE_URL, WHITE, ACCENT
-HELP_HINT = "-# Use **`help (command)`** for details about a specific command."
+from utils.banners import banner
+from utils.catalog import CATEGORIES
+from utils.ui import ACCENT, DOCS_URL, INVITE_URL, SUPPORT_URL, sep
+
+
+DESCRIPTION = "Explore commands for managing your server and community."
+CATEGORY_ICONS = {
+    'General': ('Misc', '🏠'), 'Information': ('Utility', 'ℹ️'),
+    'Moderation': ('Moderation', '🔨'), 'Server': ('Automation', '⚙️'),
+    'Utility': ('Utility', '🛠️'), 'Socials': ('Misc', '💬'),
+    'Last.fm': ('LastFm', '🎧'), 'Security': ('Security', '🛡️'),
+    'Fun': ('Fun & Games', '🎮'), 'Economy': ('Misc', '💰'),
+    'Voice': ('Voicemaster', '🎙️'), 'Manipulation': ('Image & Meme Tools', '🎨'),
+    'Music': ('Music', '🎵'),
+}
+SOURCE_CATEGORY = {
+    'Security': 'Security', 'Moderation': 'Moderation', 'Music': 'Music',
+    'LastFm': 'Last.fm', 'Voicemaster': 'Voice', 'Roleplay': 'Fun',
+    'Fun & Games': 'Fun', 'Image & Meme Tools': 'Manipulation',
+    'Misc': 'Utility', 'Utility': 'Utility',
+}
+SOCIAL_COMMANDS = {'instagram', 'tiktok', 'twitter', 'twitch', 'youtube', 'pinterest', 'soundcloud'}
+
+
+def _category_icon(name):
+    slot, fallback = CATEGORY_ICONS[name]
+    return E.CATEGORY.get(slot, fallback)
+
+
+def _target_category(source, group, root):
+    if root.name in SOCIAL_COMMANDS:
+        return 'Socials'
+    if source == 'Misc' and group == 'Economy':
+        return 'Economy'
+    if source == 'Utility' and group in {'Server & Member Info', 'Extra Lookup', 'More Information',
+                                         'Server Extras', 'Profiles & Avatars'}:
+        return 'Information'
+    if source == 'Utility' and group == 'Bot Info & Support':
+        return 'General'
+    return SOURCE_CATEGORY.get(source, 'Server')
+
+
+def _prefix(ctx):
+    return getattr(ctx, 'clean_prefix', None) or getattr(ctx, 'prefix', None) or ','
+
+
+def _root(command):
+    return command.root_parent or command
+
+
+def _visible(command):
+    return not command.hidden and not any(parent.hidden for parent in command.parents)
+
+
+def command_categories(bot):
+    """Group registered commands by their existing catalog, including uncatalogued commands."""
+    categories = {name: [] for name in CATEGORY_ICONS}
+    roots = {cmd.name: cmd for cmd in bot.commands if _visible(cmd)}
+    assigned = set()
+    for category, (_, _, groups) in CATEGORIES.items():
+        for group, entries in groups.items():
+            for entry in entries:
+                if entry.startswith('!'):
+                    continue
+                command = bot.get_command(entry)
+                if command is None:
+                    continue
+                root = _root(command)
+                if root.name in roots and root.name not in assigned:
+                    categories[_target_category(category, group, root)].append(root)
+                    assigned.add(root.name)
+    categories['Utility'].extend(cmd for name, cmd in roots.items() if name not in assigned)
+    for entries in categories.values():
+        entries.sort(key=lambda cmd: cmd.name.casefold())
+    return categories
+
+
+def _count(commands_):
+    return sum(1 + sum(1 for child in cmd.walk_commands() if _visible(child))
+               if isinstance(cmd, commands.Group) else 1 for cmd in commands_)
+
+
+def _usage(ctx, cmd):
+    usage = cmd.extras.get('usage') or f'{cmd.qualified_name} {cmd.signature}'.strip()
+    return f'{_prefix(ctx)}{usage}'
+
+
+def _example(ctx, cmd):
+    example = cmd.extras.get('example')
+    if example:
+        return f'{_prefix(ctx)}{example}'
+    values = []
+    for param in cmd.clean_params.values():
+        if not param.required:
+            continue
+        name = param.name.lower()
+        if any(word in name for word in ('member', 'user', 'target')):
+            values.append('@user')
+        elif 'channel' in name:
+            values.append('#channel')
+        elif 'role' in name:
+            values.append('@role')
+        elif any(word in name for word in ('amount', 'count', 'number')):
+            values.append('1')
+        else:
+            values.append('some text')
+    return ' '.join([f'{_prefix(ctx)}{cmd.qualified_name}', *values])
+
+
+def _thumbnail(bot):
+    user = getattr(bot, 'user', None)
+    avatar = getattr(user, 'display_avatar', None)
+    return ui.Thumbnail(media=str(avatar.url)) if avatar else None
+
+
+def _section(text, bot):
+    thumbnail = _thumbnail(bot)
+    if thumbnail:
+        return ui.Section(ui.TextDisplay(text), accessory=thumbnail)
+    return ui.TextDisplay(text)
+
+
+def _intro():
+    return [banner('liability'), ui.TextDisplay(f'# liability\n{DESCRIPTION}')]
+
+
+def _links():
+    return ui.TextDisplay(f'[Website]({DOCS_URL}) · [Support]({SUPPORT_URL}) · [Invite]({INVITE_URL})')
+
+
+class OwnedHelpView(ui.LayoutView):
+    def __init__(self, ctx):
+        super().__init__(timeout=600)
+        self.owner_id = getattr(ctx.author, 'id', None)
+
+    async def interaction_check(self, interaction):
+        if self.owner_id is not None and interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
 
 
 class CategorySelect(ui.Select):
-    def __init__(self):
-        options = [
-            discord.SelectOption(label=name, description=desc[:100], emoji=E.CATEGORY.get(name), value=name)
-            for name, (desc, _page, _g) in CATEGORIES.items()
-        ]
-        super().__init__(placeholder="Select a category...", options=options)
+    def __init__(self, ctx, selected='Home'):
+        self.ctx = ctx
+        categories = command_categories(ctx.bot)
+        options = [discord.SelectOption(label='Home', description='Back to the overview', value='Home',
+                                        emoji='🏠', default=selected == 'Home')]
+        options.extend(discord.SelectOption(
+            label=name, description=f'{_count(entries):,} commands',
+            emoji=_category_icon(name), value=name, default=selected == name,
+        ) for name, entries in categories.items())
+        super().__init__(placeholder=selected, options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        view = category_view(self.values[0])
-        # Category page (ephemeral) ke andar se select kiya -> usi message ko update karo (original jaisa).
-        # Main help panel se select kiya -> pehli baar ek ephemeral page kholo.
+        selected = self.values[0]
+        view = main_panel(self.ctx) if selected == 'Home' else category_view(self.ctx, selected)
         if interaction.message and interaction.message.flags.ephemeral:
             await interaction.response.edit_message(view=view)
         else:
             await interaction.response.send_message(view=view, ephemeral=True)
 
 
-def select_row():
-    row = ui.ActionRow()
-    row.add_item(CategorySelect())
-    return row
+def select_row(ctx, selected='Home'):
+    return ui.ActionRow(CategorySelect(ctx, selected))
 
 
-def footer():
-    return ui.TextDisplay(HELP_HINT)
+def _category_pages(entries):
+    pages = ['']
+    for command in entries:
+        item = f'`{command.name}`'
+        if len(pages[-1]) + len(item) + 1 > 1400:
+            pages.append('')
+        pages[-1] = f'{pages[-1]} {item}'.strip()
+    return pages
 
 
-def category_view(name: str) -> ui.LayoutView:
-    _, page_desc, groups = CATEGORIES[name]
-    children = [ui.TextDisplay(f"## {E.CATEGORY.get(name, '')} {PAGE_TITLE.get(name, name)}\n-# {page_desc}"), sep()]
-    for group, cmds in groups.items():
-        notes = [c[1:] for c in cmds if c.startswith("!")]
-        codes = " ".join(f"`{c}`" for c in cmds if not c.startswith("!"))
-        children.append(ui.TextDisplay(f"__**{group}**__\n{codes}" + "".join(f"\n{n}" for n in notes)))
-    children += [sep(), select_row(), footer()]
+class CategoryPageButton(ui.Button):
+    def __init__(self, ctx, category, page, step, total):
+        super().__init__(emoji='◀️' if step < 0 else '▶️', style=discord.ButtonStyle.secondary,
+                         disabled=page + step < 0 or page + step >= total)
+        self.ctx, self.category, self.page = ctx, category, page + step
+
+    async def callback(self, interaction):
+        await interaction.response.edit_message(view=category_view(self.ctx, self.category, self.page))
+
+
+def category_view(ctx, name, page=0):
+    entries = command_categories(ctx.bot)[name]
+    pages = _category_pages(entries)
+    page = max(0, min(page, len(pages) - 1))
+    icon = _category_icon(name)
+    children = [*_intro(), sep(), ui.TextDisplay(f'## {icon} {name}\n{pages[page] or "No commands available."}')]
+    if len(pages) > 1:
+        children.extend([ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
+                         ui.ActionRow(CategoryPageButton(ctx, name, page, -1, len(pages)),
+                                      CategoryPageButton(ctx, name, page, 1, len(pages)))])
+    children.extend([sep(), _links(), sep(), select_row(ctx, name)])
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*children, accent_colour=ACCENT))
     return view
 
 
-def main_panel(bot: commands.Bot) -> ui.LayoutView:
+def main_panel(ctx):
+    categories = command_categories(ctx.bot)
+    count = sum(_count(entries) for entries in categories.values())
+    details = (f'> ⌘ Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
+               f'> ▣ Commands · `{count:,}`\n> ◆ Modules · `{len(categories)}`\n'
+               f'> ❔ Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
     view = ui.LayoutView(timeout=600)
+    view.add_item(ui.Container(*_intro(), sep(), _section(details, ctx.bot), sep(), _links(), sep(),
+                               select_row(ctx), accent_colour=ACCENT))
+    return view
+
+
+def _command_pages(command):
+    root = _root(command)
+    pages = [root]
+    if isinstance(root, commands.Group):
+        pages.extend(sorted((child for child in root.walk_commands() if _visible(child)),
+                            key=lambda child: child.qualified_name.casefold()))
+    if command not in pages:
+        pages.append(command)
+    return pages
+
+
+def _category_for(bot, command):
+    root = _root(command)
+    return next((name for name, entries in command_categories(bot).items() if root in entries), 'Utility')
+
+
+class CommandNavButton(ui.Button):
+    def __init__(self, ctx, pages, page, step):
+        super().__init__(emoji='◀️' if step < 0 else '▶️', style=discord.ButtonStyle.secondary,
+                         disabled=page + step < 0 or page + step >= len(pages))
+        self.ctx, self.pages, self.page = ctx, pages, page + step
+
+    async def callback(self, interaction):
+        await interaction.response.edit_message(view=command_view(self.ctx, self.pages[self.page]))
+
+
+class CommandCloseButton(ui.Button):
+    def __init__(self):
+        super().__init__(emoji='✕', style=discord.ButtonStyle.danger)
+
+    async def callback(self, interaction):
+        await interaction.response.defer()
+        await interaction.message.delete()
+
+
+class CommandSearch(ui.Modal, title='Search commands'):
+    query = ui.TextInput(label='Command', placeholder='e.g. ban', max_length=100)
+
+    def __init__(self, ctx):
+        super().__init__()
+        self.ctx = ctx
+
+    async def on_submit(self, interaction):
+        name = self.query.value.strip().lower()
+        command = self.ctx.bot.get_command(name)
+        if command is None:
+            return await interaction.response.send_message('Command not found.', ephemeral=True)
+        await interaction.response.send_message(view=command_view(self.ctx, command), ephemeral=True)
+
+
+class SearchButton(ui.Button):
+    def __init__(self, ctx):
+        super().__init__(emoji='🔍', style=discord.ButtonStyle.secondary)
+        self.ctx = ctx
+
+    async def callback(self, interaction):
+        await interaction.response.send_modal(CommandSearch(self.ctx))
+
+
+class HomeButton(ui.Button):
+    def __init__(self, ctx):
+        super().__init__(emoji='☰', style=discord.ButtonStyle.secondary)
+        self.ctx = ctx
+
+    async def callback(self, interaction):
+        await interaction.response.edit_message(view=main_panel(self.ctx))
+
+
+def command_view(ctx, command):
+    pages = _command_pages(command)
+    page = pages.index(command)
+    aliases = ' '.join(f'`{alias}`' for alias in command.aliases) or '`n/a`'
+    parameters = ' '.join(f'`{name}`' for name in command.clean_params) or '`n/a`'
+    permissions = command.extras.get('perm')
+    metadata = f'> ▰ Aliases · {aliases}\n> ☷ Parameters · {parameters}'
+    if permissions and permissions != 'None':
+        metadata += f'\n> 🔒 Permissions · `{permissions}`'
+    description = (command.help or command.description or 'No description available.').split('\n')[0][:500]
+    category = _category_for(ctx.bot, command)
+    usage = _usage(ctx, command).replace('```', '')[:900]
+    example = _example(ctx, command).replace('```', '')[:900]
+    view = OwnedHelpView(ctx)
     view.add_item(ui.Container(
-        ui.Section(
-            ui.TextDisplay(f"## {E.HELP} Help Panel\n> -# Select a category from the dropdown menu below to explore my commands."),
-            accessory=ui.Thumbnail(media=bot.user.display_avatar.url),
-        ),
-        sep(),
-        select_row(),
-        sep(),
-        ui.Section(
-            ui.TextDisplay(HELP_HINT),
-            accessory=ui.Button(label="Invite", url=INVITE_URL, style=discord.ButtonStyle.link),
-        ),
-        accent_colour=ACCENT,
+        ui.TextDisplay(f'# {command.qualified_name}\n{description}\n-# {category}'),
+        sep(), _section(metadata[:2000], ctx.bot), sep(),
+        ui.TextDisplay(f'**Usage**\n-# Syntax and an example\n```\nSyntax: {usage}\nExample: {example}\n```'),
+        sep(), ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
+        ui.ActionRow(CommandNavButton(ctx, pages, page, -1), CommandNavButton(ctx, pages, page, 1),
+                     HomeButton(ctx), CommandCloseButton(), SearchButton(ctx)), accent_colour=ACCENT,
     ))
     return view
 
 
-def command_embed(ctx, cmd: commands.Command) -> discord.Embed:
-    """Same layout as the tempban help embed in the video."""
-    e = discord.Embed(color=WHITE, title=f"Command: {cmd.qualified_name}",
-                      description=f"> {cmd.help or cmd.description or 'No description.'}")
-    e.set_author(name=ctx.author.name, icon_url=ctx.author.display_avatar.url)
-    e.add_field(name="Aliases", value=" ".join(f"`{a}`" for a in [cmd.name, *cmd.aliases]), inline=False)
-    params = ", ".join(cmd.clean_params) or "None"
-    e.add_field(name="Parameters", value=params, inline=False)
-    e.add_field(name="Information", value=cmd.extras.get("perm", "None"), inline=False)
-    usage = cmd.extras.get("usage") or f"{cmd.qualified_name} {cmd.signature}".strip()
-    e.add_field(name="Usage", value=f"```\nSyntax: {usage}\n```", inline=False)
-    return e
+class UsageHelpButton(ui.Button):
+    def __init__(self, ctx):
+        super().__init__(label='Help', emoji=E.HELP, style=discord.ButtonStyle.secondary)
+        self.ctx = ctx
+
+    async def callback(self, interaction):
+        await interaction.response.send_message(view=command_view(self.ctx, self.ctx.command), ephemeral=True)
 
 
-async def show_usage(ctx):
-    """Command ka "Command: ..." help embed bhejo - jab argument missing/galat ho (manual checks ke liye)."""
-    return await ctx.send(embed=command_embed(ctx, ctx.command))
+def usage_view(ctx, *, missing=None, invalid=False):
+    mention = getattr(getattr(ctx, 'author', None), 'mention', '')
+    if missing:
+        name = discord.utils.escape_markdown(str(missing))
+        message = f'You need to provide `{name}`.'
+    elif invalid:
+        message = 'Please check the arguments you provided.'
+    else:
+        message = 'Please check the command usage.'
+    lead = f'{mention} · ' if mention else ''
+    usage = _usage(ctx, ctx.command).replace('`', '')[:1000]
+    example = _example(ctx, ctx.command).replace('`', '')[:1000]
+    view = OwnedHelpView(ctx)
+    view.add_item(ui.Container(ui.TextDisplay(f'{E.WARN} {lead}{message}\n**Usage** `{usage}`\n-# Example: `{example}`'),
+                               sep(), ui.ActionRow(UsageHelpButton(ctx)), accent_colour=ACCENT))
+    return view
+
+
+async def show_usage(ctx, *, missing=None, invalid=False):
+    author = getattr(ctx, 'author', None)
+    mentions = discord.AllowedMentions(everyone=False, roles=False,
+                                       users=[author] if author and getattr(author, 'id', None) else False,
+                                       replied_user=False)
+    return await ctx.send(view=usage_view(ctx, missing=missing, invalid=invalid), allowed_mentions=mentions)
 
 
 class Help(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.command(name="help", description="Explore everything I can do")
+    @commands.command(name='help', description='Explore everything I can do')
     async def help(self, ctx: commands.Context, *, command: str | None = None):
         """Shows the help panel or details about a command."""
         if not command:
-            return await ctx.send(view=main_panel(self.bot))
+            return await ctx.send(view=main_panel(ctx))
         cmd = self.bot.get_command(command.lower())
         if cmd is None:
-            return await ctx.send(f"{E.CROSS} | No command named `{command}` found.")
-        await ctx.send(embed=command_embed(ctx, cmd))
+            safe_name = discord.utils.escape_mentions(discord.utils.escape_markdown(command[:100]))
+            return await ctx.send(f'{E.CROSS} · No command named `{safe_name}` found.',
+                                  allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=command_view(ctx, cmd))
 
 
 async def setup(bot):

@@ -4,8 +4,8 @@ from discord import ui
 from utils import emojis as E
 
 WHITE = 0xFFFFFF
-# Original ke help panel ki side wali patti ka colour (screenshot se liya)
-ACCENT = int((os.getenv("ACCENT_COLOR") or "484852"), 16)
+# White is the default accent throughout the bot; installations may override it.
+ACCENT = int((os.getenv("ACCENT_COLOR") or "FFFFFF"), 16)
 SUPPORT_URL = (os.getenv("SUPPORT_URL") or "https://discord.com")
 DOCS_URL = (os.getenv("DOCS_URL") or "https://discord.com")
 INVITE_URL = (os.getenv("INVITE_URL") or "https://discord.com")
@@ -36,11 +36,11 @@ def box(*children) -> ui.LayoutView:
 
 
 def success(text: str) -> ui.LayoutView:
-    return box(ui.TextDisplay(f"{E.TICK} | {text}"))
+    return box(ui.TextDisplay(f"{E.TICK} · {text}"))
 
 
 def error(text: str) -> ui.LayoutView:
-    return box(ui.TextDisplay(f"{E.CROSS} | {text}"))
+    return box(ui.TextDisplay(f"{E.CROSS} · {text}"))
 
 
 def spaced(title: str) -> str:

@@ -8,7 +8,7 @@ from discord import ui
 from discord.ext import commands
 from utils import db
 from utils import emojis as E
-from utils.ui import sep, error, status_view
+from utils.ui import sep, status_view
 from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view
 from utils.badwords import DEFAULT_WORDS
 
@@ -240,7 +240,7 @@ class Automod(commands.Cog):
         else:
             await db.execute("INSERT INTO automod_wl VALUES (?, ?, ?)", ctx.guild.id, target.id, kind)
             text = f"{target.mention} added to the automod whitelist."
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | {text}"), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · {text}"), timeout=None))
 
     # ---------------- engine
     def check(self, m: discord.Message, modules, words):
@@ -346,7 +346,7 @@ class Automod(commands.Cog):
         except discord.HTTPException:
             pass
         try:
-            await m.channel.send(view=panel(ui.TextDisplay(f"{E.WARN} | {m.author.mention}, {reason.lower()}."), timeout=None),
+            await m.channel.send(view=panel(ui.TextDisplay(f"{E.WARN} · {m.author.mention}, {reason.lower()}."), timeout=None),
                                  delete_after=5)
         except discord.HTTPException:
             pass

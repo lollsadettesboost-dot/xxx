@@ -13,6 +13,7 @@ class ExtensionLoadingTests(unittest.TestCase):
         script = textwrap.dedent('''
             import asyncio
             from pathlib import Path
+            from types import SimpleNamespace
             from unittest.mock import AsyncMock
             import discord
             from discord.ext import commands
@@ -38,6 +39,24 @@ class ExtensionLoadingTests(unittest.TestCase):
                         assert bot.get_command(name) is not None, name
                     assert bot.get_command('dev setstatus') is None
                     assert bot.get_command('dev setgame') is None
+                    from cogs.help import (_category_pages, _command_pages, _count, _example, _usage, _visible,
+                                           category_view, command_categories, command_view, main_panel)
+                    bot._connection.user = SimpleNamespace(display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))
+                    ctx = SimpleNamespace(bot=bot, prefix=',', clean_prefix=',', author=SimpleNamespace(id=1))
+                    categories = command_categories(bot)
+                    assert sum(_count(entries) for entries in categories.values()) == sum(
+                        1 for command in bot.walk_commands() if _visible(command))
+                    main_panel(ctx).to_components()
+                    for category, entries in categories.items():
+                        for page in range(len(_category_pages(entries))):
+                            category_view(ctx, category, page).to_components()
+                    for command in bot.walk_commands():
+                        if _visible(command):
+                            _usage(ctx, command)
+                            _example(ctx, command)
+                            _command_pages(command)
+                    for name in ('ban', 'automod', 'config', 'help', 'db read'):
+                        command_view(ctx, bot.get_command(name)).to_components()
                 finally:
                     for name in list(bot.extensions)[::-1]:
                         await bot.unload_extension(name)

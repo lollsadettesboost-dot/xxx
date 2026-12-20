@@ -3,8 +3,8 @@ from discord import ui
 from discord.ext import commands, tasks
 from utils import db
 from utils import emojis as E
-from utils.ui import qembed, sep, error, ACCENT
-from utils.components import finish, button, row, panel, header, Owned
+from utils.ui import qembed, sep, ACCENT
+from utils.components import button, row, panel, Owned
 
 
 class LiveLeaderboard(commands.Cog):
@@ -69,7 +69,7 @@ class LiveLeaderboard(commands.Cog):
                 channel = i.guild.get_channel(st["ch"])
                 msg = await channel.send(view=await self.build(i.guild, st["kind"]))
                 await db.execute("INSERT OR REPLACE INTO live_lb VALUES (?, ?, ?, ?)", i.guild_id, channel.id, msg.id, st["kind"])
-                await i.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} | Live leaderboard has been set up in {channel.mention}.")))
+                await i.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} · Live leaderboard has been set up in {channel.mention}.")))
             return panel(ui.TextDisplay(f"## LiveLeaderboard\n**Channel:** {('<#' + str(st['ch']) + '>') if st['ch'] else 'Not selected'}"),
                          sep(), row(ch), row(kind), row(button("Save", s.guard(save), discord.ButtonStyle.success)))
         await ctx.send(view=page())
