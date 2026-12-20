@@ -215,9 +215,9 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
             schedule.assert_awaited_once()
             self.assertTrue(schedule.await_args.args[2]['partial'])
 
-    async def test_db_read_confirms_partial_overwrite_from_attachment(self):
+    async def test_db_read_sqlite_confirms_partial_overwrite_from_attachment(self):
         with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
-            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+            await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         private = str(self.author.send.await_args.kwargs['view'].to_components())
         self.assertIn('polls', private)
         self.assertNotIn('private text', private)
@@ -244,9 +244,9 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('--allow-partial', command)
         self.assertIn('--overwrite', command)
 
-    async def test_db_read_stops_if_safety_backup_fails(self):
+    async def test_db_read_sqlite_stops_if_safety_backup_fails(self):
         with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
-            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+            await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         view = self.ctx.send.await_args.kwargs['view']
         confirm = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Confirm Partial Import')
         interaction = SimpleNamespace(user=self.author, response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
@@ -257,9 +257,9 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
         schedule.assert_not_awaited()
         self.assertIn('cancelled', interaction.followup.send.await_args.args[0])
 
-    async def test_db_read_stops_if_backup_cannot_be_sent(self):
+    async def test_db_read_sqlite_stops_if_backup_cannot_be_sent(self):
         with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
-            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+            await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         confirm = next(item for item in self.ctx.send.await_args.kwargs['view'].walk_children()
                        if getattr(item, 'label', None) == 'Confirm Partial Import')
         interaction = SimpleNamespace(user=self.author, response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
@@ -270,37 +270,37 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
         schedule.assert_not_awaited()
         self.assertIn('cancelled', interaction.followup.send.await_args.args[0])
 
-    async def test_db_read_inspects_actual_database_schema(self):
+    async def test_db_read_sqlite_inspects_actual_database_schema(self):
         await db.conn.execute('''CREATE TABLE economy_accounts (user_id INTEGER PRIMARY KEY, wallet INTEGER DEFAULT 0,
             bank INTEGER DEFAULT 0, daily INTEGER DEFAULT 0, weekly INTEGER DEFAULT 0,
             monthly INTEGER DEFAULT 0, work INTEGER DEFAULT 0, crime INTEGER DEFAULT 0)''')
         await db.conn.commit()
-        await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         preview = str(self.author.send.await_args.kwargs['view'].to_components())
         self.assertIn('economy', preview)
         self.assertIn('polls', preview)
         self.assertIn('Confirm Partial Import', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
-    async def test_db_read_rejects_incompatible_columns_before_confirmation(self):
+    async def test_db_read_sqlite_rejects_incompatible_columns_before_confirmation(self):
         await db.conn.execute('CREATE TABLE economy_accounts (user_id INTEGER PRIMARY KEY)')
         await db.conn.commit()
-        await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         self.assertIn('missing tables or columns', str(self.ctx.send.await_args.kwargs['view'].to_components()))
         self.author.send.assert_not_awaited()
         self.assertFalse(list(Path('data/legacy-pending').glob('*.json')))
 
-    async def test_db_read_accepts_replied_to_export(self):
+    async def test_db_read_sqlite_accepts_replied_to_export(self):
         attachment = self.ctx.message.attachments[0]
         self.ctx.message.attachments = []
         self.ctx.message.reference = SimpleNamespace(resolved=SimpleNamespace(attachments=[attachment]))
         with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
-            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+            await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         attachment.read.assert_awaited_once()
         self.assertIn('Confirm Partial Import', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
     async def test_owner_status_is_checked_again_before_safety_backup(self):
         with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
-            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+            await OwnerExtras.database_read_sqlite.callback(self.cog, self.ctx)
         self.cog.bot.is_owner.return_value = False
         confirm = next(item for item in self.ctx.send.await_args.kwargs['view'].walk_children()
                        if getattr(item, 'label', None) == 'Confirm Partial Import')

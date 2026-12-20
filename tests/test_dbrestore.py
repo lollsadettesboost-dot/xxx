@@ -68,21 +68,30 @@ class DatabaseRestoreTests(unittest.IsolatedAsyncioTestCase):
         attachment = SimpleNamespace(filename='backup.zip', size=len(payload), read=AsyncMock(return_value=payload))
         author = SimpleNamespace(id=1, send=AsyncMock())
         ctx = SimpleNamespace(author=author, send=AsyncMock(), message=SimpleNamespace(attachments=[attachment], reference=None))
-        await OwnerExtras.database_read.callback(OwnerExtras(None), ctx)
+        await OwnerExtras.database_read_sqlite.callback(OwnerExtras(None), ctx)
         instruction = str(author.send.await_args.kwargs['view'].to_components())
         self.assertIn('--bot-stopped --confirm-replace', instruction)
         staged = list(Path('data/restore-pending').glob('*.zip'))
         self.assertEqual(len(staged), 1)
         self.assertEqual(staged[0].stat().st_mode & 0o777, 0o600)
-        self.assertTrue(OwnerExtras.database_read.checks)
+        self.assertTrue(OwnerExtras.database_read_sqlite.checks)
 
     async def test_invalid_zip_is_removed_from_staging(self):
         attachment = SimpleNamespace(filename='bad.zip', size=3, read=AsyncMock(return_value=b'bad'))
         ctx = SimpleNamespace(author=SimpleNamespace(id=1, send=AsyncMock()), send=AsyncMock(),
                               message=SimpleNamespace(attachments=[attachment], reference=None))
-        await OwnerExtras.database_read.callback(OwnerExtras(None), ctx)
+        await OwnerExtras.database_read_sqlite.callback(OwnerExtras(None), ctx)
         self.assertFalse(list(Path('data/restore-pending').glob('*.zip')))
         ctx.author.send.assert_not_awaited()
+
+    async def test_db_read_still_accepts_current_sqlite_zip(self):
+        payload = self.archive.read_bytes()
+        attachment = SimpleNamespace(filename='backup.zip', size=len(payload), read=AsyncMock(return_value=payload))
+        author = SimpleNamespace(id=1, send=AsyncMock())
+        ctx = SimpleNamespace(author=author, send=AsyncMock(), message=SimpleNamespace(attachments=[attachment], reference=None))
+        await OwnerExtras.database_read.callback(OwnerExtras(None), ctx)
+        self.assertIn('--bot-stopped --confirm-replace', str(author.send.await_args.kwargs['view'].to_components()))
+        self.assertEqual(len(list(Path('data/restore-pending').glob('*.zip'))), 1)
 
 
 if __name__ == '__main__':
