@@ -14,7 +14,7 @@ from tools.import_legacy import MAX_EXPORT, build_plan, execute_plan, object_hoo
 from utils import db, postgres_restore
 
 SOURCE_KEYS = frozenset(('guild_configs', 'music_247', 'bot_vc_last', 'economy', 'xp', 'birthdays', 'afk', 'highlights',
-                         'cases', 'warns', 'invite_tracker', 'notify_jobs'))
+                         'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor'))
 KNOWN_OTHER_KEYS = frozenset(('moderation_notes', 'warns', 'giveaways', 'sticky', 'reminders', 'booster_state',
                               'massdm', 'bot_config', 'cases', 'polls', 'todos', 'tags', 'temp_bans',
                               'server_stats', 'mute_history', 'channel_perms', 'scraper_cfg', 'scraper_cursor',
@@ -23,8 +23,15 @@ KNOWN_OTHER_KEYS = frozenset(('moderation_notes', 'warns', 'giveaways', 'sticky'
 KNOWN_CONFIG_FIELDS = frozenset(('perksSystemConfig', 'customMessages', 'antiMinorsConfig', 'antinukeConfig',
                                  'ticketConfig', 'filterConfig', 'modlogChannel', 'muteRole', 'reactionRoles',
                                  'automodExempt', 'warnThresholds', 'appealConfig', 'medicConfig', 'pingRoles',
-                                 'boosterRoles', '_generalCfg', 'ketoConfig', 'welcomeConfig.logging'))
+                                 'boosterRoles', '_generalCfg', 'ketoConfig', 'welcomeConfig.logging', 'autoroles',
+                                 'birthdayChannel', 'userTimezones', 'customCommands', 'aliases', 'autoResponders',
+                                 'pingOnJoinConfig', 'levelingEnabled', 'welcomeConfig', 'goodbyeConfig', 'joinToCreate',
+                                 'starboardConfig', 'bumpReminder', 'counters', 'moderationEnabled', 'moderationCustom',
+                                 'disabledCommands', 'ignoreList', 'reactionTriggers', 'antiraidConfig', 'blacklistWords',
+                                 'confessions', 'fakePerms'))
 MAPPING_VERSION = '1'
+KNOWN_DIAGNOSTICS = frozenset(('scraper_cfg.sources_need_verification', 'scraper_cfg.existing',
+                               'scraper_cursor.existing_or_missing'))
 
 
 async def fetch_source(url):
@@ -68,6 +75,17 @@ def apply_source(path, rows):
             invalid[key + '.invalid'] += 1
             continue
         prepared[key] = (digest, decoded)
+        if key == 'guild_configs' and isinstance(decoded, dict) and 'ketoConfig' in decoded:
+            revision = hashlib.sha256(('keto-v1\0' + digest).encode('utf-8')).hexdigest()
+            prepared['guild_configs.ketoConfig.v1'] = (revision, decoded['ketoConfig'])
+
+    def plan_key(key, value):
+        if key == 'guild_configs.ketoConfig.v1':
+            return build_plan({'guild_configs': {'ketoConfig': value}})
+        if key == 'guild_configs' and isinstance(value, dict):
+            value = {name: entry for name, entry in value.items() if name != 'ketoConfig'}
+        return build_plan({key: value}, overwrite=True)
+
     uri = path.resolve().as_uri() + '?mode=rw'
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as connection:
         try:
@@ -78,18 +96,22 @@ def apply_source(path, rows):
             changed = {key: (revision, value) for key, (revision, value) in prepared.items() if previous.get(key) != revision}
             if not changed:
                 for key, (_, value) in prepared.items():
-                    _, skipped = build_plan({key: value}, overwrite=True)
+                    _, skipped = plan_key(key, value)
                     invalid.update(skipped)
+                if 'scraper_cfg' in prepared:
+                    invalid.pop('scraper_cfg.sources_need_verification', None)
+                    if connection.execute('SELECT 1 FROM video_scraper_sources WHERE operator_id=0 LIMIT 1').fetchone():
+                        invalid['scraper_cfg.sources_need_verification'] += 1
                 connection.commit()
                 return Counter(), invalid
             plan, unsupported = [], invalid
-            for key, (_, value) in changed.items():
-                operations, skipped = build_plan({key: value}, overwrite=True)
+            for key, (_, value) in sorted(changed.items(), key=lambda item: item[0] == 'scraper_cursor'):
+                operations, skipped = plan_key(key, value)
                 plan.extend(operations)
                 unsupported.update(skipped)
             for key, (_, value) in prepared.items():
                 if key not in changed:
-                    _, skipped = build_plan({key: value}, overwrite=True)
+                    _, skipped = plan_key(key, value)
                     unsupported.update(skipped)
             preview(connection, plan)
             # A separate reader sees the committed database while the write lock
@@ -99,6 +121,10 @@ def apply_source(path, rows):
                     safety_backup(reader)
             counts, conflicts = execute_plan(connection, plan)
             unsupported.update(conflicts)
+            if 'scraper_cfg' in prepared:
+                unsupported.pop('scraper_cfg.sources_need_verification', None)
+                if connection.execute('SELECT 1 FROM video_scraper_sources WHERE operator_id=0 LIMIT 1').fetchone():
+                    unsupported['scraper_cfg.sources_need_verification'] += 1
             connection.executemany('INSERT INTO source_import_revisions VALUES (?,?) '
                                    'ON CONFLICT(key) DO UPDATE SET revision=excluded.revision',
                                    [(key, revision) for key, (revision, _) in changed.items()])
@@ -134,6 +160,12 @@ async def refresh_caches(bot):
         cog.words.clear()
         for guild, word in await db.fetchall('SELECT guild_id,word FROM banned_words'):
             cog.words.setdefault(guild, set()).add(word)
+    if cog := bot.get_cog('Keto'):
+        cog.configs.clear()
+        for guild, enabled, delete, restricted in await db.fetchall('SELECT guild_id,enabled,delete_original,restricted FROM keto_settings'):
+            cog.configs[guild] = {'enabled': bool(enabled), 'delete': bool(delete), 'restricted': bool(restricted), 'channels': set()}
+        for guild, channel in await db.fetchall('SELECT guild_id,channel_id FROM keto_channels'):
+            cog.get_config(guild)['channels'].add(channel)
     if cog := bot.get_cog('SourceFilter'):
         from cogs.sourcefilter import default_config
         cog.configs = {guild: {**default_config(), **json.loads(value)}
@@ -174,8 +206,12 @@ async def synchronize(bot):
     if unsupported or other:
         categories = set(other)
         for category in unsupported:
-            if category.startswith('guild_configs.') and category.removeprefix('guild_configs.') in KNOWN_CONFIG_FIELDS:
+            if category in KNOWN_DIAGNOSTICS:
                 categories.add(category)
+            elif category.startswith('guild_configs.') and category.removeprefix('guild_configs.') in KNOWN_CONFIG_FIELDS:
+                categories.add(category)
+            elif category.startswith('guild_configs.') and category.endswith('.invalid') and category.split('.')[1] in KNOWN_CONFIG_FIELDS:
+                categories.add('guild_configs.' + category.split('.')[1] + '.invalid_or_partial')
             elif category.split('.', 1)[0] in SOURCE_KEYS:
                 categories.add(category.split('.', 1)[0] + '.invalid_or_partial')
             else:

@@ -165,6 +165,68 @@ def build_plan(data, *, overwrite=False):
     def reject(category):
         unsupported[category] += 1
 
+    for guild, config in mapping(data.get('scraper_cfg', {}), 'scraper_cfg.invalid').items():
+        try:
+            guild = number(guild)
+            enabled = config.get('enabled', False)
+            target = number(config['targetChannelId']) if config.get('targetChannelId') else None
+            schedule, appearance = config.get('schedule', {}), config.get('embedConfig', {})
+            count, millis, randomize = schedule.get('count', 5), schedule.get('intervalMs', 3600000), schedule.get('randomize', True)
+            if (type(enabled) is not bool or type(count) is not int or not 1 <= count <= 100 or
+                    type(millis) is not int or not 60000 <= millis <= (MAX_ID - int(time.time())) * 1000 or millis % 1000 or
+                    type(randomize) is not bool):
+                raise ValueError('Invalid scraper schedule.')
+            prefix = config.get('renamePrefix', 'liability')
+            title, description, footer = (appearance.get(name, '') for name in ('title', 'description', 'footer'))
+            colour = appearance.get('color', 0xFFFFFF)
+            if (not isinstance(prefix, str) or len(prefix) > 2000 or
+                    not all(isinstance(value, str) and len(value) <= 4096 for value in (title, description, footer)) or
+                    type(colour) is not int or not 0 <= colour <= 0xFFFFFF):
+                raise ValueError('Invalid scraper appearance.')
+            if len(description) > 2000 or len(footer) > 500 or len(title) > 1000 or len(prefix) > 70:
+                reject('scraper_cfg.appearance_partial')
+            sources = config.get('sources', [])
+            if not isinstance(sources, list) or len(sources) > 25:
+                raise ValueError('Invalid scraper sources.')
+            parsed_sources, source_ids = [], set()
+            for source in sources:
+                try:
+                    channel, label = number(source['channelId']), source.get('label', '')
+                    if channel == target or channel in source_ids or not isinstance(label, str) or len(label) > 80:
+                        raise ValueError('Invalid scraper source.')
+                    source_ids.add(channel)
+                    parsed_sources.append((guild, channel, 0, label))
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    reject('scraper_cfg.sources_invalid')
+            seconds = millis // 1000
+            next_run = int(time.time()) + max(30, seconds // count)
+            add('scraper.config', 'INSERT OR IGNORE INTO video_scrapers '
+                '(guild_id,enabled,target_id,count,interval,randomize,prefix,title,description,footer,colour,next_run) '
+                'SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM video_scraper_sources WHERE guild_id=?)',
+                (guild, int(enabled), target, count, seconds, int(randomize), prefix, title, description, footer, colour, next_run, guild))
+            for source in parsed_sources:
+                add('scraper.sources', 'INSERT OR IGNORE INTO video_scraper_sources '
+                    '(guild_id,channel_id,operator_id,label) VALUES (?,?,?,?)', source)
+            if parsed_sources:
+                reject('scraper_cfg.sources_need_verification')
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            reject('scraper_cfg.invalid')
+
+    for guild, cursors in mapping(data.get('scraper_cursor', {}), 'scraper_cursor.invalid').items():
+        try:
+            guild = number(guild)
+            if not isinstance(cursors, dict):
+                raise ValueError('Invalid scraper cursors.')
+            for channel, cursor in cursors.items():
+                try:
+                    add('scraper.cursor', 'UPDATE video_scraper_sources SET cursor=?,item_index=1000000 '
+                        'WHERE guild_id=? AND channel_id=? AND operator_id=0 AND cursor IS NULL',
+                        (number(cursor), guild, number(channel)))
+                except (ValueError, TypeError):
+                    reject('scraper_cursor.invalid')
+        except (ValueError, TypeError):
+            reject('scraper_cursor.invalid')
+
     cases_data = mapping(data.get('cases', {}), 'cases.invalid')
     cases = mapping(cases_data.get('cases', {}), 'cases.records.invalid')
     counters = mapping(cases_data.get('caseCounter', {}), 'cases.counters.invalid')
@@ -377,7 +439,7 @@ def build_plan(data, *, overwrite=False):
              'pingOnJoinConfig', 'levelingEnabled', 'welcomeConfig', 'goodbyeConfig', 'joinToCreate',
              'starboardConfig', 'bumpReminder', 'counters', 'moderationEnabled', 'moderationCustom',
              'disabledCommands', 'ignoreList', 'reactionTriggers', 'antiraidConfig', 'blacklistWords',
-             'confessions', 'fakePerms', 'antinukeConfig', 'filterConfig'}
+             'confessions', 'fakePerms', 'antinukeConfig', 'filterConfig', 'ketoConfig'}
     for field, values in cfg.items():
         if field not in known:
             if values:
@@ -386,7 +448,20 @@ def build_plan(data, *, overwrite=False):
         values = mapping(values, 'guild_configs.' + field + '.invalid')
         for key, value in values.items():
             try:
-                if field == 'autoroles':
+                if field == 'ketoConfig':
+                    guild = number(key)
+                    if not isinstance(value, dict):
+                        raise ValueError('Invalid keto settings.')
+                    enabled, delete, channels = value.get('enabled', False), value.get('deleteOriginal', False), value.get('channelIds')
+                    if type(enabled) is not bool or type(delete) is not bool or (channels is not None and not isinstance(channels, list)):
+                        raise ValueError('Invalid keto settings.')
+                    channel_ids = [number(channel) for channel in channels] if channels is not None else []
+                    add('keto.config', 'INSERT OR IGNORE INTO keto_settings (guild_id,enabled,delete_original,restricted) '
+                        'SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM keto_channels WHERE guild_id=?)',
+                        (guild, int(enabled), int(delete), int(channels is not None), guild))
+                    for channel in channel_ids:
+                        add('keto.channels', 'INSERT OR IGNORE INTO keto_channels (guild_id,channel_id) VALUES (?,?)', (guild, channel))
+                elif field == 'autoroles':
                     guild, role = number(key), number(value)
                     if overwrite:
                         add('autoroles', 'DELETE FROM autoroles WHERE guild_id=?', (guild,))
@@ -645,7 +720,7 @@ def build_plan(data, *, overwrite=False):
 
     for key, value in data.items():
         if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last',
-                       'cases', 'warns', 'invite_tracker', 'notify_jobs') and value:
+                       'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor') and value:
             reject(key)
     return plan, unsupported
 
@@ -677,9 +752,13 @@ def preview(connection, plan):
 
 def execute_plan(connection, plan):
     """Apply a validated plan; keep existing notification jobs and targets intact."""
-    applied, conflicts, new_jobs = Counter(), Counter(), set()
+    applied, conflicts, new_jobs, new_scrapers, new_keto = Counter(), Counter(), set(), set(), set()
     for category, statement, values in plan:
         if category == 'notify.targets' and values[0] not in new_jobs:
+            continue
+        if category == 'scraper.sources' and values[0] not in new_scrapers:
+            continue
+        if category == 'keto.channels' and values[0] not in new_keto:
             continue
         cursor = connection.execute(statement, values)
         if cursor.rowcount > 0:
@@ -689,6 +768,18 @@ def execute_plan(connection, plan):
                 new_jobs.add(values[0])
             else:
                 conflicts['notify_jobs.existing'] += 1
+        elif category == 'scraper.config':
+            if cursor.rowcount:
+                new_scrapers.add(values[0])
+            else:
+                conflicts['scraper_cfg.existing'] += 1
+        elif category == 'keto.config':
+            if cursor.rowcount:
+                new_keto.add(values[0])
+            else:
+                conflicts['guild_configs.ketoConfig'] += 1
+        elif category == 'scraper.cursor' and cursor.rowcount == 0:
+            conflicts['scraper_cursor.existing_or_missing'] += 1
         elif category in ('cases.records', 'warns.records', 'invite_tracker.records') and cursor.rowcount == 0:
             conflicts[category + '.existing'] += 1
     return applied, conflicts
