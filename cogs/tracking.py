@@ -7,9 +7,7 @@ from discord import ui
 from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db
-from utils import emojis as E
-from utils.ui import error, success, box, link_row, VOTE_URL, WHITE
-from utils.components import panel
+from utils.ui import error, success, box, VOTE_URL, WHITE
 
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 UTC = datetime.timezone.utc
@@ -25,6 +23,7 @@ class Tracking(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.invites: dict[int, dict[str, int]] = {}
+        self.source_invite_times = {}
         self.voice_start: dict[tuple, float] = {}
         self.web_runner = None
 
@@ -86,6 +85,7 @@ class Tracking(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, m: discord.Member):
+        self.source_invite_times.pop((m.guild.id, m.id), None)
         old = self.invites.get(m.guild.id, {})
         try:
             new = await m.guild.invites()
@@ -97,8 +97,8 @@ class Tracking(commands.Cog):
             return
         fake = (discord.utils.utcnow() - m.created_at).days < 7  # 7 din se naya account = fake
         await db.execute("INSERT OR REPLACE INTO invited_by VALUES (?, ?, ?, ?)", m.guild.id, m.id, used.inviter.id, used.code)
-        await db.execute(f"INSERT INTO invite_stats (guild_id, user_id, joins, fake) VALUES (?, ?, 1, ?) ON CONFLICT(guild_id, user_id) "
-                         f"DO UPDATE SET joins=joins+1, fake=fake+?", m.guild.id, used.inviter.id, int(fake), int(fake))
+        await db.execute("INSERT INTO invite_stats (guild_id, user_id, joins, fake) VALUES (?, ?, 1, ?) ON CONFLICT(guild_id, user_id) "
+                         "DO UPDATE SET joins=joins+1, fake=fake+?", m.guild.id, used.inviter.id, int(fake), int(fake))
 
     @commands.Cog.listener()
     async def on_member_remove(self, m: discord.Member):
@@ -123,7 +123,15 @@ class Tracking(commands.Cog):
         """See who invited a member."""
         user = user or ctx.author
         r = await db.fetchone("SELECT inviter_id, code FROM invited_by WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id)
-        await ctx.send(view=box(ui.TextDisplay(f"**{user.display_name}** was invited by <@{r[0]}> (code `{r[1]}`)." if r else f"I don't know who invited **{user.display_name}**.")))
+        if not r:
+            return await ctx.send(view=box(ui.TextDisplay(f"I don't know who invited **{user.display_name}**.")))
+        entry = self.source_invite_times.get((ctx.guild.id, user.id))
+        joined = getattr(user, 'joined_at', None)
+        joined_at = int(joined.timestamp()) if joined is not None else (entry[2] if entry and entry[:2] == r else None)
+        details = f"**{user.display_name}** was invited by <@{r[0]}> (code `{r[1]}`)."
+        if joined_at is not None:
+            details += f"\nJoined: <t:{joined_at}:R>"
+        await ctx.send(view=box(ui.TextDisplay(details)))
 
     @commands.command(name="invited", extras={"perm": "None", "usage": "invited [@user]"})
     async def invited(self, ctx, user: discord.Member = None):
