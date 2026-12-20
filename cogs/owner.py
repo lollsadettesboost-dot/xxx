@@ -54,6 +54,10 @@ import discord as _discord
 EMOJI_DIR = "emoji_images"
 
 
+class EmojiRenameError(Exception):
+    pass
+
+
 class EmojiTools(commands.Cog):
     """Bot ke application emojis upload karo aur slots se jodo (utils/emojis.py ke constants badal jaate hain)."""
 
@@ -72,11 +76,39 @@ class EmojiTools(commands.Cog):
         _json.dump(d, open("data/emojis.json", "w"), indent=1)
 
     async def _existing(self):
-        """Bot ke saare application emojis EK baar fetch karo (pehle har emoji ke liye alag fetch hota tha - wahi slow tha)."""
-        return {e.name: e for e in await self.bot.fetch_application_emojis()}
+        """Rename legacy application emojis in place before looking up upload names."""
+        emojis = await self.bot.fetch_application_emojis()
+        failed = []
+        for index, emoji in enumerate(emojis):
+            if not emoji.name.lower().startswith("hedwig"):
+                continue
+            name = "liability" + emoji.name[len("hedwig"):]
+            if len(name) > 32:
+                failed.append(f"{emoji.name}: new name exceeds 32 characters")
+                continue
+            try:
+                emojis[index] = await emoji.edit(name=name)
+            except _discord.HTTPException as ex:
+                failed.append(f"{emoji.name}: {(ex.text or '')[:80]}")
+
+        # A previous run may have renamed an emoji before saving its local reference.
+        by_id = {str(emoji.id): emoji for emoji in emojis if emoji.name.startswith("liability")}
+        saved = self._load()
+        changed = False
+        for slot, value in saved.items():
+            match = _re.fullmatch(r"<a?:hedwig[^:]*:(\d+)>", value, _re.IGNORECASE) if isinstance(value, str) else None
+            if match and match.group(1) in by_id:
+                saved[slot] = str(by_id[match.group(1)])
+                changed = True
+        if changed:
+            self._save(saved)
+            E.reload()
+        if failed:
+            raise EmojiRenameError("; ".join(failed))
+        return {e.name: e for e in emojis}
 
     async def _upload(self, slot: str, data: bytes, existing: dict | None = None):
-        name = f"hedwig_{slot}"[:32]
+        name = f"liability_{slot}"[:32]
         if existing is None:
             existing = await self._existing()
         if old := existing.get(name):
@@ -125,13 +157,16 @@ class EmojiTools(commands.Cog):
         if not ctx.message.attachments:
             return await show_usage(ctx)
         try:
-            e = await self._upload(slot, await ctx.message.attachments[0].read())
+            async with self._sync_lock:
+                e = await self._upload(slot, await ctx.message.attachments[0].read())
+                d = self._load()
+                d[slot] = str(e)
+                self._save(d)
+                E.reload()
         except _discord.HTTPException as ex:
             return await ctx.send(view=error(f"Upload failed: {ex.text}"))
-        d = self._load()
-        d[slot] = str(e)
-        self._save(d)
-        E.reload()
+        except EmojiRenameError as ex:
+            return await ctx.send(view=error(f"Emoji rename failed: {ex}"))
         await ctx.send(view=success(f"`{slot}` ab {e} hai."))
 
     async def sync_folder(self, only=None, force=False):
@@ -142,7 +177,7 @@ class EmojiTools(commands.Cog):
         if not _os.path.isdir(EMOJI_DIR):
             return 0, ["folder nahi mila"]
         async with self._sync_lock:
-            slots, d, bad = set(E.all_slots()), self._load(), []
+            slots, bad = set(E.all_slots()), []
             todo = []
             for fn in sorted(_os.listdir(EMOJI_DIR)):
                 slot, ext = _os.path.splitext(fn)
@@ -154,11 +189,14 @@ class EmojiTools(commands.Cog):
                 existing = await self._existing()
             except _discord.HTTPException as ex:
                 return 0, [f"fetch: {(ex.text or '')[:40]}"]
+            except EmojiRenameError as ex:
+                return 0, [f"rename: {ex}"]
+            d = self._load()
             sem, done = _asyncio.Semaphore(4), 0
 
             async def one(slot, fn):
                 nonlocal done
-                name = f"hedwig_{slot}"[:32]
+                name = f"liability_{slot}"[:32]
                 if not force and name in existing:
                     d[slot] = str(existing[name])  # pehle se hai - bas json mein jod do
                     return
@@ -186,6 +224,15 @@ class EmojiTools(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         """Pehli baar start par (data/emojis.json na ho) emoji_images apne aap upload ho jaate hain."""
+        try:
+            async with self._sync_lock:
+                await self._existing()
+        except _discord.HTTPException as ex:
+            print(f"[emojis] rename fetch failed: {ex}")
+            return
+        except EmojiRenameError as ex:
+            print(f"[emojis] rename failed: {ex}")
+            return
         if _os.getenv("AUTO_SYNC_EMOJIS", "true").lower() != "true" or _os.path.exists("data/emojis.json"):
             return
         done, bad = await self.sync_folder()
