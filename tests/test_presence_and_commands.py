@@ -10,7 +10,6 @@ from discord.gateway import DiscordWebSocket
 from cogs.help import Help
 from cogs.devpanel import DevPanel
 from cogs.utility import Utility
-from utils import emojis
 from utils.mobile_presence import enable_mobile_presence
 
 
@@ -39,19 +38,29 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(Help.help, commands.Command)
         self.assertNotIsInstance(Help.help, commands.HybridCommand)
 
-    async def test_prefix_conversion_preserves_other_names(self):
-        self.assertEqual(emojis.replace_legacy_prefix('Hedwig_help'), 'liability_help')
-        self.assertEqual(emojis.replace_legacy_prefix('other'), 'other')
-
-    async def test_imported_application_emoji_uses_new_prefix(self):
+    async def test_imported_application_emoji_keeps_its_name(self):
         bot = SimpleNamespace(fetch_application_emojis=AsyncMock(return_value=[]),
                               create_application_emoji=AsyncMock())
         status = SimpleNamespace(edit=AsyncMock())
         ctx = SimpleNamespace(send=AsyncMock(return_value=status))
         read = AsyncMock(return_value=b'image')
         with patch('cogs.devpanel.card', return_value=None), patch('cogs.devpanel.asyncio.sleep', new_callable=AsyncMock):
-            await DevPanel(bot).upload(ctx, [('Hedwig_help', read)])
-        bot.create_application_emoji.assert_awaited_once_with(name='liability_help', image=b'image')
+            await DevPanel(bot).upload(ctx, [('custom_help', read)])
+        bot.create_application_emoji.assert_awaited_once_with(name='custom_help', image=b'image')
+
+    async def test_repeated_message_is_processed_only_once(self):
+        with patch.dict(os.environ, {'TOKEN': 'dummy'}, clear=False):
+            import main
+            bot = main.Liability()
+            first = SimpleNamespace(id=101, author=SimpleNamespace(bot=False))
+            second = SimpleNamespace(id=102, author=SimpleNamespace(bot=False))
+            with patch.object(bot, 'process_commands', new_callable=AsyncMock) as process:
+                await bot.on_message(first)
+                await bot.on_message(first)
+                await bot.on_message(second)
+                self.assertEqual(process.await_count, 2)
+                self.assertEqual([call.args[0].id for call in process.await_args_list], [101, 102])
+            await bot.close()
 
     async def test_invite_fallback_does_not_request_slash_commands(self):
         user = SimpleNamespace(id=123, name='bot', display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))

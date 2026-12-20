@@ -96,45 +96,32 @@ class EmojiTools(commands.Cog):
                 _os.unlink(path)
 
     async def _existing(self):
-        """Rename legacy application emojis in place before looking up upload names."""
+        """Fetch application emojis and reconcile saved references by ID."""
         saved = self._load(strict=True)
         emojis = await self.bot.fetch_application_emojis()
-        failed = []
-        for index, emoji in enumerate(emojis):
-            if not emoji.name.lower().startswith("hedwig"):
-                continue
-            name = E.replace_legacy_prefix(emoji.name)
-            if len(name) > 32:
-                failed.append(f"{emoji.name}: new name exceeds 32 characters")
-                continue
-            try:
-                emojis[index] = await emoji.edit(name=name)
-            except _discord.HTTPException as ex:
-                failed.append(f"{emoji.name}: {(ex.text or '')[:80]}")
-
-        # A previous run may have renamed an emoji before saving its local reference.
+        # Reconcile saved references with the current application emoji IDs.
         by_id = {str(emoji.id): emoji for emoji in emojis if emoji.name.startswith("liability")}
         changed = False
         for slot, value in saved.items():
-            match = _re.fullmatch(r"<a?:hedwig[^:]*:(\d+)>", value, _re.IGNORECASE) if isinstance(value, str) else None
+            match = _re.fullmatch(r"<a?:[^:]+:(\d+)>", value) if isinstance(value, str) else None
             if match and match.group(1) in by_id:
-                saved[slot] = str(by_id[match.group(1)])
-                changed = True
+                current = str(by_id[match.group(1)])
+                if value != current:
+                    saved[slot] = current
+                    changed = True
         # Rebuild missing slot references from the existing application emojis.
         # Ambiguous names are left alone rather than choosing a different image.
         for slot in E.all_slots():
             if slot in saved:
                 continue
-            names = {f"hedwig_{slot}"[:32], f"liability_{slot}"[:32]}
-            matches = [emoji for emoji in emojis if emoji.name.lower() in names]
+            name = f"liability_{slot}"[:32]
+            matches = [emoji for emoji in emojis if emoji.name.lower() == name]
             if len(matches) == 1:
                 saved[slot] = str(matches[0])
                 changed = True
         if changed:
             self._save(saved)
             E.reload()
-        if failed:
-            raise EmojiRenameError("; ".join(failed))
         return {e.name: e for e in emojis}
 
     @staticmethod
@@ -305,6 +292,49 @@ class EmojiTools(commands.Cog):
             E.reload()
             return done, bad
 
+    @emojis.command(name="renameprefix", extras={"perm": "Bot Owner", "usage": "emojis renameprefix <old_prefix>"})
+    @commands.is_owner()
+    async def emojis_renameprefix(self, ctx, old_prefix: str):
+        """Rename application emojis with a chosen prefix, preserving their IDs."""
+        if not old_prefix or "liability".startswith(old_prefix.casefold()):
+            return await show_usage(ctx)
+        async with self._sync_lock:
+            try:
+                saved = self._load(strict=True)
+                emojis = await self.bot.fetch_application_emojis()
+            except _discord.HTTPException as ex:
+                return await ctx.send(view=error(f"Unable to fetch emojis: {ex.text}"))
+            except EmojiRenameError as ex:
+                return await ctx.send(view=error(str(ex)))
+            occupied = {emoji.name.casefold(): emoji.id for emoji in emojis}
+            renamed, failed = {}, []
+            for emoji in emojis:
+                if not emoji.name.casefold().startswith(old_prefix.casefold()):
+                    continue
+                name = "liability" + emoji.name[len(old_prefix):]
+                if len(name) > 32 or (name.casefold() in occupied and occupied[name.casefold()] != emoji.id):
+                    failed.append(emoji.name)
+                    continue
+                try:
+                    updated = await emoji.edit(name=name)
+                    occupied[name.casefold()] = emoji.id
+                    renamed[str(emoji.id)] = updated
+                except _discord.HTTPException:
+                    failed.append(emoji.name)
+            changed = False
+            for slot, value in saved.items():
+                match = _re.fullmatch(r"<a?:[^:]+:(\d+)>", value) if isinstance(value, str) else None
+                if match and match.group(1) in renamed:
+                    saved[slot] = str(renamed[match.group(1)])
+                    changed = True
+            if changed:
+                self._save(saved)
+                E.reload()
+        result = f"Renamed **{len(renamed)}** emojis."
+        if failed:
+            result += "\nCould not rename: " + ", ".join(failed[:6])
+        await ctx.send(view=success(result))
+
     @emojis.command(name="sync")
     @commands.is_owner()
     async def emojis_sync(self, ctx, mode: str = ""):
@@ -329,7 +359,7 @@ class EmojiTools(commands.Cog):
             return
         if _os.getenv("AUTO_SYNC_EMOJIS", "true").lower() != "true" or had_saved_map:
             return
-        known_names = {f"{prefix}_{slot}"[:32] for prefix in ("hedwig", "liability") for slot in E.all_slots()}
+        known_names = {f"liability_{slot}"[:32] for slot in E.all_slots()}
         if any(name.lower() in known_names for name in existing):
             print("[emojis] ambiguous existing emoji names; automatic sync skipped")
             return
