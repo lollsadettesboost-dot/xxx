@@ -1,5 +1,7 @@
 """Owner-only shortcuts that respect the existing developer controls."""
 import asyncio
+import io
+import logging
 import os
 import secrets
 import sqlite3
@@ -10,11 +12,12 @@ from contextlib import closing
 
 import aiosqlite
 import discord
+import psycopg
 from discord import ui
 from discord.ext import commands
 from cogs.devpanel import DevPanel, EXEC_ON
 from cogs.devpanel import backup_zip
-from utils import db
+from utils import db, postgres_restore
 from utils.components import confirm_view
 from utils.dbrestore import MAX_ARCHIVE, current_database, extract_checked, pending_path
 from utils.maintenance import schedule_maintenance
@@ -50,7 +53,66 @@ class OwnerExtras(commands.Cog):
     @database.command(name='read', aliases=['import'])
     @commands.is_owner()
     async def database_read(self, ctx):
-        """Read a source JSON export or stage a current database ZIP."""
+        """Restore source JSON to PostgreSQL or stage a current SQLite ZIP."""
+        attachment = await self.database_attachment(ctx)
+        if attachment and attachment.filename.lower().endswith('.zip'):
+            return await self.database_read_sqlite.callback(self, ctx)
+        if not attachment or not attachment.filename.lower().endswith(('.json', '.json.gz')):
+            return await ctx.send(view=error('Attach or reply to a source JSON or JSON.gz database backup.'))
+        if not 0 < attachment.size <= MAX_ARCHIVE:
+            return await ctx.send(view=error('Choose a database backup up to 24 MB.'))
+        try:
+            url = postgres_restore.database_url()
+            payload = await attachment.read()
+            entries = await asyncio.to_thread(postgres_restore.parse_backup, payload,
+                                              compressed=attachment.filename.lower().endswith('.gz'))
+        except postgres_restore.BackupError as exc:
+            return await ctx.send(view=error(str(exc)))
+        except (discord.HTTPException, asyncio.TimeoutError):
+            return await ctx.send(view=error('Could not download the database backup.'))
+
+        used = False
+        async def confirm(interaction):
+            nonlocal used
+            if used:
+                return await interaction.response.send_message('This restore was already used. Run `db read` again.', ephemeral=True)
+            used = True
+            if not await self.bot.is_owner(interaction.user):
+                used = False
+                return await interaction.response.send_message('Only the bot owner can restore data.', ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
+            async def send_backup(data, filename):
+                await interaction.user.send(file=discord.File(io.BytesIO(data), filename=filename),
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+            try:
+                count = await postgres_restore.restore(url, entries, send_backup)
+            except postgres_restore.CommitUncertain:
+                return await interaction.followup.send('PostgreSQL did not confirm the restore result. Check the database before retrying.', ephemeral=True)
+            except postgres_restore.BackupError as exc:
+                return await interaction.followup.send(str(exc), ephemeral=True)
+            except postgres_restore.BackupDeliveryError:
+                return await interaction.followup.send('Could not send the safety backup by DM. No restore was committed.', ephemeral=True)
+            except psycopg.errors.UndefinedTable:
+                return await interaction.followup.send('The PostgreSQL database has no `bot_kv` table. Check `DATABASE_URL`.', ephemeral=True)
+            except (psycopg.errors.UndefinedColumn, psycopg.errors.InvalidColumnReference):
+                return await interaction.followup.send('The PostgreSQL `bot_kv` table has an incompatible schema.', ephemeral=True)
+            except psycopg.errors.LockNotAvailable:
+                return await interaction.followup.send('PostgreSQL is busy. Stop other bots using this database and try again.', ephemeral=True)
+            except (psycopg.Error, OSError) as exc:
+                logging.error('PostgreSQL restore failed: %s', type(exc).__name__)
+                return await interaction.followup.send('PostgreSQL restore failed. Check the connection, permissions and bot logs.', ephemeral=True)
+            await interaction.followup.send(f'Restored **{count}** PostgreSQL keys. A safety backup was sent by DM. '
+                                            'The current bot continues to use SQLite.', ephemeral=True)
+
+        await ctx.send(view=confirm_view(ctx,
+            f'Restore **{len(entries)}** keys to the PostgreSQL `bot_kv` table? Matching keys will be overwritten. '
+            'A safety backup will be sent by DM first. Stop other bots writing to this database while restoring. '
+            'This bot uses SQLite; its active data will not change.',
+            'Confirm Restore', confirm, on_cancel_text='Restore cancelled.', timeout=300))
+
+    async def database_attachment(self, ctx):
         attachments = ctx.message.attachments
         reference = ctx.message.reference
         if not attachments and reference:
@@ -61,9 +123,15 @@ class OwnerExtras(commands.Cog):
                 except (discord.HTTPException, asyncio.TimeoutError):
                     original = None
             attachments = getattr(original, 'attachments', [])
-        if not attachments:
+        return attachments[0] if attachments else None
+
+    @database.command(name='readsqlite', aliases=['importsqlite'])
+    @commands.is_owner()
+    async def database_read_sqlite(self, ctx):
+        """Stage a source JSON export or current SQLite ZIP for offline import."""
+        attachment = await self.database_attachment(ctx)
+        if not attachment:
             return await ctx.send(view=error('Attach or reply to a source JSON/JSON.gz export or a current database ZIP.'))
-        attachment = attachments[0]
         if attachment.filename.lower().endswith(('.json', '.json.gz')):
             return await self.stage_legacy(ctx, attachment, confirm_restore=True)
         if not attachment.filename.lower().endswith('.zip') or not 0 < attachment.size <= MAX_ARCHIVE:
