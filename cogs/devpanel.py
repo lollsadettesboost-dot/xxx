@@ -26,10 +26,9 @@ CATS = {
     "info": ("Info & Status", "Stats, latency, system", [
         ("dev botinfo", "Bot statistics"), ("dev ping", "Latency"), ("dev uptime", "Uptime"),
         ("dev sys", "System info"), ("dev rtt", "Round-trip test")]),
-    "control": ("Bot Control", "Restart, shutdown, presence, sync", [
+    "control": ("Bot Control", "Restart, shutdown and presence", [
         ("dev restart", "Restart and report time taken"), ("dev shutdown", "Shut down"),
-        ("dev setgame <text>", "Change activity"), ("dev setstatus <status>", "online/idle/dnd/invisible"),
-        ("dev sync", "Sync slash commands")]),
+        ("dev setgame <text>", "Change activity"), ("dev setstatus <status>", "online/idle/dnd/invisible")]),
     "ext": ("Extensions", "Load, unload, reload cogs", [
         ("dev load <cog>", "Load"), ("dev unload <cog>", "Unload"),
         ("dev reload <cog|~>", "Reload one or all"), ("dev listcogs", "Cog status")]),
@@ -469,10 +468,6 @@ class DevPanel(commands.Cog):
         await self.bot.change_presence(status=discord.Status(names[status.lower()]), activity=ctx.guild and ctx.guild.me.activity)
         await ctx.send(view=success(f"Status set to `{status}`."))
 
-    @dev.command(name="sync")
-    async def dev_sync(self, ctx):
-        await ctx.send(view=success(f"Synced `{len(await self.bot.tree.sync())}` slash commands."))
-
     # ---------- extensions ----------
     async def ext(self, ctx, action, names):
         ok, bad = 0, []
@@ -723,6 +718,7 @@ class DevPanel(commands.Cog):
         have = {e.name for e in await self.bot.fetch_application_emojis()}
         done, skipped, bad = 0, 0, []
         for name, read in items:
+            name = E.replace_legacy_prefix(name)[:32]
             if name in have:
                 skipped += 1
                 continue

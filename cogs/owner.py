@@ -46,11 +46,14 @@ async def setup(bot):
 
 # ================= Custom emoji manager (bot owner only) =================
 import asyncio as _asyncio
+import hashlib as _hashlib
+import io as _io
 import json as _json
 import os as _os
 import re as _re
 import tempfile as _tempfile
 import discord as _discord
+from PIL import Image as _Image, ImageChops as _ImageChops, ImageStat as _ImageStat
 
 EMOJI_DIR = "emoji_images"
 
@@ -100,7 +103,7 @@ class EmojiTools(commands.Cog):
         for index, emoji in enumerate(emojis):
             if not emoji.name.lower().startswith("hedwig"):
                 continue
-            name = "liability" + emoji.name[len("hedwig"):]
+            name = E.replace_legacy_prefix(emoji.name)
             if len(name) > 32:
                 failed.append(f"{emoji.name}: new name exceeds 32 characters")
                 continue
@@ -133,6 +136,65 @@ class EmojiTools(commands.Cog):
         if failed:
             raise EmojiRenameError("; ".join(failed))
         return {e.name: e for e in emojis}
+
+    @staticmethod
+    def _same_image(first: bytes, second: bytes) -> bool:
+        # Discord may resize an uploaded emoji. Compare the visible pixels after
+        # normalizing both images, allowing for minor resampling differences.
+        images = []
+        for data in (first, second):
+            with _Image.open(_io.BytesIO(data)) as image:
+                rgba = image.convert("RGBA").resize((32, 32), _Image.Resampling.LANCZOS)
+            background = _Image.new("RGBA", rgba.size, "white")
+            images.append(_Image.alpha_composite(background, rgba).convert("RGB"))
+        return max(_ImageStat.Stat(_ImageChops.difference(*images)).mean) <= 3
+
+    def _save_help_state(self, emoji_id, digest):
+        _os.makedirs("data", exist_ok=True)
+        with open("data/help-image.json", "w") as file:
+            _json.dump({"id": emoji_id, "sha256": digest}, file)
+
+    async def _refresh_help(self, existing):
+        """Install the requested help image without touching other emoji slots."""
+        path = _os.path.join(EMOJI_DIR, "help.png")
+        if not _os.path.isfile(path):
+            return
+        with open(path, "rb") as file:
+            image = file.read()
+        digest = _hashlib.sha256(image).hexdigest()
+        state_path = "data/help-image.json"
+        try:
+            with open(state_path) as file:
+                state = _json.load(file)
+        except (OSError, ValueError):
+            state = {}
+        old = existing.get("liability_help")
+        temporary_name = f"liability_help_{digest[:12]}"
+        temporary = existing.get(temporary_name)
+        saved = self._load(strict=True)
+
+        if old and state == {"id": old.id, "sha256": digest}:
+            return
+        if old and not temporary and self._same_image(await old.read(), image):
+            updated = old
+        else:
+            if temporary:
+                if not self._same_image(await temporary.read(), image):
+                    raise EmojiRenameError("help image update name is already in use")
+                updated = temporary
+            else:
+                updated = await self.bot.create_application_emoji(name=temporary_name, image=image)
+            # Save the new ID before deleting the old emoji, so a failure can be retried.
+            saved["help"] = str(updated)
+            self._save(saved)
+            E.reload()
+            if old:
+                await old.delete()
+            updated = await updated.edit(name="liability_help")
+        saved["help"] = str(updated)
+        self._save(saved)
+        E.reload()
+        self._save_help_state(updated.id, digest)
 
     async def _upload(self, slot: str, data: bytes, existing: dict | None = None):
         name = f"liability_{slot}"[:32]
@@ -190,6 +252,9 @@ class EmojiTools(commands.Cog):
                 d[slot] = str(e)
                 self._save(d)
                 E.reload()
+                if slot == "help" and _os.path.isfile(_os.path.join(EMOJI_DIR, "help.png")):
+                    with open(_os.path.join(EMOJI_DIR, "help.png"), "rb") as file:
+                        self._save_help_state(e.id, _hashlib.sha256(file.read()).hexdigest())
         except _discord.HTTPException as ex:
             return await ctx.send(view=error(f"Upload failed: {ex.text}"))
         except EmojiRenameError as ex:
@@ -254,13 +319,15 @@ class EmojiTools(commands.Cog):
         try:
             async with self._sync_lock:
                 existing = await self._existing()
-        except _discord.HTTPException as ex:
+                had_saved_map = _os.path.exists("data/emojis.json")
+                await self._refresh_help(existing)
+        except (_discord.HTTPException, OSError) as ex:
             print(f"[emojis] rename fetch failed: {ex}")
             return
         except EmojiRenameError as ex:
             print(f"[emojis] rename failed: {ex}")
             return
-        if _os.getenv("AUTO_SYNC_EMOJIS", "true").lower() != "true" or _os.path.exists("data/emojis.json"):
+        if _os.getenv("AUTO_SYNC_EMOJIS", "true").lower() != "true" or had_saved_map:
             return
         known_names = {f"{prefix}_{slot}"[:32] for prefix in ("hedwig", "liability") for slot in E.all_slots()}
         if any(name.lower() in known_names for name in existing):

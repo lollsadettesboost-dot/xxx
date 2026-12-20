@@ -55,6 +55,10 @@ BAR_RIGHT_EMPTY = "▱"  # safed, right side gol
 BAR_RIGHT_FULL = "▰"   # neela right cap (song poora hone par)
 
 
+def replace_legacy_prefix(name: str) -> str:
+    return "liability" + name[len("hedwig"):] if name.lower().startswith("hedwig") else name
+
+
 def is_custom(e: str) -> bool:
     return isinstance(e, str) and e.startswith(("<:", "<a:"))
 
