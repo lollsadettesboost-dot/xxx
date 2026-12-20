@@ -3,9 +3,8 @@ import discord
 from discord import ui
 from discord.ext import commands
 from utils import db
-from utils import emojis as E
 from utils.ui import qembed, sep, success, error, box
-from utils.components import finish, button, row, panel, header, Owned, TextModal
+from utils.components import finish, button, row, panel, Owned, TextModal
 from utils.variables import VARIABLES, fill
 from cogs.tickets import blocks_to_items
 
@@ -184,7 +183,7 @@ class GreetSetup(Owned):
         return panel(
             ui.TextDisplay(f"## Normal Message — {self.label}"), sep(),
             ui.TextDisplay(f"**Channel:** {self.channel_text}{self.delete_after_text()}\n\n**Message:**\n{msg}"), sep(),
-            ui.TextDisplay(f"-# Use brace-style variables such as `{{user.mention}}`, `{{guild.name}}`, and `{{guild.count}}` in your message."),
+            ui.TextDisplay("-# Use brace-style variables such as `{user.mention}`, `{guild.name}`, and `{guild.count}` in your message."),
             self.delete_after_row(),
             row(button("Edit Message", self.guard(edit), discord.ButtonStyle.primary), button("Variables", self.guard(self.variables))),
             row(button("Save & Finish", self.guard(save_cb), discord.ButtonStyle.success), button("Cancel", self.guard(self.cancel), discord.ButtonStyle.danger)),
@@ -430,6 +429,12 @@ class Greet(commands.Cog, name="Greet & Farewell"):
         """Reset the welcome configuration."""
         await self._reset(ctx, "greet")
 
+    @greet.command(name="off", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def greet_off(self, ctx):
+        """Disable the welcome message."""
+        await self._reset(ctx, "greet")
+
     # ---- farewell
     @commands.group(name="farewell", aliases=["goodbye"], invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
     async def farewell(self, ctx):
@@ -452,6 +457,12 @@ class Greet(commands.Cog, name="Greet & Farewell"):
     @commands.has_permissions(manage_guild=True)
     async def farewell_reset(self, ctx):
         """Reset the farewell configuration."""
+        await self._reset(ctx, "farewell")
+
+    @farewell.command(name="off", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def farewell_off(self, ctx):
+        """Disable the farewell message."""
         await self._reset(ctx, "farewell")
 
     @commands.command(name="variables", extras={"perm": "None"})

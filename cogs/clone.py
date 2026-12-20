@@ -12,10 +12,11 @@ import discord
 from discord import ui
 from discord.ext import commands
 
-from utils.components import send_confirm
+from utils.components import AdminPanel, TextModal, header, panel, row, send_confirm
 from utils import db
+from utils.banners import banner
 from utils.public_fetch import fetch_public, validate_url
-from utils.ui import box, error
+from utils.ui import box, error, sep
 
 MEDIA_EXT = re.compile(r'\.(?:mp4|mov|webm|mkv|avi|gif|png|jpg|jpeg|webp|heic)$', re.I)
 VIDEO_EXT = re.compile(r'\.(?:mp4|mov|webm|mkv|avi|gif)$', re.I)
@@ -63,6 +64,78 @@ def media_urls(message):
     return result
 
 
+class ClonePanel(AdminPanel):
+    def __init__(self, ctx, cog):
+        super().__init__(ctx)
+        self.cog = cog
+
+    async def allowed(self, interaction):
+        if (interaction.user.id != self.author_id or interaction.guild_id != self.guild_id or
+                not await self.cog.bot.is_owner(interaction.user)):
+            await interaction.response.send_message('This panel belongs to the bot owner.', ephemeral=True)
+            return False
+        return True
+
+    async def view(self):
+        select = ui.Select(placeholder='Choose what to copy...', options=[
+            discord.SelectOption(label=label, value=value) for label, value in (
+                ('Server structure', 'server'), ('Category', 'category'), ('Channel media', 'media'),
+                ('Distribute videos', 'paid'), ('Stop media copy', 'stop'), ('Hide channels', 'hide'), ('Restore visibility', 'unhide'))])
+
+        async def choose(interaction):
+            if not await self.allowed(interaction):
+                return
+            action = select.values[0]
+            fields = {
+                'server': [('Source server ID', '', False, True), ('Target server ID', '', False, True),
+                           ('Options', '', False, False, 'noroles, nocategories, nochannels...')],
+                'category': [('Source server ID', '', False, True), ('Target server ID', '', False, True), ('Category ID', '', False, True)],
+                'media': [('Source channel ID', '', False, True), ('Target channel ID', '', False, True),
+                          ('Naming options', '', False, False, 'prefix mode padding start extension')],
+                'paid': [('Source server ID', '', False, True), ('Target server ID', '', False, True),
+                         ('First target channel ID', '', False, True), ('Second target channel ID', '', False, True),
+                         ('Naming options', '', False, False, 'prefix mode padding start extension')],
+                'stop': [('Target channel ID', '', False, True)],
+                'hide': [('Server ID', '', False, True), ('Count', '20', False, False)],
+                'unhide': [('Server ID', '', False, True)],
+            }[action]
+
+            async def submit(i, values):
+                counts = {'server': 2, 'category': 3, 'media': 2, 'paid': 4, 'stop': 1, 'hide': 1, 'unhide': 1}
+                required = counts[action]
+                if any(not value.strip().isdigit() for value in values[:required]):
+                    return await i.response.send_message('Enter numeric IDs.', ephemeral=True)
+                ids = [int(value.strip()) for value in values[:required]]
+                methods = {'server': self.cog.clone_server, 'category': self.cog.clone_category,
+                           'media': self.cog.clone_media, 'paid': self.cog.clone_paid,
+                           'stop': self.cog.stop_media, 'hide': self.cog.hide, 'unhide': self.cog.unhide}
+                callback = methods[action].callback.__get__(self.cog)
+                if action == 'server':
+                    return await self.run(i, callback, *ids, options=values[2].strip())
+                if action == 'hide':
+                    count = values[1].strip() or '20'
+                    if not count.isdigit():
+                        return await i.response.send_message('Enter a whole number of channels.', ephemeral=True)
+                    return await self.run(i, callback, *ids, int(count))
+                if action in ('media', 'paid'):
+                    settings = values[required].strip().split()
+                    if len(settings) > 5:
+                        return await i.response.send_message('Use prefix mode padding start extension.', ephemeral=True)
+                    options = (settings + ['liability', 'prefix', '2', '1', 'keep'][len(settings):])
+                    try:
+                        options[2], options[3] = int(options[2]), int(options[3])
+                    except ValueError:
+                        return await i.response.send_message('Padding and start must be whole numbers.', ephemeral=True)
+                    return await self.run(i, callback, *ids, *options)
+                await self.run(i, callback, *ids)
+            await interaction.response.send_modal(TextModal('Clone Setup', fields, submit))
+
+        select.callback = choose
+        return panel(banner('liability'), header(self.ctx.guild, '> Configure a copy.'), sep(),
+                     ui.TextDisplay('### Clone\nChoose an action. Existing destination content is kept. '
+                                    'Copying or changing visibility requires confirmation.'), sep(), row(select))
+
+
 class Clone(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -80,6 +153,8 @@ class Clone(commands.Cog):
     @commands.is_owner()
     async def clone(self, ctx):
         """Copy server structures without deleting the destination's existing objects."""
+        if ctx.guild:
+            return await ctx.send(view=await ClonePanel(ctx, self).view())
         await ctx.send(view=box(ui.TextDisplay('### Clone\n`clone server <source server ID> <target server ID> [options]`\n'
                                               '`clone category <source server ID> <target server ID> <category ID>`\n'
                                               '`clone media <source channel ID> <target channel ID> [prefix mode padding start extension]`\n'

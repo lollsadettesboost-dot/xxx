@@ -59,6 +59,8 @@ class AntiNukeRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleted_channel_recreated_only_for_untrusted_actor(self):
         await Security.an_recovery.callback(self.cog, self.ctx, 'on')
+        self.bot.user.name = 'liability'
+        self.cog.punish = AsyncMock()
         self.entry.action = discord.AuditLogAction.channel_delete
         async def audit_logs(**kwargs):
             yield self.entry
@@ -67,12 +69,54 @@ class AntiNukeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.resource.clone.assert_awaited_once()
         self.assertIn('new ID', self.owner.send.await_args.args[0])
 
-    async def test_threshold_and_module_preferences_do_not_disable_original_antinuke(self):
-        await Security.an_threshold.callback(self.cog, self.ctx, 7)
+    async def test_deletion_recovery_waits_for_the_configured_threshold(self):
+        await Security.an_recovery.callback(self.cog, self.ctx, 'on')
+        await Security.an_threshold.callback(self.cog, self.ctx, 2)
+        self.bot.user.name = 'liability'
+        self.cog.punish = AsyncMock()
+        self.entry.action = discord.AuditLogAction.channel_delete
+        self.entry.id = 2001
+        async def audit_logs(**kwargs):
+            yield self.entry
+        self.guild.audit_logs = audit_logs
+        await self.cog.recover_deleted(self.resource, discord.AuditLogAction.channel_delete)
+        self.resource.clone.assert_not_awaited()
+        self.entry.id = 2002
+        await self.cog.recover_deleted(self.resource, discord.AuditLogAction.channel_delete)
+        self.resource.clone.assert_awaited_once()
+        self.cog.punish.assert_awaited_once()
+
+    async def test_previously_informational_settings_do_not_silently_change_protection(self):
+        await db.execute('INSERT INTO antinuke_source_options (guild_id,threshold) VALUES (?,?)', 1, 7)
+        await db.execute('INSERT INTO antinuke_source_modules VALUES (?,?,?)', 1, 'ban', 0)
+        self.assertTrue(await self.cog.module_enabled(1, 'ban'))
+        self.assertTrue(await self.cog.should_trigger(1, 3, 'ban', 1))
+
+    async def test_new_threshold_and_module_settings_are_enforced(self):
+        await Security.an_threshold.callback(self.cog, self.ctx, 3)
         await Security.an_module.callback(self.cog, self.ctx, 'ban', 'off')
-        self.assertEqual((await db.fetchone('SELECT enabled FROM antinuke WHERE guild_id=?', 1))[0], 1)
-        self.assertEqual((await db.fetchone('SELECT enabled FROM antinuke_source_modules WHERE guild_id=? AND name=?', 1, 'ban'))[0], 0)
-        self.assertIn('stay active and act immediately', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        self.assertFalse(await self.cog.should_trigger(1, 3, 'ban', 1))
+        await Security.an_module.callback(self.cog, self.ctx, 'ban', 'on')
+        self.assertFalse(await self.cog.should_trigger(1, 3, 'ban', 1))
+        self.assertFalse(await self.cog.should_trigger(1, 3, 'ban', 2))
+        self.assertTrue(await self.cog.should_trigger(1, 3, 'ban', 3))
+        self.assertFalse(await self.cog.should_trigger(1, 3, 'ban', 3))
+
+    async def test_real_audit_handler_respects_threshold_and_disabled_module(self):
+        self.bot.user.name = 'liability'
+        self.cog.punish = AsyncMock()
+        await Security.an_threshold.callback(self.cog, self.ctx, 2)
+        self.entry.action = discord.AuditLogAction.ban
+        self.entry.id = 1001
+        await self.cog.on_audit_log_entry_create(self.entry)
+        self.cog.punish.assert_not_awaited()
+        self.entry.id = 1002
+        await self.cog.on_audit_log_entry_create(self.entry)
+        self.cog.punish.assert_awaited_once()
+        await Security.an_module.callback(self.cog, self.ctx, 'ban', 'off')
+        self.entry.id = 1003
+        await self.cog.on_audit_log_entry_create(self.entry)
+        self.cog.punish.assert_awaited_once()
 
     async def test_extra_prune_monitor_is_opt_in(self):
         self.cog.punish = AsyncMock()

@@ -143,7 +143,7 @@ class Logging(commands.Cog):
         """Enable logging."""
         await self._toggle(ctx, True)
 
-    @logging.command(name="disable", extras={"perm": "Manage Server"})
+    @logging.command(name="disable", aliases=["off"], extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def log_disable(self, ctx):
         """Disable logging."""

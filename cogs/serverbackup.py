@@ -13,11 +13,57 @@ from discord import ui
 from discord.ext import commands
 
 from utils import db
+from utils.banners import banner
+from utils.components import AdminPanel, TextModal, button, confirm_view, header, panel, row
+from utils.maintenance import schedule_maintenance
 from utils.serverbackup import snapshot_server
-from utils.ui import box, error, success
+from utils.serverrestore import RestoreBlocked, validate_snapshot
+from utils.ui import box, error, sep, success
 
 MAX_BACKUPS = 15
 MAX_BYTES = 64 * 1024 * 1024
+
+
+class ServerBackupPanel(AdminPanel):
+    def __init__(self, ctx, cog):
+        super().__init__(ctx)
+        self.cog = cog
+
+    async def allowed(self, interaction):
+        if interaction.user.id != self.author_id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message('This panel belongs to another user.', ephemeral=True)
+            return False
+        return True
+
+    async def view(self):
+        async def create(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                if not values[0].strip().isdigit():
+                    return await i.response.send_message('Enter a whole number of messages.', ephemeral=True)
+                await self.run(i, self.cog.create.callback.__get__(self.cog), int(values[0]))
+            await interaction.response.send_modal(TextModal('Create Server Backup', [('Messages per channel', '50', False, True, '0–200')], submit))
+
+        async def list_backups(interaction):
+            await self.run(interaction, self.cog.list_backups.callback.__get__(self.cog))
+
+        async def manage(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                ident, action = values[0].strip(), values[1].strip().lower()
+                choices = {'info': self.cog.info, 'delete': self.cog.delete, 'load': self.cog.load,
+                           'restore': self.cog.restore_from_discord}
+                if action not in choices:
+                    return await i.response.send_message('Choose info, delete, load or restore.', ephemeral=True)
+                await self.run(i, choices[action].callback.__get__(self.cog), ident)
+            await interaction.response.send_modal(TextModal('Manage Server Backup', [
+                ('Backup ID', '', False, True), ('Action', '', False, True, 'info, delete, load or restore')], submit))
+
+        return panel(banner('liability'), header(self.ctx.guild, '> Manage server backups.'), sep(),
+                     ui.TextDisplay('### Server Backups\nCreate or inspect backups, get manual restore instructions, or restore after confirmation.'), sep(),
+                     row(button('Create', create), button('List', list_backups), button('Manage', manage)))
 
 
 class ServerBackup(commands.Cog):
@@ -47,7 +93,7 @@ class ServerBackup(commands.Cog):
     @commands.guild_only()
     async def server(self, ctx):
         """Manage server snapshots."""
-        await ctx.send(view=box(ui.TextDisplay('### Server Backups\n`server create [0–200]` · `server list` · `server info <id>` · `server load <id>` · `server delete <id>`')))
+        await ctx.send(view=await ServerBackupPanel(ctx, self).view())
 
     @server.command(name='create', aliases=['save', 'backup'])
     @commands.guild_only()
@@ -124,7 +170,7 @@ class ServerBackup(commands.Cog):
             await db.execute('DELETE FROM server_backups WHERE id=?', backup_id.lower())
         await ctx.send(view=success('Backup deleted.'))
 
-    @server.command(name='load', aliases=['restore'])
+    @server.command(name='load')
     @commands.guild_only()
     async def load(self, ctx, backup_id: str):
         """Provide the offline restore command for a backup you own."""
@@ -140,6 +186,36 @@ class ServerBackup(commands.Cog):
         except discord.HTTPException:
             return await ctx.send(view=error('I could not DM the restore instructions.'))
         await ctx.send(view=success('Offline restore instructions sent by DM.'))
+
+    @server.command(name='restore')
+    @commands.guild_only()
+    @commands.is_owner()
+    async def restore_from_discord(self, ctx, backup_id: str):
+        """Confirm an offline restore and restart the bot for maintenance."""
+        if not await self.bot.is_owner(ctx.author):
+            return await ctx.send(view=error('Only the bot owner can restart the bot for a restore.'))
+        if not re.fullmatch(r'[0-9a-fA-F]{8}', backup_id):
+            return await ctx.send(view=error('Backup not found or not yours.'))
+        backup = await self.owned(ctx, backup_id)
+        if not backup:
+            return await ctx.send(view=error('Backup not found or not yours.'))
+        try:
+            validate_snapshot(json.loads(backup[4]))
+        except (RestoreBlocked, ValueError, TypeError):
+            return await ctx.send(view=error('This backup is incomplete or invalid and cannot be restored.'))
+
+        async def confirm(interaction):
+            if interaction.guild_id != ctx.guild.id or not await self.owned(ctx, backup_id):
+                return await interaction.response.send_message('The backup is no longer available.', ephemeral=True)
+            await schedule_maintenance(self.bot, interaction, {
+                'kind': 'server', 'backup': backup_id.lower(), 'guild_id': ctx.guild.id, 'user_id': interaction.user.id,
+            })
+
+        await ctx.send(view=confirm_view(ctx,
+            'Restore this backup? Current channels, messages, ordinary roles and emojis will be deleted. '
+            'The bot will stop and restart; another running instance blocks the restore. '
+            'A safety snapshot is saved, but Discord errors can leave a partial restore.',
+            'Confirm Restore', confirm))
 
 
 async def setup(bot):

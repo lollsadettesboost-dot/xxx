@@ -1,7 +1,8 @@
 import asyncio
-import datetime
 import logging
+import time
 import weakref
+from collections import OrderedDict, deque
 import discord
 from discord import ui
 from discord.ext import commands
@@ -18,15 +19,20 @@ PROTECTIONS = {
     "Anti Channel Create": A.channel_create, "Anti Channel Delete": A.channel_delete,
     "Anti Channel Update": A.channel_update, "Anti Role Create": A.role_create,
     "Anti Role Delete": A.role_delete, "Anti Role Update": A.role_update,
-    "Anti Webhook Create": A.webhook_create, "Anti Guild Update": A.guild_update,
+    "Anti Webhook Create": A.webhook_create, "Anti Webhook Delete": A.webhook_delete, "Anti Guild Update": A.guild_update,
     "Anti Emoji Delete": A.emoji_delete, "Anti Everyone Ping": None,
 }
 NOT_CONFIGURED = "Antinuke is not configured. Run `antinuke enable` first."
 SOURCE_MODULES = ('ban', 'kick', 'channelDelete', 'channelCreate', 'roleDelete', 'roleCreate', 'webhook',
                   'dangerousRole', 'botAdd', 'prune', 'everyoneMention', 'guildUpdate', 'integrationUpdate')
 EXTRA_MODULES = ('dangerousRole', 'prune', 'integrationUpdate')
-SOURCE_NOTE = ('Existing AntiNuke protections stay active and act immediately. '
+SOURCE_NOTE = ('New settings take effect when saved. Previously informational settings remain inactive until saved again. '
                'Dangerous-role, prune and integration monitoring are optional and off by default.')
+ACTION_MODULES = {
+    A.ban: 'ban', A.kick: 'kick', A.channel_delete: 'channelDelete', A.channel_create: 'channelCreate',
+    A.role_delete: 'roleDelete', A.role_create: 'roleCreate', A.webhook_create: 'webhook',
+    A.webhook_delete: 'webhook', A.bot_add: 'botAdd', A.guild_update: 'guildUpdate',
+}
 
 
 async def antinuke_row(guild_id):
@@ -79,11 +85,18 @@ class Security(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.recovery_locks = weakref.WeakValueDictionary()
+        self.actions = OrderedDict()
+        self.seen_actions = OrderedDict()
+        self.action_lock = asyncio.Lock()
+        self.audit_locks = weakref.WeakValueDictionary()
+        self.audit_results = OrderedDict()
 
     async def cog_load(self):
         await db.conn.executescript('''
           CREATE TABLE IF NOT EXISTS antinuke_source_options (guild_id INTEGER PRIMARY KEY, threshold INTEGER, recovery INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS antinuke_source_modules (guild_id INTEGER, name TEXT, enabled INTEGER, PRIMARY KEY(guild_id,name));
+          CREATE TABLE IF NOT EXISTS antinuke_runtime_threshold (guild_id INTEGER PRIMARY KEY, count INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS antinuke_runtime_modules (guild_id INTEGER NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL, PRIMARY KEY(guild_id,name));
         ''')
         await db.conn.commit()
 
@@ -142,17 +155,18 @@ class Security(commands.Cog):
     @antinuke.command(name='threshold')
     @owner_or_extraowner()
     async def an_threshold(self, ctx, count: int):
-        """Store the source threshold without delaying existing protection."""
+        """Set the number of actions within ten seconds before punishment."""
         if not 1 <= count <= 1000000:
             return await ctx.send(view=error('Choose a positive threshold up to 1,000,000.'))
         await db.execute('INSERT INTO antinuke_source_options (guild_id,threshold) VALUES (?,?) '
                          'ON CONFLICT(guild_id) DO UPDATE SET threshold=excluded.threshold', ctx.guild.id, count)
-        await ctx.send(view=success(f'Threshold saved: **{count}** (informational). {SOURCE_NOTE}'))
+        await db.execute('INSERT OR REPLACE INTO antinuke_runtime_threshold VALUES (?,?)', ctx.guild.id, count)
+        await ctx.send(view=success(f'Threshold set to **{count}** actions in 10 seconds. {SOURCE_NOTE}'))
 
     @antinuke.command(name='module')
     @owner_or_extraowner()
     async def an_module(self, ctx, name: str, state: str):
-        """Save a source module preference without disabling existing protection."""
+        """Enable or disable an AntiNuke monitor."""
         name = next((module for module in SOURCE_MODULES if module.casefold() == name.casefold()), None)
         if not name or state.lower() not in ('on', 'off'):
             return await ctx.send(view=error('Choose a listed module and on or off.'))
@@ -161,17 +175,20 @@ class Security(commands.Cog):
             return await ctx.send(view=error('I need View Audit Log to monitor that module.'))
         await db.execute('INSERT INTO antinuke_source_modules VALUES (?,?,?) '
                          'ON CONFLICT(guild_id,name) DO UPDATE SET enabled=excluded.enabled', ctx.guild.id, name, int(enabled))
-        detail = (f'Optional **{name}** monitoring is **{state.lower()}**. It can punish the actor immediately.'
-                  if name in EXTRA_MODULES else f'Module preference **{name}** saved for reference.')
+        await db.execute('INSERT OR REPLACE INTO antinuke_runtime_modules VALUES (?,?,?)', ctx.guild.id, name, int(enabled))
+        detail = f'**{name}** monitoring is **{state.lower()}**.'
         await ctx.send(view=success(f'{detail} {SOURCE_NOTE}'))
 
     @antinuke.command(name='modules')
     @owner_or_extraowner()
     async def an_modules(self, ctx):
-        rows = await db.fetchall('SELECT name,enabled FROM antinuke_source_modules WHERE guild_id=?', ctx.guild.id)
+        rows = await db.fetchall('SELECT name,enabled FROM antinuke_runtime_modules WHERE guild_id=?', ctx.guild.id)
         preferences = dict(rows)
+        for name, enabled in await db.fetchall('SELECT name,enabled FROM antinuke_source_modules WHERE guild_id=?', ctx.guild.id):
+            if name in EXTRA_MODULES and name not in preferences:
+                preferences[name] = enabled
         lines = [f'`{name}` — {"on" if preferences.get(name, 0 if name in EXTRA_MODULES else 1) else "off"}' for name in SOURCE_MODULES]
-        await ctx.send(view=box(ui.TextDisplay('### Stored Module Preferences\n' + '\n'.join(lines) + '\n-# ' + SOURCE_NOTE)))
+        await ctx.send(view=box(ui.TextDisplay('### AntiNuke Modules\n' + '\n'.join(lines) + '\n-# ' + SOURCE_NOTE)))
 
     @antinuke.command(name='recovery')
     @owner_or_extraowner()
@@ -241,7 +258,7 @@ class Security(commands.Cog):
     @owner_or_extraowner()
     async def an_reset(self, ctx):
         """Reset all antinuke settings."""
-        for t in ("antinuke", "whitelist", "antinuke_source_options", "antinuke_source_modules"):
+        for t in ("antinuke", "whitelist", "antinuke_source_options", "antinuke_source_modules", "antinuke_runtime_threshold", "antinuke_runtime_modules"):
             await db.execute(f"DELETE FROM {t} WHERE guild_id=?", ctx.guild.id)
         await ctx.send(view=success("Antinuke settings have been **reset**."))
 
@@ -414,21 +431,70 @@ class Security(commands.Cog):
         except discord.HTTPException:
             pass
 
-    async def handle(self, guild: discord.Guild, action: discord.AuditLogAction, name: str):
+    async def module_enabled(self, guild_id, module):
+        option = await db.fetchone('SELECT enabled FROM antinuke_runtime_modules WHERE guild_id=? AND name=?', guild_id, module)
+        if option is not None:
+            return bool(option[0])
+        if module in EXTRA_MODULES:
+            option = await db.fetchone('SELECT enabled FROM antinuke_source_modules WHERE guild_id=? AND name=?', guild_id, module)
+            return bool(option and option[0])
+        return True
+
+    async def should_trigger(self, guild_id, actor_id, module, event_id=None):
+        if not await self.module_enabled(guild_id, module):
+            return False
+        threshold = await db.fetchone('SELECT count FROM antinuke_runtime_threshold WHERE guild_id=?', guild_id)
+        count = 1 if module in ('webhook', 'botAdd', 'prune', 'everyoneMention') else (threshold[0] if threshold else 1)
+        async with self.action_lock:
+            now = time.monotonic()
+            if event_id is not None:
+                if (guild_id, event_id) in self.seen_actions:
+                    return False
+                self.seen_actions[guild_id, event_id] = now
+                while len(self.seen_actions) > 10000:
+                    self.seen_actions.popitem(last=False)
+            key = (guild_id, actor_id, module)
+            timestamps = self.actions.setdefault(key, deque())
+            while timestamps and now - timestamps[0] >= 10:
+                timestamps.popleft()
+            timestamps.append(now)
+            self.actions.move_to_end(key)
+            while len(self.actions) > 10000:
+                self.actions.popitem(last=False)
+            return len(timestamps) >= count
+
+    async def handle(self, guild: discord.Guild, action: discord.AuditLogAction, name: str, entry=None):
         row = await antinuke_row(guild.id)
         if not row or not row[0]:
-            return
+            return False
         try:
-            async for entry in guild.audit_logs(limit=1, action=action):
-                if (discord.utils.utcnow() - entry.created_at) > datetime.timedelta(seconds=15):
-                    return
-                if not entry.user or await self.is_trusted(guild, entry.user.id):
-                    return
+            if entry is None:
+                async for candidate in guild.audit_logs(limit=1, action=action):
+                    entry = candidate
+                    break
+            if (not entry or not self.recent_entry(entry) or not entry.user or
+                    await self.is_trusted(guild, entry.user.id)):
+                return False
+            event_id = getattr(entry, 'id', None)
+            key = (guild.id, event_id) if event_id is not None else (guild.id, id(entry))
+            lock = self.audit_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                if event_id is not None and key in self.audit_results:
+                    return self.audit_results[key]
+                module = ACTION_MODULES.get(action)
+                triggered = not module or await self.should_trigger(guild.id, entry.user.id, module, event_id)
+                if event_id is not None:
+                    self.audit_results[key] = triggered
+                    while len(self.audit_results) > 10000:
+                        self.audit_results.popitem(last=False)
+                if not triggered:
+                    return False
                 await self.punish(guild, entry.user.id, f"{self.bot.user.name} Antinuke | {name}", row[1])
-                if action == A.bot_add and entry.target:  # rogue bot ko bhi nikaalo
+                if action == A.bot_add and entry.target:
                     await self.punish(guild, entry.target.id, f"{self.bot.user.name} Antinuke | Unauthorized bot", "ban")
+                return True
         except discord.Forbidden:
-            pass
+            return False
 
     async def recovery_enabled(self, guild_id):
         row = await antinuke_row(guild_id)
@@ -437,8 +503,7 @@ class Security(commands.Cog):
 
     async def extra_module_enabled(self, guild_id, name):
         row = await antinuke_row(guild_id)
-        option = await db.fetchone('SELECT enabled FROM antinuke_source_modules WHERE guild_id=? AND name=?', guild_id, name)
-        return bool(row and row[0] and option and option[0])
+        return bool(row and row[0] and await self.module_enabled(guild_id, name))
 
     @staticmethod
     def recent_entry(entry):
@@ -452,7 +517,7 @@ class Security(commands.Cog):
                 or await self.is_trusted(guild, entry.user.id)):
             return
         row = await antinuke_row(guild.id)
-        if row and row[0] and await self.extra_module_enabled(guild.id, module):
+        if row and row[0] and await self.should_trigger(guild.id, entry.user.id, module, getattr(entry, 'id', None)):
             await self.punish(guild, entry.user.id, f'AntiNuke | {module}', row[1])
             await self.recovery_notice(guild, f'AntiNuke detected an unauthorized {module} action.')
 
@@ -482,6 +547,8 @@ class Security(commands.Cog):
                         await asyncio.sleep(1)
                 if (not actor or await self.is_trusted(guild, actor.id) or
                         not await self.extra_module_enabled(guild.id, 'dangerousRole')):
+                    return
+                if not await self.should_trigger(guild.id, actor.id, 'dangerousRole', getattr(entry, 'id', None)):
                     return
                 removed = False
                 if await self.recovery_enabled(guild.id):
@@ -519,7 +586,8 @@ class Security(commands.Cog):
     async def recover_created(self, entry):
         guild, target = entry.guild, entry.target
         if (not target or not entry.user or not await self.recovery_enabled(guild.id) or
-                await self.is_trusted(guild, entry.user.id)):
+                await self.is_trusted(guild, entry.user.id) or
+                not await self.module_enabled(guild.id, ACTION_MODULES.get(entry.action, ''))):
             return
         if not self.recent_entry(entry):
             return
@@ -555,7 +623,7 @@ class Security(commands.Cog):
 
     async def recover_deleted(self, target, action):
         guild = target.guild
-        if not await self.recovery_enabled(guild.id):
+        if not await self.recovery_enabled(guild.id) or not await self.module_enabled(guild.id, ACTION_MODULES.get(action, '')):
             return
         lock = self.recovery_locks.setdefault((guild.id, target.id), asyncio.Lock())
         if lock.locked():
@@ -573,7 +641,8 @@ class Security(commands.Cog):
                         break
                     if attempt < 2:
                         await asyncio.sleep(1)
-                if not actor or await self.is_trusted(guild, actor.id) or not await self.recovery_enabled(guild.id):
+                if (not actor or await self.is_trusted(guild, actor.id) or not await self.recovery_enabled(guild.id) or
+                        not await self.handle(guild, action, 'Deleted resource', entry=entry)):
                     return
                 if not await self.recovery_safe(guild, target.id):
                     return await self.recovery_notice(guild, 'AntiNuke recovery skipped a deleted resource referenced by bot settings.')
@@ -592,11 +661,12 @@ class Security(commands.Cog):
 
     @commands.Cog.listener()
     async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
+        triggered = False
         for name, action in PROTECTIONS.items():
             if action is not None and entry.action == action:
-                await self.handle(entry.guild, action, name)
+                triggered = await self.handle(entry.guild, action, name, entry=entry)
                 break
-        if entry.action in (A.ban, A.channel_create, A.role_create, A.webhook_create):
+        if triggered and entry.action in (A.ban, A.channel_create, A.role_create, A.webhook_create):
             await self.recover_created(entry)
         if entry.action in (A.member_prune, A.integration_create, A.integration_update, A.integration_delete):
             await self.monitor_extra_audit(entry)
@@ -619,6 +689,8 @@ class Security(commands.Cog):
             return
         row = await antinuke_row(message.guild.id)
         if not row or not row[0] or await self.is_trusted(message.guild, message.author.id):
+            return
+        if not await self.module_enabled(message.guild.id, 'everyoneMention'):
             return
         try:
             await message.delete()

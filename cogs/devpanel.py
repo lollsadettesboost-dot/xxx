@@ -26,9 +26,8 @@ CATS = {
     "info": ("Info & Status", "Stats, latency, system", [
         ("dev botinfo", "Bot statistics"), ("dev ping", "Latency"), ("dev uptime", "Uptime"),
         ("dev sys", "System info"), ("dev rtt", "Round-trip test")]),
-    "control": ("Bot Control", "Restart, shutdown and presence", [
-        ("dev restart", "Restart and report time taken"), ("dev shutdown", "Shut down"),
-        ("dev setgame <text>", "Change activity"), ("dev setstatus <status>", "online/idle/dnd/invisible")]),
+    "control": ("Bot Control", "Restart and shutdown", [
+        ("dev restart", "Restart and report time taken"), ("dev shutdown", "Shut down")]),
     "ext": ("Extensions", "Load, unload, reload cogs", [
         ("dev load <cog>", "Load"), ("dev unload <cog>", "Unload"),
         ("dev reload <cog|~>", "Reload one or all"), ("dev listcogs", "Cog status")]),
@@ -454,19 +453,6 @@ class DevPanel(commands.Cog):
     async def dev_shutdown(self, ctx):
         await ctx.send(view=card("Shutting Down", "Goodbye."))
         await self.bot.close()
-
-    @dev.command(name="setgame")
-    async def dev_setgame(self, ctx, *, text: str):
-        await self.bot.change_presence(activity=discord.CustomActivity(name=text))
-        await ctx.send(view=success("Activity updated."))
-
-    @dev.command(name="setstatus")
-    async def dev_setstatus(self, ctx, status: str):
-        names = {"online": "online", "idle": "idle", "dnd": "dnd", "invis": "invisible", "invisible": "invisible"}
-        if status.lower() not in names:
-            return await ctx.send(view=error("Use: online, idle, dnd, invisible"))
-        await self.bot.change_presence(status=discord.Status(names[status.lower()]), activity=ctx.guild and ctx.guild.me.activity)
-        await ctx.send(view=success(f"Status set to `{status}`."))
 
     # ---------- extensions ----------
     async def ext(self, ctx, action, names):

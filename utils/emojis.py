@@ -80,7 +80,6 @@ def emoji_bar(pos, length, mids=BAR_MIDS):
 
 # ---- Custom emoji overrides: data/emojis.json (command `emojis sync` / `emojis add` banata hai) ----
 import json as _json
-import os as _os
 
 _PATH = "data/emojis.json"
 _ATTRS = {
@@ -112,7 +111,8 @@ def all_slots() -> list[str]:
 def reload():
     """data/emojis.json padho aur upar ke constants/CATEGORY badal do."""
     try:
-        data = _json.load(open(_PATH))
+        with open(_PATH) as file:
+            data = _json.load(file)
     except (OSError, ValueError):
         return 0
     g = globals()

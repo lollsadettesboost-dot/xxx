@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import discord
-from cogs.notify import Notify, parse_duration
+from cogs.notify import Notify, NotifyPanel, parse_duration
 from utils import db
 
 
@@ -87,6 +87,23 @@ class NotifyTests(unittest.IsolatedAsyncioTestCase):
         self.channel.webhooks.assert_not_awaited()
         self.channel.purge.assert_not_awaited()
         self.channel.create_webhook.assert_awaited_once()
+
+    async def test_panel_lists_jobs_only_for_owner(self):
+        self.bot.is_owner = AsyncMock(return_value=True)
+        self.guild.name, self.guild.icon = 'Server', None
+        author = SimpleNamespace(id=5)
+        ctx = SimpleNamespace(guild=self.guild, author=author)
+        view = await NotifyPanel(ctx, self.cog).view()
+        self.assertIn('a1', str(view.to_components()))
+        list_button = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'List')
+        response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
+        interaction = SimpleNamespace(user=author, guild_id=1, response=response,
+                                      followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(edit=AsyncMock()))
+        await list_button.callback(interaction)
+        interaction.followup.send.assert_awaited_once()
+        interaction.user = SimpleNamespace(id=6)
+        await list_button.callback(interaction)
+        response.send_message.assert_awaited_once()
 
     def test_duration_validation(self):
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)

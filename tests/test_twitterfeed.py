@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
-from cogs.twitterfeed import TwitterFeed, parse_feed
+from cogs.twitterfeed import TwitterFeed, TwitterFeedPanel, feed_url, parse_feed
 from utils import db
 
 
@@ -23,6 +23,15 @@ class FeedParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_feed('<!DOCTYPE rss [<!ENTITY x "boom">]><rss/>'.encode('utf-16'))
         self.assertEqual(parse_feed(b'<rss><item><link>https://example.com/status/1</link></item></rss>'), [])
+        with self.assertRaises(ValueError):
+            parse_feed(b'<html><body>error</body></html>')
+
+    def test_requested_reply_and_retweet_options_are_sent_to_rsshub(self):
+        self.assertEqual(feed_url('https://example.com/', 'person'), 'https://example.com/twitter/user/person')
+        self.assertEqual(feed_url('https://example.com', 'person', True, False),
+                         'https://example.com/twitter/user/person/includeReplies=0&includeRts=1')
+        self.assertEqual(feed_url('https://example.com', 'person', False, True),
+                         'https://example.com/twitter/user/person/includeReplies=1&includeRts=0')
 
     def test_extracts_media_from_rss_description(self):
         feed = (b'<rss><item><link>https://x.com/person/status/2</link>'
@@ -56,6 +65,22 @@ class TwitterFeedTests(unittest.IsolatedAsyncioTestCase):
         os.chdir(self.old)
         self.directory.cleanup()
 
+    async def test_feed_panel_enables_existing_configuration_and_checks_owner(self):
+        author = SimpleNamespace(id=5, guild_permissions=discord.Permissions(administrator=True))
+        guild = SimpleNamespace(id=1, name='Server', icon=None)
+        ctx = SimpleNamespace(guild=guild, author=author, send=AsyncMock())
+        view = await TwitterFeedPanel(ctx, self.cog).view()
+        enable = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Enable')
+        response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
+        interaction = SimpleNamespace(user=author, guild_id=1, response=response,
+                                      followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(edit=AsyncMock()))
+        await enable.callback(interaction)
+        self.assertEqual((await self.cog.config(1))[0], 1)
+        interaction.message.edit.assert_awaited_once()
+        interaction.user = SimpleNamespace(id=6, guild_permissions=discord.Permissions(administrator=True))
+        await enable.callback(interaction)
+        response.send_message.assert_awaited_once()
+
     async def test_first_run_seeds_cursor_then_posts_new_items_once(self):
         with patch('cogs.twitterfeed.fetch_public', AsyncMock(side_effect=[rss((10, 'old')), rss((10, 'old'), (11, 'RT @someone'), (12, 'new')), rss((12, 'new'))])):
             self.assertEqual(await self.cog.run_feed(1, force=True), (0, 0))
@@ -64,6 +89,14 @@ class TwitterFeedTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_awaited_once()
         self.assertFalse(self.channel.send.await_args.kwargs['allowed_mentions'].everyone)
         self.assertEqual((await db.fetchone('SELECT cursor FROM twitter_accounts WHERE guild_id=? AND username=?', 1, 'person'))[0], '12')
+
+    async def test_check_feed_does_not_post_or_update_cursor(self):
+        ctx = SimpleNamespace(guild=SimpleNamespace(id=1), send=AsyncMock())
+        with patch('cogs.twitterfeed.fetch_public', AsyncMock(return_value=rss((10, 'old')))):
+            await TwitterFeed.check.callback(self.cog, ctx)
+        self.assertIn('Feed reachable', str(ctx.send.await_args.kwargs['view'].to_components()))
+        self.channel.send.assert_not_awaited()
+        self.assertIsNone((await db.fetchone('SELECT cursor FROM twitter_accounts WHERE guild_id=? AND username=?', 1, 'person'))[0])
 
     async def test_failed_send_does_not_advance_cursor_and_can_be_retried(self):
         await db.execute('UPDATE twitter_accounts SET cursor=? WHERE guild_id=?', '10', 1)

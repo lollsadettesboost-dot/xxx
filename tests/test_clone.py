@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
-from cogs.clone import Clone, media_filename, media_naming, media_urls
+from cogs.clone import Clone, ClonePanel, media_filename, media_naming, media_urls
 from utils import db
 
 
@@ -33,6 +33,30 @@ def guild(ident, roles, channels):
 
 
 class CloneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_panel_routes_all_actions_to_existing_commands(self):
+        bot = SimpleNamespace(is_owner=AsyncMock(return_value=True))
+        cog = Clone(bot)
+        author = SimpleNamespace(id=5)
+        ctx = SimpleNamespace(author=author, guild=SimpleNamespace(id=1, name='Server', icon=None))
+        session = ClonePanel(ctx, cog)
+        session.run = AsyncMock()
+        scenarios = {
+            'server': ['1', '2', 'noroles'], 'category': ['1', '2', '3'],
+            'media': ['1', '2', 'name prefix 2 1 keep'], 'paid': ['1', '2', '3', '4', ''],
+            'stop': ['1'], 'hide': ['1', '20'], 'unhide': ['1'],
+        }
+        for action, values in scenarios.items():
+            with self.subTest(action=action):
+                view = await session.view()
+                select = next(item for item in view.walk_children() if isinstance(item, discord.ui.Select))
+                select._values = [action]
+                response = SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock())
+                interaction = SimpleNamespace(user=author, guild_id=1, response=response)
+                await select.callback(interaction)
+                modal = response.send_modal.await_args.args[0]
+                await modal._cb(interaction, values)
+        self.assertEqual(session.run.await_count, len(scenarios))
+
     def test_media_rename_modes_and_extension(self):
         self.assertEqual(media_filename(media_naming('name', 'suffix', 3, 7, 'keep'), 1, '.mov'), '008_name.mov')
         self.assertEqual(media_filename(media_naming('name', 'replace', 2, 1, 'mp4'), 0, '.mov'), 'name.mp4')

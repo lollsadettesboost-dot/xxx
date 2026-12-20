@@ -9,7 +9,7 @@ from utils.roleplay_actions import GIF_ACTIONS, TEXT_ACTIONS
 CATEGORIES = {
     "Security": ("Protect your server from nukers, rogue bots and mass actions",
                  "Protect your server from nukers, malicious bots and mass pings", {
-        "Antinuke": ["antinuke enable", "antinuke disable", "antinuke config", "antinuke punishment", "antinuke threshold", "antinuke module", "antinuke modules", "antinuke recovery", "antinuke status", "antinuke reset", "security", "modconfig", "setlimit", "setpunishment", "antilimit", "!Core AntiNuke protections act immediately; optional recovery is off by default."],
+        "Antinuke": ["antinuke enable", "antinuke disable", "antinuke config", "antinuke punishment", "antinuke threshold", "antinuke module", "antinuke modules", "antinuke recovery", "antinuke status", "antinuke reset", "security", "modconfig", "setlimit", "setpunishment", "antilimit", "!AntiNuke acts immediately by default; configured thresholds and modules change protection."],
         "AntiRaid": ["antiraid on", "antiraid off", "antiraid status", "antiraid action", "antiraid threshold", "antiraid window", "antiraid unlock"],
         "Age Screening": ["addc", "delc", "amlist", "amlog", "modr", "reqattach", "unreqattach", "!Screened channels remove messages without a stated adult age."],
         "Incident Controls": ["honeypot setup", "honeypot remove", "panic", "incidents", "!Honeypot channels ban non-administrators who post in them."],
@@ -21,10 +21,11 @@ CATEGORIES = {
         "Moderation": ["kick", "purge", "ban", "unban", "tempban", "softban", "warn", "warnings", "clearwarn", "mute",
                        "unmute", "lock", "unlock", "hide", "unhide", "slowmode", "nick", "ar", "rr", "roleicon",
                        "cleanup", "editsnipe", "snipe", "reactionsnipe", "ghostping"],
+        "Command Controls": ["moderation", "moderation on", "moderation off", "moderation add", "moderation remove", "moderation list"],
         "Moderation Notes": ["note", "notes", "clearnotes", "case", "cases", "history", "mutehistory", "editcase", "deletecase", "clearsnipe", "removeafk", "prunedry", "warnthreshold", "warnthresholds", "appeal", "modlog", "modlogs", "modreport"],
         "Role": ["role add", "role remove", "rolecolor", "rolehoist", "rolemention", "rolepos", "roleperms", "massrole", "roleaddall", "roleremoveall", "temprole", "resetnick", "decancer", "modnick", "fn", "inactive remove", "addr inactive", "boosterrole create", "boosterrole color", "boosterrole rename", "boosterrole icon", "boosterrole delete"],
         "List": ["list boosters", "list bots", "list bans", "list roles", "list inrole"],
-        "Autorole": ["autorole add", "autorole remove", "autorole show"],
+        "Autorole": ["autorole add", "autorole remove", "autorole show", "autorole off"],
         "Channel": ["channel create", "channel rename", "channel move", "channel topic", "channelcreate", "channeldelete", "channelclone", "tempchannel", "categorycreate", "topic", "rename", "nuke", "lockall", "unlockall", "hideall", "unhideall", "slowmodeall", "slowmodechannel", "separate", "sortcategory"],
         "Delete": ["delete channel", "delete role", "delete emoji"]}),
     "Logging": ("Log server events to dedicated channels", "Log server events to dedicated channels", {
@@ -34,7 +35,7 @@ CATEGORIES = {
         "Filters": ["filter", "censor", "antilinks", "antiinvites", "antispam", "anticaps", "filterexempt"]}),
     "Greet & Farewell": ("Welcome and farewell messages with custom styles",
                          "Welcome new members on join and send farewell messages on leave", {
-        "Greet": ["greet setup", "greet test", "greet reset", "!Use **variables** command to see available variables."],
+        "Greet": ["greet setup", "greet test", "greet reset", "pingonjoin", "pingonjoin add", "pingonjoin remove", "pingonjoin on", "pingonjoin off", "!Use **variables** command to see available variables."],
         "Farewell": ["farewell setup", "farewell test", "farewell reset", "!Use **variables** command to see available variables."]}),
     "Leveling": ("XP leveling with rank cards and leaderboards", "XP-based leveling with rank cards and leaderboards", {
         "Leveling": ["leveling setup", "leveling enable", "leveling disable", "leveling config",
@@ -76,7 +77,7 @@ CATEGORIES = {
         "Text Echoes": ["brainrotlock", "uwulock"],
         "Bump Reminders": ["bumpchannel", "bumpreminder"],
         "Social Embeds": ["keto", "keto on", "keto off", "keto delete", "keto channel", "keto all"],
-        "Twitter Feed": ["twitterfeed", "twitterfeed add", "twitterfeed remove", "twitterfeed channel", "twitterfeed interval", "twitterfeed filter", "twitterfeed rsshub", "twitterfeed on", "twitterfeed off", "twitterfeed run", "twitterfeed reset"],
+        "Twitter Feed": ["twitterfeed", "twitterfeed add", "twitterfeed remove", "twitterfeed channel", "twitterfeed interval", "twitterfeed filter", "twitterfeed rsshub", "twitterfeed on", "twitterfeed off", "twitterfeed check", "twitterfeed run", "twitterfeed reset"],
         "Video Scraper": ["config", "config add", "config remove", "config target", "config schedule", "config rename", "config embed", "config on", "config off", "config run", "config reset", "!Source histories cycle after reaching the end."],
         "Custom Commands": ["cc add", "cc remove", "cc list", "alias add", "alias remove", "alias list", "disable", "enable", "disabled"],
         "Tags": ["tag", "tag add", "tag edit", "tag remove", "tag info", "tag list"],
@@ -96,9 +97,9 @@ CATEGORIES = {
         "Profiles & Avatars": ["avatar", "banner", "guildbanner", "profile", "profileedit", "get pfp", "get banner"],
         "Bot Info & Support": ["help", "support", "report", "invite", "vote", "premium", "premium status", "boost", "unboost", "premiumboosts", "stats", "users", "about",
                                "uptime", "ping", "src"],
-        "Messaging": ["say", "say2", "announce", "dm", "massdm", "createembed", "copyembed", "react", "unreact", "editbot", "deletebot", "pinmessage", "unpin", "pins", "movepin", "copycat", "webhook create", "webhook delete", "webhook list"],
+        "Messaging": ["say", "say2", "announce", "dm", "massdm", "massdmstop", "createembed", "copyembed", "react", "unreact", "editbot", "deletebot", "pinmessage", "unpin", "pins", "movepin", "copycat", "webhook create", "webhook delete", "webhook list"],
         "Server Settings": ["customize", "prefix", "prefix set", "prefix remove", "prefix self", "rolecreate", "roledelete", "setname", "setdescription", "verification", "contentfilter", "vanity", "boostgoal", "schedule", "serverrules", "sets", "nsfwcheck", "nsfw", "sfw", "channelpos"],
-        "Server Backups": ["server create", "server list", "server info", "server load", "server delete", "!Restores require offline maintenance."],
+        "Server Backups": ["server create", "server list", "server info", "server load", "server restore", "server delete", "!Restores stop and restart the bot for offline maintenance."],
         "General Tools": ["embed", "container", "math"],
         "IP & Domain Lookups": ["ip lookup", "ip whois", "ip abuse", "ip asn", "ip ptr", "ip subnet", "ip ping",
                                 "domain lookup", "domain dns", "domain ssl", "domain ip", "domain availability", "domain sub"]}),
