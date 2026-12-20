@@ -2,6 +2,7 @@ import time
 import datetime
 import logging
 import asyncio
+import re
 import weakref
 import discord
 from discord import ui
@@ -286,15 +287,68 @@ class Moderation(commands.Cog):
         await ctx.send(view=success(f"Cleared all warnings for **{user.name}**."))
 
     # ================= MESSAGES =================
-    @commands.command(name="purge", extras={"perm": "Manage Messages", "usage": "purge <amount> [@user]"})
+    @commands.command(name="purge", extras={"perm": "Manage Messages", "usage": "purge <amount> [@user] | purge <bots|images|links|embeds|user|contains|startswith|mentions|humans> ..."})
     @commands.has_permissions(manage_messages=True)
-    @commands.bot_has_permissions(manage_messages=True)
-    async def purge(self, ctx, amount: int, user: discord.Member = None):
-        """Bulk delete messages, optionally from one user."""
-        amount = max(1, min(amount, 500))
-        await ctx.message.delete()
-        kw = {"check": (lambda m: m.author == user)} if user else {}  # check=None dene se TypeError aata hai
-        deleted = await ctx.channel.purge(limit=amount, **kw)
+    @commands.bot_has_permissions(manage_messages=True, read_message_history=True)
+    async def purge(self, ctx, *, spec: str = '10'):
+        """Delete messages by count, member or content filter."""
+        args = spec.split()
+        if not args:
+            return await show_usage(ctx)
+        mode, rest = args[0].lower(), args[1:]
+        limit, maximum, predicate = 100, 100, None
+        if mode.isdigit():
+            if len(rest) > 1 or not 1 <= int(mode) <= 500:
+                return await ctx.send(view=error('Choose a count from 1 to 500.'))
+            limit, maximum = int(mode), int(mode)
+            if rest:
+                try:
+                    member = await commands.MemberConverter().convert(ctx, rest[0])
+                except commands.BadArgument:
+                    return await ctx.send(view=error('Member not found.'))
+                predicate = lambda message: message.author.id == member.id
+        elif mode == 'user':
+            if len(rest) != 1:
+                return await ctx.send(view=error('Use `purge user <user>` to remove their messages in this channel.'))
+            try:
+                user = await commands.UserConverter().convert(ctx, rest[0])
+            except commands.BadArgument:
+                return await ctx.send(view=error('User not found.'))
+            limit, maximum = None, None
+            predicate = lambda message: message.author.id == user.id
+        else:
+            predicates = {
+                'bots': lambda message: message.author.bot,
+                'humans': lambda message: not message.author.bot,
+                'images': lambda message: bool(message.attachments or any(embed.image for embed in message.embeds)),
+                'links': lambda message: bool(re.search(r'https?://\S+', message.content, re.I)),
+                'embeds': lambda message: bool(message.embeds),
+                'mentions': lambda message: bool(message.mentions),
+            }
+            if mode in ('contains', 'startswith'):
+                if not rest:
+                    return await ctx.send(view=error('Provide the text to match.'))
+                text = rest.pop(0).casefold()
+                predicate = (lambda message: text in message.content.casefold()) if mode == 'contains' else (lambda message: message.content.casefold().startswith(text))
+            else:
+                predicate = predicates.get(mode)
+            if predicate is None or len(rest) > 1 or (rest and (not rest[0].isdigit() or not 1 <= int(rest[0]) <= 100)):
+                return await ctx.send(view=error('Choose a valid purge filter and a count from 1 to 100.'))
+            maximum = int(rest[0]) if rest else 100
+        selected = 0
+        def matches(message):
+            nonlocal selected
+            if message.id == ctx.message.id or (maximum is not None and selected >= maximum):
+                return False
+            if predicate is None or predicate(message):
+                selected += 1
+                return True
+            return False
+        try:
+            await ctx.message.delete()
+            deleted = await ctx.channel.purge(limit=limit, check=matches)
+        except discord.HTTPException:
+            return await ctx.send(view=error('I could not delete the requested messages.'))
         await ctx.send(view=success(f"Deleted **{len(deleted)}** messages."), delete_after=4)
 
     @commands.command(name="cleanup", extras={"perm": "Manage Messages", "usage": "cleanup [amount]"})
@@ -612,6 +666,13 @@ class Moderation(commands.Cog):
         rows = await db.fetchall("SELECT role_id FROM autoroles WHERE guild_id=?", ctx.guild.id)
         await self._send_list(ctx, "Autoroles", [f"<@&{r[0]}>" for r in rows])
 
+    @autorole.command(name="off", extras={"perm": "Manage Roles"})
+    @commands.has_permissions(manage_roles=True)
+    async def autorole_off(self, ctx):
+        """Remove all configured autoroles."""
+        await db.execute("DELETE FROM autoroles WHERE guild_id=?", ctx.guild.id)
+        await ctx.send(view=success("Autoroles disabled."))
+
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         rows = await db.fetchall("SELECT role_id FROM autoroles WHERE guild_id=?", member.guild.id)
@@ -627,6 +688,15 @@ class Moderation(commands.Cog):
     async def channel(self, ctx):
         """Create, rename, move channels or change their topic."""
         await ctx.invoke(self.bot.get_command("help"), command="channel")
+
+    @channel.command(name="list")
+    @commands.guild_only()
+    async def channel_list(self, ctx):
+        """List the channels visible to you."""
+        command = self.bot.get_command('channellist')
+        if command is None:
+            return await ctx.send(view=error('Channel listing is unavailable.'))
+        await ctx.invoke(command)
 
     @channel.command(name="create", extras={"perm": "Manage Channels", "usage": "channel create <name> [text|voice]"})
     @commands.has_permissions(manage_channels=True)

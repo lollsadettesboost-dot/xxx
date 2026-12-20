@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
-from cogs.videoscraper import VideoScraper, video_urls
+from cogs.videoscraper import VideoScraper, VideoScraperPanel, video_urls
 from utils import db
 
 
@@ -109,3 +109,21 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.cog.run_scraper(1, force=True), (0, 0))
             self.assertEqual(await self.cog.run_scraper(1, force=True), (1, 0))
         self.target.send.assert_awaited_once()
+
+    async def test_config_panel_buttons_enable_scraper_only_for_the_administrator(self):
+        self.guild.name, self.guild.icon = 'Server', None
+        self.actor.guild_permissions = discord.Permissions(administrator=True)
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
+        view = await VideoScraperPanel(ctx, self.cog).view()
+        enable = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Enable')
+        response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
+        interaction = SimpleNamespace(user=self.actor, guild_id=1, response=response,
+                                      followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(edit=AsyncMock()))
+        await enable.callback(interaction)
+        self.assertEqual((await self.cog.config(1))[0], 1)
+        response.defer.assert_awaited_once()
+        interaction.message.edit.assert_awaited_once()
+        other = SimpleNamespace(id=9, guild_permissions=discord.Permissions(administrator=True))
+        interaction.user = other
+        await enable.callback(interaction)
+        response.send_message.assert_awaited_once()

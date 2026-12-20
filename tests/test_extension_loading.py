@@ -32,6 +32,12 @@ class ExtensionLoadingTests(unittest.TestCase):
                     assert bot.get_command('rr').name == 'rr'
                     assert bot.get_command('ar').name == 'ar'
                     assert bot.get_command('pin').name == 'pinterest'
+                    for name in ('moderation', 'channel list', 'autorole off', 'logging off',
+                                 'welcome off', 'goodbye off', 'pingonjoin', 'server restore',
+                                 'massdmstop', 'db legacy', 'db importlegacy', 'db restore', 'leaveguild'):
+                        assert bot.get_command(name) is not None, name
+                    assert bot.get_command('dev setstatus') is None
+                    assert bot.get_command('dev setgame') is None
                 finally:
                     for name in list(bot.extensions)[::-1]:
                         await bot.unload_extension(name)

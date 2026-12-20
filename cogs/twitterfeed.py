@@ -6,7 +6,7 @@ import re
 import time
 import weakref
 import xml.etree.ElementTree as ET
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 import discord
@@ -14,12 +14,21 @@ from discord import ui
 from discord.ext import commands, tasks
 
 from utils import db
+from utils.banners import banner
+from utils.components import AdminPanel, TextModal, button, header, panel, row
 from utils.public_fetch import fetch_public, validate_url
-from utils.ui import box, error, success
+from utils.ui import box, error, sep, success
 
 USER = re.compile(r'^[A-Za-z0-9_]{1,50}$')
 STATUS = re.compile(r'/status(?:es)?/(\d+)')
 TAGS = re.compile(r'<[^>]+>')
+
+
+def feed_url(base, username, retweets=False, replies=False):
+    url = f'{base.rstrip("/")}/twitter/user/{username}'
+    if retweets or replies:
+        url += '/' + urlencode({'includeReplies': int(bool(replies)), 'includeRts': int(bool(retweets))})
+    return url
 
 
 def parse_feed(data):
@@ -31,6 +40,8 @@ def parse_feed(data):
     if re.search(r'<!\s*(?:DOCTYPE|ENTITY)\b', text, re.I):
         raise ValueError('External declarations are not supported.')
     root = ET.fromstring(text)
+    if root.tag.lower() != 'rss':
+        raise ValueError('The configured endpoint did not return an RSS feed.')
     items = []
     for item in root.findall('.//item')[:100]:
         title = item.findtext('title') or ''
@@ -50,6 +61,108 @@ def parse_feed(data):
         items.append({'id': int(match.group(1)), 'title': title, 'link': link,
                       'text': re.sub(r'\s+', ' ', text)[:1200], 'media': media})
     return sorted(items, key=lambda item: item['id'])
+
+
+class TwitterFeedPanel(AdminPanel):
+    def __init__(self, ctx, cog):
+        super().__init__(ctx)
+        self.cog = cog
+
+    async def view(self):
+        enabled, target, interval, media, retweets, replies, base, _ = await self.cog.config(self.guild_id)
+        accounts = await db.fetchall('SELECT username FROM twitter_accounts WHERE guild_id=? ORDER BY username', self.guild_id)
+        lines = ', '.join('@' + username for (username,) in accounts) or 'None'
+        text = (f'### Twitter Feed\n**Status:** {"On" if enabled else "Off"}\n'
+                f'**Target:** {f"<#{target}>" if target else "Not set"}\n**Interval:** {interval}s\n'
+                f'**Accounts:** {lines[:1100]}\n**Media only:** {bool(media)} · **Retweets:** {bool(retweets)} · **Replies:** {bool(replies)}\n'
+                f'**RSSHub:** {discord.utils.escape_markdown(base[:200])}\n'
+                '-# Retweets and replies may require credentials on the RSSHub instance.')
+
+        async def add(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                await self.run(i, self.cog.add.callback.__get__(self.cog), values[0].strip(), label=values[1].strip())
+            await interaction.response.send_modal(TextModal('Add Account', [
+                ('Username', '', False, True, '@username', 50), ('Label', '', False, False, '', 50)], submit))
+
+        async def remove(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                await self.run(i, self.cog.remove.callback.__get__(self.cog), values[0].strip())
+            await interaction.response.send_modal(TextModal('Remove Account', [('Username', '', False, True, '@username', 50)], submit))
+
+        async def channel(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                match = re.fullmatch(r'(?:<#)?(\d+)>?', values[0].strip())
+                target_channel = self.ctx.guild.get_channel(int(match[1])) if match else None
+                if not isinstance(target_channel, discord.TextChannel):
+                    return await i.response.send_message('Choose a text channel in this server.', ephemeral=True)
+                await self.run(i, self.cog.channel.callback.__get__(self.cog), target_channel)
+            await interaction.response.send_modal(TextModal('Feed Channel', [('Channel ID', str(target or ''), False, True)], submit))
+
+        async def schedule(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                if not values[0].strip().isdigit():
+                    return await i.response.send_message('Enter a whole number of seconds.', ephemeral=True)
+                await self.run(i, self.cog.interval.callback.__get__(self.cog), int(values[0]))
+            await interaction.response.send_modal(TextModal('Feed Interval', [('Seconds', str(interval), False, True)], submit))
+
+        async def filters(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                choices = [value.strip().lower() for value in values]
+                if any(value not in ('yes', 'no') for value in choices):
+                    return await i.response.send_message('Enter yes or no for each filter.', ephemeral=True)
+                async def save(ctx):
+                    await db.execute('INSERT INTO twitter_feeds (guild_id,media_only,retweets,replies) VALUES (?,?,?,?) '
+                                     'ON CONFLICT(guild_id) DO UPDATE SET media_only=excluded.media_only,retweets=excluded.retweets,replies=excluded.replies',
+                                     self.guild_id, *(int(value == 'yes') for value in choices))
+                    await ctx.send(view=success('Feed filters updated.'))
+                await self.run(i, save)
+            await interaction.response.send_modal(TextModal('Feed Filters', [
+                ('Media only', 'yes' if media else 'no', False, True, 'yes or no'),
+                ('Include retweets', 'yes' if retweets else 'no', False, True, 'yes or no'),
+                ('Include replies', 'yes' if replies else 'no', False, True, 'yes or no')], submit))
+
+        async def rsshub(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                await self.run(i, self.cog.rsshub.callback.__get__(self.cog), values[0].strip())
+            await interaction.response.send_modal(TextModal('RSSHub', [('Base URL', base, False, True, 'https://...', 200)], submit))
+
+        async def toggle(interaction):
+            callback = self.cog.off if enabled else self.cog.on
+            await self.run(interaction, callback.callback.__get__(self.cog))
+
+        async def run_now(interaction):
+            await self.run(interaction, self.cog.run.callback.__get__(self.cog))
+
+        async def check(interaction):
+            await self.run(interaction, self.cog.check.callback.__get__(self.cog))
+
+        async def reset(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def confirm(i):
+                await self.run(i, self.cog.reset.callback.__get__(self.cog))
+            async def cancel(i):
+                if await self.allowed(i):
+                    await i.response.edit_message(view=await self.view())
+            await interaction.response.edit_message(view=panel(ui.TextDisplay('Reset the Twitter feed configuration?'), sep(),
+                row(button('Confirm Reset', confirm, discord.ButtonStyle.danger), button('Cancel', cancel))))
+
+        return panel(banner('liability'), header(self.ctx.guild, '> Configure Twitter reposts.'), sep(), ui.TextDisplay(text), sep(),
+                     row(button('Add Account', add), button('Remove Account', remove), button('Channel', channel), button('Interval', schedule), button('Check Feed', check)),
+                     row(button('Filters', filters), button('RSSHub', rsshub), button('Disable' if enabled else 'Enable', toggle),
+                         button('Run Now', run_now), button('Reset', reset)))
 
 
 class TwitterFeed(commands.Cog):
@@ -114,7 +227,7 @@ class TwitterFeed(commands.Cog):
                 if not force and not (await self.config(guild_id))[0]:
                     break
                 try:
-                    data = await fetch_public(f'{base.rstrip("/")}/twitter/user/{username}', limit=1_000_000)
+                    data = await fetch_public(feed_url(base, username, retweets, replies), limit=1_000_000)
                     items = parse_feed(data)
                 except (ValueError, OSError, asyncio.TimeoutError, aiohttp.ClientError, ET.ParseError):
                     errors += 1
@@ -177,14 +290,7 @@ class TwitterFeed(commands.Cog):
     @commands.has_guild_permissions(administrator=True)
     async def twitterfeed(self, ctx):
         """Configure automatic Twitter/X reposts from RSSHub."""
-        enabled, target, interval, media, retweets, replies, base, _ = await self.config(ctx.guild.id)
-        accounts = await db.fetchall('SELECT username,label FROM twitter_accounts WHERE guild_id=? ORDER BY username', ctx.guild.id)
-        lines = ', '.join('@' + username for username, _ in accounts) or 'None'
-        text = (f'### Twitter Feed\n**Status:** {"On" if enabled else "Off"}\n'
-                f'**Target:** {f"<#{target}>" if target else "Not set"}\n**Interval:** {interval}s\n'
-                f'**Accounts:** {lines[:1100]}\n**Media only:** {bool(media)} · **Retweets:** {bool(retweets)} · **Replies:** {bool(replies)}\n'
-                f'**RSSHub:** {base[:200]}\n-# Commands: add, remove, channel, interval, filter, rsshub, on, off, run, reset.')
-        await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=await TwitterFeedPanel(ctx, self).view(), allowed_mentions=discord.AllowedMentions.none())
 
     @twitterfeed.command(name='add')
     @commands.has_guild_permissions(administrator=True)
@@ -277,6 +383,21 @@ class TwitterFeed(commands.Cog):
         if result is None:
             return await ctx.send(view=error('Set a target first or wait for the current check to finish.'))
         await ctx.send(view=box(ui.TextDisplay(f'Posted **{result[0]}** updates · **{result[1]}** errors.')))
+
+    @twitterfeed.command(name='check')
+    @commands.has_guild_permissions(administrator=True)
+    async def check(self, ctx):
+        """Check the configured feed without posting or advancing its cursor."""
+        _, _, _, _, retweets, replies, base, _ = await self.config(ctx.guild.id)
+        account = await db.fetchone('SELECT username FROM twitter_accounts WHERE guild_id=? ORDER BY username LIMIT 1', ctx.guild.id)
+        if not account:
+            return await ctx.send(view=error('Add an account before checking the feed.'))
+        try:
+            data = await fetch_public(feed_url(base, account[0], retweets, replies), limit=1_000_000)
+            items = parse_feed(data)
+        except (ValueError, OSError, asyncio.TimeoutError, aiohttp.ClientError, ET.ParseError):
+            return await ctx.send(view=error('The RSSHub feed could not be reached or parsed. Check the instance URL and its Twitter configuration.'))
+        await ctx.send(view=success(f'Feed reachable: **{len(items)}** supported posts found. No messages were posted.'))
 
     @twitterfeed.command(name='reset')
     @commands.has_guild_permissions(administrator=True)

@@ -1,0 +1,106 @@
+"""Schedule confirmed offline maintenance and report its result privately."""
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import discord
+
+from utils.dbrestore import pending_path
+
+
+def maintenance_command(request):
+    kind, user_id = request.get('kind'), request.get('user_id')
+    if type(user_id) is not int or user_id <= 0:
+        raise ValueError('Invalid maintenance requester.')
+    if kind == 'server':
+        backup, guild_id = request.get('backup'), request.get('guild_id')
+        if not isinstance(backup, str) or not re.fullmatch(r'[0-9a-f]{8}', backup) or type(guild_id) is not int or guild_id <= 0:
+            raise ValueError('Invalid server restore request.')
+        return [sys.executable, 'tools/restore_server.py', backup, str(guild_id), '--bot-stopped', '--confirm-wipe']
+    if kind == 'database':
+        path = pending_path(request.get('backup', ''))
+        if path.parent != Path('data/restore-pending').resolve():
+            raise ValueError('Only privately staged backups can be restored from Discord.')
+        return [sys.executable, 'tools/restore_database.py', str(path), '--bot-stopped', '--confirm-replace']
+    if kind == 'legacy':
+        raw = request.get('backup', '')
+        if not isinstance(raw, str):
+            raise ValueError('Invalid legacy backup.')
+        path = Path(raw).resolve(strict=True)
+        if (path.parent != Path('data/legacy-pending').resolve() or not path.is_file() or
+                path.suffix.lower() not in ('.json', '.gz') or type(request.get('partial')) is not bool):
+            raise ValueError('Only staged legacy exports can be imported from Discord.')
+        command = [sys.executable, 'tools/import_legacy.py', str(path), '--apply', '--bot-stopped']
+        if request['partial']:
+            command.append('--allow-partial')
+        return command
+    raise ValueError('Unknown maintenance request.')
+
+
+def execute_maintenance(request):
+    """Called only after the running bot has closed its DB and gateway."""
+    try:
+        command = maintenance_command(request)
+        result = subprocess.run(command, check=False)
+        succeeded = result.returncode == 0
+    except (OSError, ValueError):
+        succeeded = False
+    directory = Path('data')
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f'.maintenance-result-{request["user_id"]}.json'
+    fd, tmp = tempfile.mkstemp(prefix='.maintenance-result-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            json.dump({'user_id': request['user_id'], 'kind': request['kind'], 'succeeded': succeeded}, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return succeeded
+
+
+async def schedule_maintenance(bot, interaction, request):
+    """Accept a confirmed owner request once, then close the bot for maintenance."""
+    if not await bot.is_owner(interaction.user):
+        return await interaction.response.send_message('Only the bot owner can schedule maintenance.', ephemeral=True)
+    if getattr(bot, 'maintenance_request', None):
+        return await interaction.response.send_message('Maintenance is already scheduled.', ephemeral=True)
+    try:
+        maintenance_command(request)
+    except (ValueError, OSError):
+        return await interaction.response.send_message('The staged backup is no longer available.', ephemeral=True)
+    bot.maintenance_request = request
+    try:
+        await interaction.response.send_message('The bot will restart for maintenance. The result will be sent to you by DM.', ephemeral=True)
+    except BaseException:
+        bot.maintenance_request = None
+        raise
+    asyncio.create_task(bot.close())
+
+
+async def deliver_results(bot):
+    """Deliver only the result associated with the requesting bot owner."""
+    for path in Path('data').glob('.maintenance-result-*.json'):
+        try:
+            info = json.loads(path.read_text(encoding='utf-8'))
+            user_id = info['user_id']
+            if type(user_id) is not int or path.name != f'.maintenance-result-{user_id}.json' or info['kind'] not in ('server', 'database', 'legacy'):
+                continue
+            user = bot.get_user(user_id) or await bot.fetch_user(user_id)
+            if not await bot.is_owner(user):
+                continue
+            action = 'Import' if info['kind'] == 'legacy' else 'Restore'
+            text = (f'{action} completed. A safety backup was saved.' if info['succeeded'] else
+                    f'{action} failed or was blocked. Check the bot logs; another bot instance may still be running.' +
+                    (' The server may be partially restored.' if info['kind'] == 'server' else ''))
+            await user.send(text, allowed_mentions=discord.AllowedMentions.none())
+            path.unlink()
+        except (OSError, ValueError, KeyError, TypeError, discord.HTTPException, asyncio.TimeoutError):
+            continue

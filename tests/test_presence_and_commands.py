@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 from types import SimpleNamespace
@@ -67,7 +68,7 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
             import main
             bot = main.Liability()
             message = SimpleNamespace(author=SimpleNamespace(bot=False), guild=object())
-            ctx = SimpleNamespace(prefix=',', command=None)
+            ctx = SimpleNamespace(prefix=',', command=None, invoked_with='test', view=SimpleNamespace(buffer=',test', index=5))
             custom = SimpleNamespace(process=AsyncMock(return_value=True))
             with patch.object(bot, 'get_context', AsyncMock(return_value=ctx)), \
                     patch.object(bot, 'get_cog', return_value=custom), \
@@ -78,6 +79,25 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
                 ctx.command = object()
                 await bot.process_commands(message)
                 self.assertEqual(custom.process.await_count, 1)
+                invoke.assert_awaited_once_with(ctx)
+            await bot.close()
+
+    async def test_source_shortcut_is_routed_once_through_normal_invocation(self):
+        with patch.dict(os.environ, {'TOKEN': 'dummy'}, clear=False):
+            import main
+            bot = main.Liability()
+            original, routed = object(), object()
+            message = SimpleNamespace(author=SimpleNamespace(bot=False), guild=object())
+            text = ',clear 12'
+            ctx = SimpleNamespace(prefix=',', command=original, invoked_with='clear',
+                                  view=SimpleNamespace(buffer=text, index=len(',clear')))
+            with patch.object(bot, 'get_context', AsyncMock(return_value=ctx)), \
+                    patch.object(bot, 'get_command', return_value=routed) as lookup, \
+                    patch.object(bot, 'get_cog', return_value=None), \
+                    patch.object(bot, 'invoke', AsyncMock()) as invoke:
+                await bot.process_commands(message)
+                lookup.assert_called_once_with('purge')
+                self.assertIs(ctx.command, routed)
                 invoke.assert_awaited_once_with(ctx)
             await bot.close()
 
@@ -105,7 +125,9 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
                 await bot.setup_hook()
             bot.tree.sync.assert_awaited_once()
             self.assertEqual(bot.tree.get_commands(), [])
-            fake = SimpleNamespace(user=SimpleNamespace(id=42, name='liability'), guilds=[], change_presence=AsyncMock())
-            await main.Liability.on_ready(fake)
+            fake = SimpleNamespace(user=SimpleNamespace(id=42, name='liability'), guilds=[], change_presence=AsyncMock(),
+                                   _maintenance_delivery_lock=asyncio.Lock())
+            with patch.object(main, 'deliver_results', AsyncMock()):
+                await main.Liability.on_ready(fake)
             fake.change_presence.assert_awaited_once_with(status=discord.Status.online, activity=None)
             await bot.close()

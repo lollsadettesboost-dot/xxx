@@ -1,5 +1,6 @@
 import os
 import sys
+import asyncio
 
 # ---------------------------------------------------------------------------
 # Bootstrap (deve girare PRIMA di importare utils/cogs): cartella di lavoro,
@@ -79,6 +80,8 @@ from utils import db  # noqa: E402
 from utils import banners  # noqa: E402
 from utils.mobile_presence import enable_mobile_presence  # noqa: E402
 from utils.branding import update_identity  # noqa: E402
+from utils.commandroutes import source_route  # noqa: E402
+from utils.maintenance import deliver_results, execute_maintenance  # noqa: E402
 banners.install()  # setup panel banners ko apne aap attach karta hai
 
 DEFAULT_PREFIX = os.getenv("DEFAULT_PREFIX") or ","
@@ -112,6 +115,7 @@ class Liability(commands.Bot):
         )
         enable_mobile_presence(self)
         self._seen_message_ids = {}
+        self._maintenance_delivery_lock = asyncio.Lock()
 
     async def on_message(self, message):
         if message.author.bot:
@@ -127,6 +131,10 @@ class Liability(commands.Bot):
         if message.author.bot:
             return
         ctx = await self.get_context(message)
+        if ctx.command:
+            route = source_route(ctx.invoked_with, ctx.view.buffer[ctx.view.index:])
+            if route:
+                ctx.command = self.get_command(route) or ctx.command
         custom = self.get_cog("CustomCommands")
         if ctx.prefix and not ctx.command and message.guild and custom and await custom.process(ctx):
             return
@@ -156,6 +164,8 @@ class Liability(commands.Bot):
         print(f"Bot connected ({self.user.id}) | {len(self.guilds)} servers")
         await self.change_presence(status=discord.Status.online, activity=None)
         await update_identity(self)
+        async with self._maintenance_delivery_lock:
+            await deliver_results(self)
 
 
 def setup_logging():
@@ -178,5 +188,12 @@ if __name__ == "__main__":
     except discord.PrivilegedIntentsRequired:
         sys.exit("[config] Attiva 'Server Members Intent' e 'Message Content Intent' "
                  "(Developer Portal -> Bot -> Privileged Gateway Intents), poi rifai il deploy.")
+    if getattr(bot, "maintenance_request", None):
+        try:
+            execute_maintenance(bot.maintenance_request)
+        except Exception:
+            logging.exception('Maintenance could not be completed')
+        finally:
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
     if getattr(bot, "restart_requested", False):  # dev restart
         os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])

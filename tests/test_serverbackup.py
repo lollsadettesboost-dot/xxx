@@ -104,3 +104,22 @@ class ServerBackupTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.author.id = 3
         await ServerBackup.load.callback(self.cog, self.ctx, '12345678')
         self.ctx.author.send.assert_not_awaited()
+
+    async def test_discord_restore_requires_a_confirmation_before_maintenance(self):
+        self.cog.bot.is_owner.return_value = True
+        await db.execute('INSERT INTO server_backups VALUES (?,?,?,?,?,?)', '12345678', 1, 2, 100, 'Server', '{}')
+        with patch('cogs.serverbackup.validate_snapshot'), patch('cogs.serverbackup.schedule_maintenance', new=AsyncMock()) as schedule:
+            await ServerBackup.restore_from_discord.callback(self.cog, self.ctx, '12345678')
+            view = self.ctx.send.await_args.kwargs['view']
+            confirm = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Confirm Restore')
+            schedule.assert_not_awaited()
+            interaction = SimpleNamespace(user=self.ctx.author, guild_id=1, response=SimpleNamespace(send_message=AsyncMock()))
+            await confirm.callback(interaction)
+            schedule.assert_awaited_once_with(self.cog.bot, interaction, {
+                'kind': 'server', 'backup': '12345678', 'guild_id': 1, 'user_id': 2,
+            })
+
+    async def test_restore_callback_still_checks_owner_when_called_from_panel(self):
+        await db.execute('INSERT INTO server_backups VALUES (?,?,?,?,?,?)', '12345678', 1, 2, 100, 'Server', '{}')
+        await ServerBackup.restore_from_discord.callback(self.cog, self.ctx, '12345678')
+        self.assertIn('Only the bot owner', str(self.ctx.send.await_args.kwargs['view'].to_components()))

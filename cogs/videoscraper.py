@@ -14,8 +14,10 @@ from discord import ui
 from discord.ext import commands, tasks
 
 from utils import db
+from utils.banners import banner
+from utils.components import AdminPanel, TextModal, button, header, panel, row
 from utils.public_fetch import fetch_public, validate_url
-from utils.ui import box, error, success
+from utils.ui import box, error, sep, success
 
 VIDEO = re.compile(r'\.(?:mp4|mov|webm|mkv|avi|gif)(?:[?#].*)?$', re.I)
 URL = re.compile(r'https?://[^\s<>"\')\]]+', re.I)
@@ -54,6 +56,113 @@ def video_urls(message):
         for candidate in (getattr(video, 'url', None), getattr(video, 'proxy_url', None), embed.url):
             add(candidate)
     return urls
+
+
+class VideoScraperPanel(AdminPanel):
+    """Interactive scraper setup using the bot's standard panel components."""
+    def __init__(self, ctx, cog):
+        super().__init__(ctx)
+        self.cog = cog
+
+    async def view(self):
+        enabled, target, count, interval, jitter, prefix, title, description, footer, colour, _ = await self.cog.config(self.guild_id)
+        rows = await db.fetchall('SELECT channel_id,label FROM video_scraper_sources WHERE guild_id=?', self.guild_id)
+        sources = ', '.join(discord.utils.escape_markdown(label or str(cid)) for cid, label in rows) or 'None'
+        text = (f'### Video Scraper\n**Status:** {"On" if enabled else "Off"}\n**Target:** {f"<#{target}>" if target else "Not set"}\n'
+                f'**Sources:** {sources[:800]}\n**Schedule:** {count} per {interval}s · jitter {bool(jitter)}\n'
+                f'**Filename:** {discord.utils.escape_markdown(prefix)}\n-# The scraper cycles old videos.')
+
+        async def add(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                if not values[0].strip().isdigit():
+                    return await i.response.send_message('Enter a numeric channel ID.', ephemeral=True)
+                await self.run(i, self.cog.add.callback.__get__(self.cog), int(values[0]), label=values[1].strip())
+            await interaction.response.send_modal(TextModal('Add Video Source', [
+                ('Channel ID', '', False, True), ('Label', '', False, False, '', 80)], submit))
+
+        async def remove(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                if not values[0].strip().isdigit():
+                    return await i.response.send_message('Enter a numeric channel ID.', ephemeral=True)
+                await self.run(i, self.cog.remove.callback.__get__(self.cog), int(values[0]))
+            await interaction.response.send_modal(TextModal('Remove Video Source', [('Channel ID', '', False, True)], submit))
+
+        async def target_button(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                match = re.fullmatch(r'(?:<#)?(\d+)>?', values[0].strip())
+                channel = self.ctx.guild.get_channel(int(match[1])) if match else None
+                if not isinstance(channel, discord.TextChannel):
+                    return await i.response.send_message('Choose a text channel in this server.', ephemeral=True)
+                await self.run(i, self.cog.target.callback.__get__(self.cog), channel)
+            await interaction.response.send_modal(TextModal('Video Target', [('Channel ID', str(target or ''), False, True)], submit))
+
+        async def schedule(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                choice = values[2].strip().lower()
+                if not values[0].isdigit() or not values[1].isdigit() or choice not in ('yes', 'no'):
+                    return await i.response.send_message('Enter whole numbers and yes or no.', ephemeral=True)
+                await self.run(i, self.cog.schedule.callback.__get__(self.cog), int(values[0]), int(values[1]), choice == 'yes')
+            await interaction.response.send_modal(TextModal('Video Schedule', [
+                ('Posts', str(count), False, True), ('Interval in seconds', str(interval), False, True),
+                ('Randomize timing', 'yes' if jitter else 'no', False, True, 'yes or no')], submit))
+
+        async def toggle(interaction):
+            callback = self.cog.off if enabled else self.cog.on
+            await self.run(interaction, callback.callback.__get__(self.cog))
+
+        async def run_now(interaction):
+            await self.run(interaction, self.cog.run.callback.__get__(self.cog))
+
+        async def appearance(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                name = SAFE_NAME.sub('_', values[0].strip()).strip('.')[:70]
+                try:
+                    value = int(values[4].strip().lstrip('#'), 16)
+                    if not name or not 0 <= value <= 0xFFFFFF:
+                        raise ValueError()
+                except ValueError:
+                    return await i.response.send_message('Enter a filename prefix and a valid hexadecimal colour.', ephemeral=True)
+                async def save(ctx):
+                    await db.execute('INSERT INTO video_scrapers (guild_id,prefix,title,description,footer,colour) VALUES (?,?,?,?,?,?) '
+                                     'ON CONFLICT(guild_id) DO UPDATE SET prefix=excluded.prefix,title=excluded.title,'
+                                     'description=excluded.description,footer=excluded.footer,colour=excluded.colour',
+                                     self.guild_id, name, values[1], values[2], values[3], value)
+                    await ctx.send(view=success('Video appearance updated.'))
+                await self.run(i, save)
+            await interaction.response.send_modal(TextModal('Video Appearance', [
+                ('Filename prefix', prefix, False, True, '', 70),
+                ('Title', title, True, False, '', 1000),
+                ('Description', description, True, False, '', 2000),
+                ('Footer', footer, True, False, '', 500),
+                ('Colour', f'#{colour:06x}', False, True, '#ffffff', 7)], submit))
+
+        async def reset(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def confirm(i):
+                await self.run(i, self.cog.reset.callback.__get__(self.cog))
+            async def cancel(i):
+                if await self.allowed(i):
+                    await i.response.edit_message(view=await self.view())
+            await interaction.response.edit_message(view=panel(
+                ui.TextDisplay('Reset the video scraper configuration?'), sep(),
+                row(button('Confirm Reset', confirm, discord.ButtonStyle.danger), button('Cancel', cancel))))
+
+        return panel(banner('liability'), header(self.ctx.guild, '> Configure video reposts.'), sep(), ui.TextDisplay(text), sep(),
+                     row(button('Add Source', add), button('Remove Source', remove), button('Target', target_button),
+                         button('Schedule', schedule)),
+                     row(button('Disable' if enabled else 'Enable', toggle), button('Run Now', run_now),
+                         button('Appearance', appearance), button('Reset', reset)))
 
 
 class VideoScraper(commands.Cog):
@@ -244,13 +353,7 @@ class VideoScraper(commands.Cog):
     @commands.has_guild_permissions(administrator=True)
     async def config_panel(self, ctx):
         """Configure the video scraper."""
-        enabled, target, count, interval, jitter, prefix, _, _, _, _, _ = await self.config(ctx.guild.id)
-        rows = await db.fetchall('SELECT channel_id,label FROM video_scraper_sources WHERE guild_id=?', ctx.guild.id)
-        sources = ', '.join(discord.utils.escape_markdown(label or str(cid)) for cid, label in rows) or 'None'
-        text = (f'### Video Scraper\n**Status:** {"On" if enabled else "Off"}\n**Target:** {f"<#{target}>" if target else "Not set"}\n'
-                f'**Sources:** {sources[:800]}\n**Schedule:** {count} per {interval}s · jitter {bool(jitter)}\n**Filename:** {discord.utils.escape_markdown(prefix)}\n'
-                '-# Commands: add, remove, target, schedule, rename, embed, on, off, run, reset. The scraper cycles old videos.')
-        await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=await VideoScraperPanel(ctx, self).view(), allowed_mentions=discord.AllowedMentions.none())
 
     @config_panel.command(name='add')
     @commands.has_guild_permissions(administrator=True)

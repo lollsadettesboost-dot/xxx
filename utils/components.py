@@ -44,6 +44,41 @@ class Owned:
         return wrapped
 
 
+class _PanelContext:
+    def __init__(self, original, interaction):
+        self.original, self.interaction = original, interaction
+        self.author = interaction.user
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+    async def send(self, *args, **kwargs):
+        kwargs['ephemeral'] = True
+        return await self.interaction.followup.send(*args, **kwargs)
+
+
+class AdminPanel(Owned):
+    """Run existing administrator actions from an owned interactive panel."""
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.guild_id = ctx.guild.id
+
+    async def allowed(self, interaction):
+        if (interaction.user.id != self.author_id or interaction.guild_id != self.guild_id or
+                not interaction.user.guild_permissions.administrator):
+            await interaction.response.send_message('This panel belongs to its administrator.', ephemeral=True)
+            return False
+        return True
+
+    async def run(self, interaction, callback, *args, **kwargs):
+        if not await self.allowed(interaction):
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        await callback(_PanelContext(self.ctx, interaction), *args, **kwargs)
+        if interaction.message:
+            await interaction.message.edit(view=await self.view())
+
+
 async def finish(i: discord.Interaction, text: str, guild=None):
     """Setup/reset ke baad UI hata ke original jaisa quote-embed bhejta hai ("X setup completed successfully.")."""
     await i.response.defer()

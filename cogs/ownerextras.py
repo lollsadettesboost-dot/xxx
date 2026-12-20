@@ -6,6 +6,7 @@ import sqlite3
 import time
 import zipfile
 from pathlib import Path
+from contextlib import closing
 
 import aiosqlite
 import discord
@@ -14,9 +15,12 @@ from discord.ext import commands
 from cogs.devpanel import DevPanel, EXEC_ON
 from cogs.devpanel import backup_zip
 from utils import db
-from utils.dbrestore import MAX_ARCHIVE, current_database, extract_checked
+from utils.components import confirm_view
+from utils.dbrestore import MAX_ARCHIVE, current_database, extract_checked, pending_path
+from utils.maintenance import schedule_maintenance
 from utils.ticketlocks import ticket_counter_lock
 from utils.ui import box, error, success
+from tools.import_legacy import build_plan, preview, read_export
 
 
 class OwnerExtras(commands.Cog):
@@ -60,6 +64,8 @@ class OwnerExtras(commands.Cog):
         if not attachments:
             return await ctx.send(view=error('Attach or reply to a ZIP produced by `db export` or `dev backup`.'))
         attachment = attachments[0]
+        if attachment.filename.lower().endswith(('.json', '.json.gz')):
+            return await self.stage_legacy(ctx, attachment)
         if not attachment.filename.lower().endswith('.zip') or not 0 < attachment.size <= MAX_ARCHIVE:
             return await ctx.send(view=error('Choose a database backup ZIP up to 24 MB.'))
         try:
@@ -83,6 +89,7 @@ class OwnerExtras(commands.Cog):
             await asyncio.to_thread(validate)
             text = (f'### Offline Database Restore\nStop **every bot instance**, then on the bot host run:\n'
                     f'`python tools/restore_database.py {path} --bot-stopped --confirm-replace`\n'
+                    f'Or use `db restore {path}` to confirm and restart the bot for maintenance.\n'
                     'The database will be replaced with the staged backup. A safety copy is saved first. '
                     'Restart the bot after the tool exits, then delete the staged ZIP when it is no longer needed.')
             await ctx.author.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
@@ -93,6 +100,111 @@ class OwnerExtras(commands.Cog):
             path.unlink(missing_ok=True)
             return await ctx.send(view=error('Could not validate or privately stage this backup. Its database schema must match the current bot.'))
         await ctx.send(view=success('Backup staged privately. Offline restore instructions were sent by DM.'))
+
+    async def stage_legacy(self, ctx, attachment):
+        """Privately stage and inspect a JavaScript bot database export."""
+        if not 0 < attachment.size <= MAX_ARCHIVE:
+            return await ctx.send(view=error('Choose a JSON export up to 24 MB.'))
+        try:
+            payload = await attachment.read()
+        except (discord.HTTPException, asyncio.TimeoutError):
+            return await ctx.send(view=error('Could not download the export.'))
+        if len(payload) > MAX_ARCHIVE:
+            return await ctx.send(view=error('The export is too large.'))
+        directory = Path('data/legacy-pending')
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        suffix = '.json.gz' if attachment.filename.lower().endswith('.gz') else '.json'
+        path = directory / f'legacy-{secrets.token_hex(12)}{suffix}'
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'wb') as file:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+            def inspect():
+                plan, unsupported = build_plan(read_export(path))
+                target = current_database()
+                with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+                    supported = preview(connection, plan)
+                return supported, unsupported
+            supported, unsupported = await asyncio.to_thread(inspect)
+            safe = lambda value: discord.utils.escape_mentions(discord.utils.escape_markdown(str(value)))
+            ready = ', '.join(f'{safe(name)}: {count}' for name, count in supported.items()) or 'None'
+            pending = ', '.join(f'{safe(name)}: {count}' for name, count in unsupported.items()) or 'None'
+            command = f'db importlegacy {path}' + (' partial' if unsupported else '')
+            text = (f'### Legacy Import Preview\n**Supported:** {ready[:1100]}\n**Needs review:** {pending[:1500]}\n'
+                    f'Use `{command}` to review and confirm. Existing records are preserved. '
+                    'Partial import leaves unsupported data in the original export.')
+            await ctx.author.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
+        except asyncio.CancelledError:
+            path.unlink(missing_ok=True)
+            raise
+        except (ValueError, OSError, sqlite3.Error, discord.HTTPException):
+            path.unlink(missing_ok=True)
+            return await ctx.send(view=error('Could not inspect this export or send the private preview.'))
+        await ctx.send(view=success('Legacy export staged; the preview was sent by DM.'))
+
+    @database.command(name='legacy')
+    @commands.is_owner()
+    async def database_legacy(self, ctx):
+        """Preview a JavaScript bot JSON export without changing current data."""
+        attachments = ctx.message.attachments
+        if not attachments:
+            return await ctx.send(view=error('Attach the JavaScript bot JSON export.'))
+        attachment = attachments[0]
+        if not attachment.filename.lower().endswith(('.json', '.json.gz')):
+            return await ctx.send(view=error('Choose a JSON or JSON.gz export.'))
+        await self.stage_legacy(ctx, attachment)
+
+    @database.command(name='importlegacy')
+    @commands.is_owner()
+    async def database_import_legacy(self, ctx, path: str, mode: str = ''):
+        """Confirm a staged legacy import and restart for offline maintenance."""
+        try:
+            staged = Path(path).resolve(strict=True)
+            if staged.parent != Path('data/legacy-pending').resolve() or not staged.is_file() or staged.suffix.lower() not in ('.json', '.gz'):
+                raise ValueError('Export was not staged by the bot.')
+            if mode.lower() not in ('', 'partial'):
+                raise ValueError('Choose full import or partial.')
+            plan, unsupported = await asyncio.to_thread(lambda: build_plan(read_export(staged)))
+            if unsupported and mode.lower() != 'partial':
+                return await ctx.send(view=error('This export has unsupported data. Inspect the private preview and specify `partial` only if you accept that limitation.'))
+        except (ValueError, OSError):
+            return await ctx.send(view=error('Choose a valid staged legacy export.'))
+
+        async def confirm(interaction):
+            await schedule_maintenance(self.bot, interaction, {
+                'kind': 'legacy', 'backup': str(staged), 'partial': mode.lower() == 'partial', 'user_id': interaction.user.id,
+            })
+
+        warning = (f'**{len(unsupported)}** unsupported categories will remain in the original export. '
+                   if unsupported else '')
+        await ctx.send(view=confirm_view(ctx,
+            f'Import up to **{len(plan)}** supported records? Existing records stay unchanged. {warning}'
+            'The bot will stop and restart; a safety backup is saved first.', 'Confirm Import', confirm))
+
+    @database.command(name='restore')
+    @commands.is_owner()
+    async def database_restore(self, ctx, path: str):
+        """Confirm a staged database restore and restart for offline maintenance."""
+        try:
+            staged = pending_path(path)
+            if staged.parent != Path('data/restore-pending').resolve():
+                raise ValueError('Backup was not staged by the bot.')
+            candidate = await asyncio.to_thread(extract_checked, staged, current_database())
+            candidate.unlink()
+        except (ValueError, OSError, sqlite3.Error, zipfile.BadZipFile):
+            return await ctx.send(view=error('Choose a valid staged backup with a matching database schema.'))
+
+        async def confirm(interaction):
+            await schedule_maintenance(self.bot, interaction, {
+                'kind': 'database', 'backup': str(staged), 'user_id': interaction.user.id,
+            })
+
+        await ctx.send(view=confirm_view(ctx,
+            'Replace the current bot database with this backup? The bot will stop and restart. '
+            'A safety backup is saved first; another running instance blocks the restore.',
+            'Confirm Restore', confirm))
 
     @database.command(name='tickets')
     @commands.is_owner()
@@ -137,6 +249,20 @@ class OwnerExtras(commands.Cog):
     async def exec_command(self, ctx, *, command: str = ''):
         """The source's shell shortcut is disabled."""
         await ctx.send(view=error('This shell shortcut is disabled.'))
+
+    @commands.command(name='leaveguild', hidden=True)
+    @commands.guild_only()
+    @commands.is_owner()
+    async def leaveguild(self, ctx, target: str = 'server'):
+        """Leave the current server after the bot owner confirms."""
+        if target.lower() != 'server':
+            return await ctx.send(view=error('Use `leave server`.'))
+        async def confirm(interaction):
+            if interaction.guild_id != ctx.guild.id or not await self.bot.is_owner(interaction.user):
+                return await interaction.response.send_message('Only the bot owner can do that.', ephemeral=True)
+            await interaction.response.send_message('Leaving the server.', ephemeral=True)
+            await ctx.guild.leave()
+        await ctx.send(view=confirm_view(ctx, 'Leave this server?', 'Leave Server', confirm))
 
     @commands.command(name='servers', hidden=True)
     @commands.guild_only()

@@ -12,8 +12,9 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
         bot_member = SimpleNamespace(bot=True, send=AsyncMock())
         role = SimpleNamespace(name='Members', members=[human, bot_member])
         guild = SimpleNamespace(name='Server', chunked=True)
-        ctx = SimpleNamespace(guild=guild, send=AsyncMock())
+        ctx = SimpleNamespace(guild=guild, channel=SimpleNamespace(id=55), send=AsyncMock())
         cog = Messaging(SimpleNamespace())
+        cog.create_massdm = AsyncMock(return_value=True)
         with patch('cogs.messaging.send_confirm', new=AsyncMock()) as confirm:
             await Messaging.massdm.callback(cog, ctx, role, text='Hello')
         human.send.assert_not_awaited()
@@ -23,10 +24,10 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
                                       followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(delete=AsyncMock()))
         await callback(interaction)
         await callback(interaction)
-        human.send.assert_awaited_once()
+        cog.create_massdm.assert_awaited_once_with(guild, 55, 'Hello', [human])
+        human.send.assert_not_awaited()
         interaction.response.send_message.assert_awaited_once()
         bot_member.send.assert_not_awaited()
-        self.assertFalse(human.send.await_args.kwargs['allowed_mentions'].everyone)
         self.assertTrue(Messaging.massdm.checks)
 
     async def test_embed_and_reaction_use_one_response(self):

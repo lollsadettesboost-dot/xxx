@@ -72,3 +72,61 @@ class CommandPolicyTests(unittest.IsolatedAsyncioTestCase):
         await restored.cog_unload()
         await CommandPolicy.unignore.callback(self.policy, self.ctx, self.ctx.author)
         self.assertNotIn(10, self.policy.ignored_users[1])
+
+class ModerationPanelTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.old_directory = os.getcwd()
+        self.directory = tempfile.TemporaryDirectory()
+        os.chdir(self.directory.name)
+        await db.init()
+        self.bot = commands.Bot(command_prefix=',', intents=__import__('discord').Intents.none(), help_command=None)
+        @self.bot.command(name='purge', aliases=['delete_messages'])
+        async def purge(ctx):
+            pass
+        self.policy = CommandPolicy(self.bot)
+        await self.bot.add_cog(self.policy)
+        self.author = SimpleNamespace(id=10, guild_permissions=__import__('discord').Permissions(manage_guild=True))
+        self.ctx = SimpleNamespace(guild=SimpleNamespace(id=1, name='Server', icon=None), author=self.author,
+                                   send=AsyncMock(), command=self.bot.get_command('purge'))
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+        await db.conn.close()
+        db.conn = None
+        db.release_use_lock()
+        db.DB_PATH = db.DEFAULT_DB_PATH
+        os.chdir(self.old_directory)
+        self.directory.cleanup()
+
+    async def test_panel_and_policy_survive_restart_and_resolve_aliases(self):
+        await CommandPolicy.moderation.callback(self.policy, self.ctx)
+        components = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('Moderation Commands', components)
+        self.assertIn('Manage Commands', components)
+        await self.policy.set_moderation(1, False)
+        with self.assertRaises(CommandDisabledHere):
+            await self.policy.check_command(self.ctx)
+        await self.policy.set_moderation(1, True)
+        self.assertIsNone(await self.policy.set_moderation_command(1, 'delete_messages', True))
+        restored = CommandPolicy(self.bot)
+        await restored.cog_load()
+        self.assertEqual(restored.moderation_custom[1], {'purge'})
+        with self.assertRaises(CommandDisabledHere):
+            await restored.check_command(self.ctx)
+        await restored.cog_unload()
+
+    async def test_moderation_toggle_covers_canonical_names_and_aliases(self):
+        @self.bot.command(name='unreact', aliases=['clearreactions'])
+        async def unreact(ctx):
+            pass
+        @self.bot.command(name='fn')
+        async def fn(ctx):
+            pass
+        @self.bot.command(name='mutehistory')
+        async def mutehistory(ctx):
+            pass
+        await self.policy.set_moderation(1, False)
+        for name in ('unreact', 'clearreactions', 'fn', 'mutehistory'):
+            with self.subTest(name=name), self.assertRaises(CommandDisabledHere):
+                self.ctx.command = self.bot.get_command(name)
+                await self.policy.check_command(self.ctx)

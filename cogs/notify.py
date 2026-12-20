@@ -4,7 +4,6 @@ import datetime
 import logging
 import re
 import secrets
-import time
 import weakref
 from contextlib import asynccontextmanager
 from zoneinfo import ZoneInfo
@@ -16,7 +15,9 @@ from discord import ui
 from discord.ext import commands, tasks
 
 from utils import db
-from utils.ui import box, error, success
+from utils.banners import banner
+from utils.components import AdminPanel, TextModal, button, header, panel, row
+from utils.ui import box, error, sep, success
 
 ROME = ZoneInfo('Europe/Rome')
 TIME = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
@@ -46,6 +47,68 @@ def parse_duration(value, now=None):
 
 def clean_id(value):
     return re.sub(r'[`*_~\s]', '', value).lower()
+
+
+class NotifyPanel(AdminPanel):
+    def __init__(self, ctx, cog):
+        super().__init__(ctx)
+        self.cog = cog
+
+    async def allowed(self, interaction):
+        if (interaction.user.id != self.author_id or interaction.guild_id != self.guild_id or
+                not await self.cog.bot.is_owner(interaction.user)):
+            await interaction.response.send_message('This panel belongs to the bot owner.', ephemeral=True)
+            return False
+        return True
+
+    async def view(self):
+        async with self.cog.db_lock:
+            async with self.cog.conn.execute('SELECT id,hour,minute,active FROM notify_jobs ORDER BY id LIMIT 10') as cursor:
+                jobs = await cursor.fetchall()
+        lines = '\n'.join(f'`{ident}` · {hour:02}:{minute:02} · {"On" if active else "Paused"}' for ident, hour, minute, active in jobs) or 'None.'
+        text = ('### Notifications\n' + lines + '\n-# Times use Europe/Rome. Existing messages and other webhooks are preserved; mentions are off by default.')
+
+        async def create(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                await self.run(i, self.cog.create.callback.__get__(self.cog), values[0].strip(), values[1].strip(), message=values[2])
+            await interaction.response.send_modal(TextModal('Create Notification', [
+                ('Time', '', False, True, 'HH:MM'), ('Duration', '', False, True, '7d, 2w or forever'),
+                ('Message', '', True, True, '', 1800)], submit))
+
+        async def add(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                if not values[1].strip().isdigit():
+                    return await i.response.send_message('Enter a numeric channel ID.', ephemeral=True)
+                await self.run(i, self.cog.add.callback.__get__(self.cog), values[0].strip(), int(values[1]))
+            await interaction.response.send_modal(TextModal('Add Destination', [
+                ('Notification ID', '', False, True), ('Channel ID', '', False, True)], submit))
+
+        async def manage(interaction):
+            if not await self.allowed(interaction):
+                return
+            async def submit(i, values):
+                job_id, action, value = values[0].strip(), values[1].strip().lower(), values[2].strip()
+                callbacks = {'start': self.cog.start, 'stop': self.cog.stop, 'sync': self.cog.sync, 'delete': self.cog.delete}
+                if action in callbacks:
+                    return await self.run(i, callbacks[action].callback.__get__(self.cog), job_id)
+                if action == 'mentions' and value.lower() in ('on', 'off'):
+                    return await self.run(i, self.cog.mentions.callback.__get__(self.cog), job_id, value.lower() == 'on')
+                if action in ('message', 'time', 'duration') and value:
+                    return await self.run(i, self.cog.edit.callback.__get__(self.cog), job_id, action, value=value)
+                await i.response.send_message('Choose start, stop, sync, delete, mentions, message, time or duration.', ephemeral=True)
+            await interaction.response.send_modal(TextModal('Manage Notification', [
+                ('Notification ID', '', False, True), ('Action', '', False, True, 'start, stop, sync, delete or edit'),
+                ('Value', '', True, False, 'For mentions, message, time or duration', 1800)], submit))
+
+        async def list_jobs(interaction):
+            await self.run(interaction, self.cog.list_jobs.callback.__get__(self.cog))
+
+        return panel(banner('liability'), header(self.ctx.guild, '> Configure scheduled notifications.'), sep(), ui.TextDisplay(text), sep(),
+                     row(button('Create', create), button('Add Destination', add), button('Manage', manage), button('List', list_jobs)))
 
 
 class Notify(commands.Cog):
@@ -185,7 +248,7 @@ class Notify(commands.Cog):
     @commands.is_owner()
     async def notify(self, ctx):
         """Manage daily notifications sent through owned webhooks."""
-        await ctx.send(view=box(ui.TextDisplay('### Notifications\nUse `notify create`, `add`, `list`, `start`, `stop`, `sync`, `edit`, `mentions` or `delete`.\n-# Times use Europe/Rome. Existing messages and webhooks are preserved; mentions are off by default.')))
+        await ctx.send(view=await NotifyPanel(ctx, self).view(), allowed_mentions=discord.AllowedMentions.none())
 
     @notify.command(name='create')
     @commands.is_owner()
