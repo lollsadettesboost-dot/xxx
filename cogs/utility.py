@@ -156,7 +156,7 @@ class Utility(commands.Cog):
             e.set_image(url=g.banner.url)
         await ctx.send(embed=e)
 
-    @commands.command(name="userinfo", aliases=["ui", "whois"], extras={"perm": "None", "usage": "userinfo [@user]"})
+    @commands.command(name="userinfo", aliases=["ui", "whois", "memberinfo", "mi"], extras={"perm": "None", "usage": "userinfo [@user]"})
     async def userinfo(self, ctx, user: discord.Member | discord.User = None):
         """View information about a user."""
         user = user or ctx.author
@@ -278,7 +278,7 @@ class Utility(commands.Cog):
         await ctx.send(view=box(ui.TextDisplay("### Audit Log\n" + ("\n".join(lines) or "No entries."))))
 
     # ================= PROFILES & AVATARS =================
-    @commands.command(name="avatar", aliases=["av", "pfp"], extras={"perm": "None", "usage": "avatar [@user]"})
+    @commands.command(name="avatar", aliases=["av", "pfp", "icon"], extras={"perm": "None", "usage": "avatar [@user]"})
     async def avatar(self, ctx, user: discord.Member | discord.User = None):
         """Show a user's avatar."""
         user = user or ctx.author
@@ -374,7 +374,7 @@ class Utility(commands.Cog):
         """Get the support server link."""
         await ctx.send(view=box(ui.TextDisplay("Need help? Join my support server."), link_row(("Support", SUPPORT_URL, None))))
 
-    @commands.command(name="invite", extras={"perm": "None"})
+    @commands.command(name="invite", aliases=["invitebot"], extras={"perm": "None"})
     async def invite(self, ctx):
         """Get the bot invite link."""
         name = self.bot.user.name

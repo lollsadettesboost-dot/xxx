@@ -77,6 +77,9 @@ class Misc(commands.Cog):
         CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, channel_id INTEGER, name TEXT, end INTEGER, remaining INTEGER, paused INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, channel_id INTEGER, text TEXT, due INTEGER, link TEXT);
         """)
+        columns = await db.fetchall("PRAGMA table_info(todos)")
+        if not any(column[1] == "completed" for column in columns):
+            await db.conn.execute("ALTER TABLE todos ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
         await db.conn.commit()
         for g, u, r, s in await db.fetchall("SELECT * FROM afk"):
             self.afk[(g, u)] = (r, s)
@@ -209,9 +212,14 @@ class Misc(commands.Cog):
     @commands.group(name="todo", invoke_without_command=True, extras={"perm": "None", "usage": "todo [add|remove|clear]"}, case_insensitive=True)
     async def todo(self, ctx):
         """Your personal to-do list."""
-        rows = await db.fetchall("SELECT id, text FROM todos WHERE user_id=? ORDER BY id", ctx.author.id)
-        body = "\n".join(f"`{n}.` {t}" for n, (_, t) in enumerate(rows, 1))
+        rows = await db.fetchall("SELECT id, text, completed FROM todos WHERE user_id=? ORDER BY id", ctx.author.id)
+        body = "\n".join(f"`{n}.` {'✅ ' if completed else ''}{t}" for n, (_, t, completed) in enumerate(rows, 1))
         await ctx.send(view=box(ui.TextDisplay(f"### 📝 {ctx.author.display_name}'s To-Do\n{body or 'Your list is empty. Use `todo add <task>`.'}")))
+
+    @todo.command(name="list")
+    async def todo_list(self, ctx):
+        """Show your to-do list."""
+        await self.todo(ctx)
 
     @todo.command(name="add", extras={"usage": "todo add <task>"})
     async def todo_add(self, ctx, *, task: str):
@@ -219,7 +227,7 @@ class Misc(commands.Cog):
         await db.execute("INSERT INTO todos (user_id, text, created) VALUES (?, ?, ?)", ctx.author.id, task[:200], int(time.time()))
         await ctx.send(view=success("Added to your to-do list."))
 
-    @todo.command(name="remove", aliases=["done"], extras={"usage": "todo remove <number>"})
+    @todo.command(name="remove", aliases=["done", "delete"], extras={"usage": "todo remove <number>"})
     async def todo_remove(self, ctx, number: int):
         """Remove a task."""
         rows = await db.fetchall("SELECT id FROM todos WHERE user_id=? ORDER BY id", ctx.author.id)
@@ -227,6 +235,15 @@ class Misc(commands.Cog):
             return await show_usage(ctx)
         await db.execute("DELETE FROM todos WHERE id=?", rows[number - 1][0])
         await ctx.send(view=success(f"Removed task **{number}**."))
+
+    @todo.command(name="complete", extras={"usage": "todo complete <number>"})
+    async def todo_complete(self, ctx, number: int):
+        """Mark a task complete while keeping it in your list."""
+        rows = await db.fetchall("SELECT id FROM todos WHERE user_id=? ORDER BY id", ctx.author.id)
+        if not 1 <= number <= len(rows):
+            return await show_usage(ctx)
+        await db.execute("UPDATE todos SET completed=1 WHERE id=? AND user_id=?", rows[number - 1][0], ctx.author.id)
+        await ctx.send(view=success(f"Marked task **{number}** as complete."))
 
     @todo.command(name="clear")
     async def todo_clear(self, ctx):
@@ -315,8 +332,10 @@ class Misc(commands.Cog):
             await ctx.send(view=success(f"Timer **{r[4]}** ended."))
 
     @commands.group(name="reminder", aliases=["remind", "remindme"], invoke_without_command=True, extras={"perm": "None"}, case_insensitive=True)
-    async def reminder(self, ctx):
+    async def reminder(self, ctx, duration: str = None, *, text: str = None):
         """Reminders."""
+        if duration and text:
+            return await self.reminder_add(ctx, duration, text=text)
         await self.reminder_list(ctx)
 
     @reminder.command(name="add", extras={"usage": "reminder add <time> <text>"})
@@ -335,6 +354,11 @@ class Misc(commands.Cog):
         rows = await db.fetchall("SELECT id, text, due FROM reminders WHERE user_id=? ORDER BY due", ctx.author.id)
         body = "\n".join(f"`#{i}` <t:{d}:R> — {t[:80]}" for i, t, d in rows)
         await ctx.send(view=box(ui.TextDisplay(f"### ⏰ Your Reminders\n{body or 'No reminders. Use `reminder add <time> <text>`.'}")))
+
+    @commands.command(name="reminders")
+    async def reminders(self, ctx):
+        """List your reminders."""
+        await self.reminder_list(ctx)
 
     @reminder.command(name="remove", aliases=["delete"], extras={"usage": "reminder remove <id>"})
     async def reminder_remove(self, ctx, rid: int):

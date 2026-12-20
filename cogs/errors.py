@@ -1,7 +1,8 @@
 import logging
+import math
 import discord
 from discord.ext import commands
-from utils.checks import PremiumRequired, NotAntinukeAdmin
+from utils.checks import PremiumRequired, NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser
 from discord import ui
 from utils.ui import premium_required, error, box
 from utils import emojis as E
@@ -17,6 +18,8 @@ class Errors(commands.Cog):
         err = getattr(err, "original", err)
         if isinstance(err, commands.CommandNotFound):
             return
+        if isinstance(err, IgnoredCommandUser):
+            return
         if ctx.cog and ctx.cog.qualified_name == "DevPanel":
             if isinstance(err, commands.NotOwner):
                 return  # non-developers ko chup-chaap ignore
@@ -26,6 +29,10 @@ class Errors(commands.Cog):
             return await ctx.send(view=premium_required())
         if isinstance(err, NotAntinukeAdmin):
             return await ctx.send(view=error(str(err)))
+        if isinstance(err, CommandDisabledHere):
+            return await ctx.send(view=error("That command is disabled in this server."))
+        if isinstance(err, commands.CommandOnCooldown):
+            return await ctx.send(view=error(f"Try again in **{math.ceil(err.retry_after)} seconds**."))
         if isinstance(err, commands.UserInputError):
             # MissingRequiredArgument, BadArgument, BadUnionArgument, TooManyArguments, quote errors, etc.
             # jis command ko argument chahiye aur nahi mila/galat mila - usko poora "Command: ..." help embed dikhao

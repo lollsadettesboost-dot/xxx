@@ -1,0 +1,247 @@
+import asyncio
+import datetime
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from contextlib import asynccontextmanager
+
+import discord
+from cogs.ticketpanels import TicketPanels, initial_panel
+from cogs.tickets import Tickets, is_support
+from cogs.ownerextras import OwnerExtras
+from utils import db
+from utils.ticketlocks import next_ticket_number
+
+
+class Member:
+    def __init__(self, ident, guild=None):
+        self.id, self.guild, self.bot = ident, guild, False
+        self.mention = f'<@{ident}>'
+        self.guild_permissions = SimpleNamespace(manage_guild=False, manage_channels=False, administrator=False)
+        self.roles = []
+    def __hash__(self):
+        return hash(self.id)
+
+
+class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.old = os.getcwd()
+        self.directory = tempfile.TemporaryDirectory()
+        os.chdir(self.directory.name)
+        await db.init()
+        async def wait():
+            await asyncio.Event().wait()
+        self.channels = {}
+        self.guild = SimpleNamespace(id=1, name='Server', icon=None, default_role=object(), me=Member(99),
+                                     get_role=lambda _: None, get_channel=lambda cid: self.channels.get(cid),
+                                     get_member=lambda uid: self.owner if uid == 2 else None)
+        self.owner = Member(2, self.guild)
+        self.owner.send = AsyncMock()
+        self.guild.me.guild_permissions = SimpleNamespace(manage_channels=True, manage_roles=True, manage_guild=False)
+        self.bot = SimpleNamespace(wait_until_ready=wait, get_guild=lambda _: self.guild, get_cog=lambda _: None)
+        self.tickets = Tickets(self.bot)
+        await self.tickets.cog_load()
+        self.cog = TicketPanels(self.bot)
+        await self.cog.cog_load()
+        self.cog.recovery_ready = True
+        await db.execute('INSERT INTO ticket_config (guild_id,panel_style,panel_data,panel_type,counter) VALUES (?,?,?,?,?)', 1, 'embed', '{}', 'button', 5)
+        await db.execute('INSERT INTO ticket_panels (id,guild_id,data) VALUES (?,?,?)', 1, 1, json.dumps(initial_panel()))
+        self.channel = SimpleNamespace(id=200, guild=self.guild, mention='<#200>', send=AsyncMock(), delete=AsyncMock(), edit=AsyncMock(),
+                                       set_permissions=AsyncMock(), permissions_for=lambda _: SimpleNamespace(manage_channels=False),
+                                       overwrites_for=lambda _: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True))
+        self.channels[200] = self.channel
+        async def create(*args, **kwargs):
+            return self.channel
+        self.guild.create_text_channel = AsyncMock(side_effect=create)
+
+    async def asyncTearDown(self):
+        await self.cog.cog_unload()
+        await db.conn.close()
+        db.conn = None
+        db.DB_PATH = db.DEFAULT_DB_PATH
+        os.chdir(self.old)
+        self.directory.cleanup()
+
+    async def add_open_ticket(self, transcript_id=None, opened=None):
+        opened = opened or int(time.time()) - 2000
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,category_id) VALUES (?,?,?,?,NULL)', 200, 1, 2, 6)
+        await db.execute('INSERT INTO ticket_panel_tickets (channel_id,guild_id,owner_id,panel_id,number,category_name,support_roles,transcript_id,opened,last_activity) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                         200, 1, 2, 1, 6, 'Support', '[]', transcript_id, opened, opened)
+        self.cog.known_channels.add(200)
+        self.cog.active_channels.add(200)
+
+    async def test_concurrent_openers_create_only_one_ticket_and_share_number(self):
+        i1 = SimpleNamespace(guild=self.guild, user=self.owner, followup=SimpleNamespace(send=AsyncMock()))
+        i2 = SimpleNamespace(guild=self.guild, user=self.owner, followup=SimpleNamespace(send=AsyncMock()))
+        await asyncio.gather(self.cog.open_ticket(i1, 1, 0), self.cog.open_ticket(i2, 1, 0))
+        self.guild.create_text_channel.assert_awaited_once()
+        self.assertEqual((await db.fetchone('SELECT number FROM tickets WHERE channel_id=?', 200))[0], 6)
+        results = str(i1.followup.send.await_args) + str(i2.followup.send.await_args)
+        self.assertIn('already have an open ticket', results)
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_config WHERE guild_id=?', 1))[0], 6)
+
+    async def test_concurrent_numbers_are_unique_across_systems(self):
+        values = await asyncio.gather(*(next_ticket_number(self.bot, 1) for _ in range(5)))
+        self.assertEqual(sorted(values), [6, 7, 8, 9, 10])
+
+    async def test_owner_can_set_shared_counter(self):
+        ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
+        owner_cog = OwnerExtras(self.bot)
+        self.assertTrue(OwnerExtras.database.checks)
+        await OwnerExtras.database_tickets.callback(owner_cog, ctx, 40)
+        self.assertEqual(await next_ticket_number(self.bot, 1), 41)
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_config WHERE guild_id=?', 1))[0], 41)
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_panel_settings WHERE guild_id=?', 1))[0], 41)
+        await OwnerExtras.database_tickets.callback(owner_cog, ctx, -1)
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_panel_settings WHERE guild_id=?', 1))[0], 41)
+
+    async def test_legacy_reset_resets_legacy_counter_without_advanced_panels(self):
+        await db.execute('DELETE FROM ticket_panels WHERE guild_id=?', 1)
+        await next_ticket_number(self.bot, 1)
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, send=AsyncMock())
+        await Tickets.t_reset.callback(self.tickets, ctx)
+        view = ctx.send.await_args.kwargs['view']
+        button = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Confirm Reset')
+        interaction = SimpleNamespace(user=self.owner, guild_id=1, response=SimpleNamespace(defer=AsyncMock()),
+                                      message=SimpleNamespace(delete=AsyncMock()), channel=SimpleNamespace(send=AsyncMock()))
+        await button.callback(interaction)
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_panel_settings WHERE guild_id=?', 1))[0], 0)
+
+    async def test_close_without_transcript_keeps_channel_and_permissions(self):
+        await self.add_open_ticket()
+        await self.cog.close(self.channel, self.owner)
+        self.channel.delete.assert_not_awaited()
+        overwrite = self.channel.set_permissions.await_args.kwargs['overwrite']
+        self.assertFalse(overwrite.view_channel)
+        self.assertTrue(overwrite.attach_files)
+        self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 0)
+        self.assertNotIn(200, self.cog.active_channels)
+
+    async def test_new_activity_during_automatic_close_restores_permissions(self):
+        await self.add_open_ticket()
+        calls = 0
+        async def changed(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await db.execute('UPDATE ticket_panel_tickets SET creator_sent=1,last_activity=? WHERE channel_id=?', int(time.time()), 200)
+        self.channel.set_permissions.side_effect = changed
+        self.assertFalse(await self.cog._close(self.channel, self.owner, automatic=True))
+        self.assertEqual(self.channel.set_permissions.await_count, 2)
+        self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 1)
+
+    async def test_failed_database_close_restores_permissions(self):
+        await self.add_open_ticket()
+        @asynccontextmanager
+        async def failing():
+            raise RuntimeError('database unavailable')
+            yield
+        with patch.object(self.cog, 'transaction', failing):
+            with self.assertRaises(RuntimeError):
+                await self.cog.close(self.channel, self.owner)
+        self.assertEqual(self.channel.set_permissions.await_count, 2)
+        self.assertTrue(self.channel.set_permissions.await_args.kwargs['overwrite'].view_channel)
+        self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 1)
+
+    async def test_manual_delete_without_log_delivers_transcript_privately(self):
+        await self.add_open_ticket()
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))):
+            await self.cog.delete_ticket(self.channel, self.owner)
+        self.owner.send.assert_awaited_once()
+        self.channel.delete.assert_awaited_once()
+        self.assertIsNone(await db.fetchone('SELECT 1 FROM tickets WHERE channel_id=?', 200))
+
+    async def test_recovery_uses_latest_owner_activity(self):
+        opened = int(time.time()) - 2000
+        await self.add_open_ticket(opened=opened)
+        recent = SimpleNamespace(author=self.owner, created_at=datetime.datetime.fromtimestamp(opened + 1900, datetime.timezone.utc))
+        async def history(**kwargs):
+            self.assertFalse(kwargs['oldest_first'])
+            yield recent
+        self.channel.history = history
+        await self.cog.recover_one(200, 1, 2, opened)
+        row = await self.cog.ticket(200)
+        self.assertEqual(row[8], opened + 1900)
+        self.assertTrue(row[9])
+        self.assertTrue(row[12])
+
+    async def test_failed_archive_never_deletes_inactive_ticket(self):
+        await self.add_open_ticket(transcript_id=201)
+        destination = SimpleNamespace(send=AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no')))
+        self.channels[201] = destination
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))), self.assertLogs(level='ERROR'):
+            await self.cog.timeout_loop.coro(self.cog)
+        self.channel.delete.assert_not_awaited()
+        row = await self.cog.ticket(200)
+        self.assertFalse(row[10])
+        self.assertGreater(row[11], int(time.time()))
+
+    async def test_failed_recovery_initialization_cannot_close_tickets(self):
+        await self.add_open_ticket()
+        self.cog.recovery_ready = False
+        with patch.object(self.cog, 'recover_activity', AsyncMock(side_effect=RuntimeError('database unavailable'))), self.assertLogs(level='ERROR'):
+            await self.cog.timeout_loop.coro(self.cog)
+        self.channel.set_permissions.assert_not_awaited()
+        self.channel.delete.assert_not_awaited()
+
+    async def test_deleting_legacy_channel_does_not_change_legacy_ticket_history(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,category_id) VALUES (?,?,?,?,NULL)', 300, 1, 2, 7)
+        await self.cog.on_guild_channel_delete(SimpleNamespace(id=300, guild=self.guild))
+        self.assertIsNotNone(await db.fetchone('SELECT 1 FROM tickets WHERE channel_id=?', 300))
+
+    async def test_advanced_owner_cannot_add_users_but_legacy_behavior_is_preserved(self):
+        await self.add_open_ticket()
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
+        invited = Member(3, self.guild)
+        await Tickets.t_adduser.callback(self.tickets, ctx, invited)
+        self.channel.set_permissions.assert_not_awaited()
+        await db.execute('DELETE FROM ticket_panel_tickets WHERE channel_id=?', 200)
+        await Tickets.t_adduser.callback(self.tickets, ctx, invited)
+        self.channel.set_permissions.assert_awaited_once()
+
+    async def test_channel_specific_manage_channels_grants_advanced_support_only(self):
+        staff = Member(3, self.guild)
+        self.channel.permissions_for = lambda _: SimpleNamespace(manage_channels=True)
+        self.assertFalse(await is_support(staff, 200))
+        await self.add_open_ticket()
+        self.assertTrue(await is_support(staff, 200))
+
+    async def test_ticket_open_database_failure_receives_response(self):
+        interaction = SimpleNamespace(type=discord.InteractionType.component, guild=self.guild,
+            data={'custom_id': 'tp:open:1:0'}, response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()))
+        with patch.object(self.cog, 'open_ticket', AsyncMock(side_effect=RuntimeError('database unavailable'))), self.assertLogs(level='ERROR'):
+            await self.cog.on_interaction(interaction)
+        interaction.followup.send.assert_awaited_once_with('Could not open the ticket.', ephemeral=True)
+
+    async def test_ticket_create_command_uses_advanced_panel_once(self):
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, send=AsyncMock())
+        await Tickets.t_create.callback(self.tickets, ctx)
+        self.guild.create_text_channel.assert_awaited_once()
+        ctx.send.assert_awaited_once()
+
+    async def test_ticket_log_updates_both_systems_and_advanced_fallback(self):
+        await self.add_open_ticket()
+        log_channel = SimpleNamespace(id=201, mention='<#201>', permissions_for=lambda _: SimpleNamespace(view_channel=True, send_messages=True, attach_files=True))
+        self.channels[201] = log_channel
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, send=AsyncMock())
+        with patch('discord.ext.commands.TextChannelConverter.convert', AsyncMock(return_value=log_channel)):
+            await Tickets.t_log.callback(self.tickets, ctx, '<#201>')
+        self.assertEqual((await db.fetchone('SELECT log_channel FROM ticket_config WHERE guild_id=?', 1))[0], 201)
+        self.assertEqual(await self.cog.destination(await self.cog.ticket(200)), 201)
+        await Tickets.t_log.callback(self.tickets, ctx, 'off')
+        self.assertIsNone(await self.cog.destination(await self.cog.ticket(200)))
+
+    def test_timeout_requires_recovered_activity(self):
+        now = int(time.time())
+        row = (1, 2, 1, 6, 'Support', '[]', None, now - 2000, now - 2000, 0, 0, 0, 0)
+        self.assertIsNone(self.cog.inactivity_reason(row, now, 15, 120))
+        self.assertEqual(self.cog.inactivity_reason(row[:-1] + (1,), now, 15, 120), 'No response from ticket creator')

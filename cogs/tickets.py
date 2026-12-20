@@ -1,5 +1,6 @@
 import json
 import asyncio
+from types import SimpleNamespace
 import discord
 from discord import ui
 from discord.ext import commands
@@ -9,6 +10,7 @@ from utils.ui import sep, error, success, ACCENT
 from utils.banners import banner
 from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view
 from utils import transcript
+from utils.ticketlocks import next_ticket_number, ticket_open_lock
 
 PLACEHOLDER = "— Ticket category buttons / select menu will appear here —"
 
@@ -55,10 +57,17 @@ async def ticket_row(channel_id):
     return {"guild": r[0], "owner": r[1], "number": r[2], "category": r[3], "claimed": r[4]} if r else None
 
 
-async def is_support(member: discord.Member):
+async def is_support(member: discord.Member, channel_id=None):
     if member.guild_permissions.manage_guild:
         return True
     ids = {r[0] for r in await db.fetchall("SELECT role_id FROM ticket_support WHERE guild_id=?", member.guild.id)}
+    if channel_id:
+        row_ = await db.fetchone("SELECT support_roles FROM ticket_panel_tickets WHERE channel_id=? AND guild_id=?", channel_id, member.guild.id)
+        if row_:
+            channel = member.guild.get_channel(channel_id)
+            if member.guild_permissions.manage_channels or (channel and channel.permissions_for(member).manage_channels):
+                return True
+            ids.update(json.loads(row_[0] or "[]"))
     return any(r.id in ids for r in member.roles)
 
 
@@ -274,11 +283,21 @@ class Tickets(commands.Cog):
         CREATE TABLE IF NOT EXISTS ticket_support (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
         CREATE TABLE IF NOT EXISTS tickets (channel_id INTEGER PRIMARY KEY, guild_id INTEGER, owner_id INTEGER, number INTEGER,
             category_id INTEGER, claimed_by INTEGER, open INTEGER DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS ticket_panel_settings (guild_id INTEGER PRIMARY KEY, no_response INTEGER NOT NULL DEFAULT 15,
+            inactivity INTEGER NOT NULL DEFAULT 120, counter INTEGER NOT NULL DEFAULT 0, log_channel INTEGER);
+        CREATE TABLE IF NOT EXISTS ticket_panel_tickets (channel_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL,
+            owner_id INTEGER NOT NULL, panel_id INTEGER NOT NULL, number INTEGER NOT NULL, category_name TEXT NOT NULL,
+            support_roles TEXT NOT NULL, transcript_id INTEGER, opened INTEGER NOT NULL, last_activity INTEGER NOT NULL,
+            creator_sent INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, retry_after INTEGER NOT NULL DEFAULT 0);
         """)
         try:  # purane DB ke liye column
             await db.conn.execute("ALTER TABLE ticket_config ADD COLUMN panel_channel INTEGER")
         except Exception:
             pass
+        async with db.conn.execute("PRAGMA table_info(ticket_panel_settings)") as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if "log_channel" not in columns:
+            await db.conn.execute("ALTER TABLE ticket_panel_settings ADD COLUMN log_channel INTEGER")
         await db.conn.commit()
 
     async def cog_check(self, ctx):
@@ -305,6 +324,11 @@ class Tickets(commands.Cog):
         async def yes(i):
             for t in ("ticket_config", "ticket_categories", "ticket_support"):
                 await db.execute(f"DELETE FROM {t} WHERE guild_id=?", i.guild_id)
+            panels_table = await db.fetchone("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_panels'")
+            panels = await db.fetchone("SELECT 1 FROM ticket_panels WHERE guild_id=? LIMIT 1", i.guild_id) if panels_table else None
+            history = await db.fetchone("SELECT 1 FROM ticket_panel_tickets WHERE guild_id=? LIMIT 1", i.guild_id)
+            if not panels and not history:
+                await db.execute("UPDATE ticket_panel_settings SET counter=0 WHERE guild_id=?", i.guild_id)
             await finish(i, "Ticket configuration has been reset.", ctx.guild)
         await ctx.send(view=confirm_view(ctx, "Do you really want to proceed with the reset?", "Confirm Reset", yes))
 
@@ -423,12 +447,15 @@ class Tickets(commands.Cog):
         await ctx.send(view=panel(ui.TextDisplay("### Support Roles\n" + ("\n".join(f"<@&{r[0]}>" for r in rows) or "No support roles set.")), timeout=None))
 
     # ---------------- in-ticket commands
-    async def _in_ticket(self, ctx):
+    async def _in_ticket(self, ctx, advanced_staff_only=False):
         t = await ticket_row(ctx.channel.id)
         if not t:
             await ctx.send(view=error("This command can only be used inside a ticket."))
             return None
-        if ctx.author.id != t["owner"] and not await is_support(ctx.author):
+        support = await is_support(ctx.author, ctx.channel.id)
+        advanced = self.bot.get_cog('TicketPanels')
+        staff_required = advanced_staff_only and advanced and await advanced.is_advanced(ctx.channel.id)
+        if (ctx.author.id != t["owner"] or staff_required) and not support:
             await ctx.send(view=error("Only support staff can do that."))
             return None
         return t
@@ -436,7 +463,7 @@ class Tickets(commands.Cog):
     @ticket.command(name="claim", extras={"perm": "Support Role"})
     async def t_claim(self, ctx):
         """Claim this ticket."""
-        if not (t := await self._in_ticket(ctx)) or not await is_support(ctx.author):
+        if not (t := await self._in_ticket(ctx)) or not await is_support(ctx.author, ctx.channel.id):
             return
         await self.claim(ctx.channel, ctx.author, t, lambda **kw: ctx.send(**kw))
 
@@ -444,38 +471,111 @@ class Tickets(commands.Cog):
     async def t_close(self, ctx):
         """Close this ticket (saves a transcript)."""
         if await self._in_ticket(ctx):
-            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} | Closing this ticket in 5 seconds..."), timeout=None))
+            advanced = self.bot.get_cog('TicketPanels')
+            message = 'Closing this ticket...' if advanced and await advanced.is_advanced(ctx.channel.id) else 'Closing this ticket in 5 seconds...'
+            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} | {message}"), timeout=None))
             await self.close(ctx.channel, ctx.author)
+
+    @commands.command(name="tc", extras={"perm": "Support Role / Ticket Owner"})
+    @commands.guild_only()
+    async def ticket_close_shortcut(self, ctx):
+        """Close the current ticket."""
+        await ctx.invoke(self.t_close)
 
     @ticket.command(name="rename", extras={"perm": "Support Role", "usage": "ticket rename <name>"})
     async def t_rename(self, ctx, *, name: str):
         """Rename this ticket."""
-        if await self._in_ticket(ctx):
+        if await self._in_ticket(ctx, advanced_staff_only=True):
             await ctx.channel.edit(name=name)
             await ctx.send(view=success(f"Ticket renamed to **{name}**."))
 
     @ticket.command(name="transfer", extras={"perm": "Support Role", "usage": "ticket transfer <@user>"})
     async def t_transfer(self, ctx, user: discord.Member):
         """Transfer the claim to another staff member."""
-        if not await self._in_ticket(ctx) or not await is_support(ctx.author):
+        if not await self._in_ticket(ctx) or not await is_support(ctx.author, ctx.channel.id):
             return
         await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", user.id, ctx.channel.id)
         await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
         await ctx.send(view=panel(ui.TextDisplay(f"{user.mention}\nThis ticket has been transferred to {user.mention}."), timeout=None))
 
-    @ticket.command(name="adduser", extras={"perm": "Support Role", "usage": "ticket adduser <@user>"})
+    @ticket.command(name="adduser", aliases=["add"], extras={"perm": "Support Role", "usage": "ticket adduser <@user>"})
     async def t_adduser(self, ctx, user: discord.Member):
         """Add a user to this ticket."""
-        if await self._in_ticket(ctx):
-            await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
-            await ctx.send(view=success(f"{user.mention} has been added to the ticket."))
+        t = await self._in_ticket(ctx, advanced_staff_only=True)
+        if not t:
+            return
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and await advanced.is_advanced(ctx.channel.id) and user.id in (t['owner'], ctx.guild.me.id):
+            return await ctx.send(view=error('Choose a member other than the ticket owner or bot.'))
+        await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+        await ctx.send(view=success(f"{user.mention} has been added to the ticket."))
 
-    @ticket.command(name="removeuser", extras={"perm": "Support Role", "usage": "ticket removeuser <@user>"})
+    @ticket.command(name="removeuser", aliases=["remove"], extras={"perm": "Support Role", "usage": "ticket removeuser <@user>"})
     async def t_removeuser(self, ctx, user: discord.Member):
         """Remove a user from this ticket."""
-        if await self._in_ticket(ctx):
-            await ctx.channel.set_permissions(user, overwrite=None)
-            await ctx.send(view=success(f"{user.mention} has been removed from the ticket."))
+        t = await self._in_ticket(ctx, advanced_staff_only=True)
+        if not t:
+            return
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and await advanced.is_advanced(ctx.channel.id) and user.id in (t['owner'], ctx.guild.me.id):
+            return await ctx.send(view=error('Choose a member other than the ticket owner or bot.'))
+        await ctx.channel.set_permissions(user, overwrite=None)
+        await ctx.send(view=success(f"{user.mention} has been removed from the ticket."))
+
+    @ticket.command(name="controls", extras={"perm": "Support Role"})
+    async def t_controls(self, ctx):
+        """Post ticket controls again."""
+        if not await self._in_ticket(ctx, advanced_staff_only=True):
+            return
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and await advanced.is_advanced(ctx.channel.id):
+            return await ctx.send(view=advanced.controls())
+        controls = ui.ActionRow()
+        controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
+        controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
+        controls.add_item(ui.Button(label="Transcript", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="tkt:transcript"))
+        await ctx.send(view=panel(ui.TextDisplay("Ticket controls"), controls, timeout=None))
+
+    @ticket.command(name="create", extras={"perm": "None"})
+    async def t_create(self, ctx):
+        """Open a ticket using the first additional panel."""
+        advanced = self.bot.get_cog('TicketPanels')
+        if not advanced:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        row_ = await db.fetchone('SELECT id FROM ticket_panels WHERE guild_id=? AND deleted=0 ORDER BY id LIMIT 1', ctx.guild.id)
+        if not row_:
+            return await ctx.send(view=error('Set up an additional ticket panel first.'))
+        async def send(text, **kwargs):
+            await ctx.send(view=panel(ui.TextDisplay(text), timeout=None), allowed_mentions=discord.AllowedMentions.none())
+        interaction = SimpleNamespace(guild=ctx.guild, user=ctx.author, followup=SimpleNamespace(send=send))
+        await advanced.open_ticket(interaction, row_[0], 0)
+
+    @ticket.command(name="log", extras={"perm": "Manage Server", "usage": "ticket log <channel|off>"})
+    @commands.has_permissions(manage_guild=True)
+    async def t_log(self, ctx, destination: str):
+        """Set the default ticket transcript channel."""
+        channel = None
+        if destination.lower() != 'off':
+            try:
+                channel = await commands.TextChannelConverter().convert(ctx, destination)
+            except commands.BadArgument:
+                return await ctx.send(view=error('Choose a text channel or use `ticket log off`.'))
+            actor_perms, bot_perms = channel.permissions_for(ctx.author), channel.permissions_for(ctx.guild.me)
+            if not actor_perms.view_channel or not bot_perms.view_channel or not bot_perms.send_messages or not bot_perms.attach_files:
+                return await ctx.send(view=error('You must be able to view the channel and I need permission to send attachments there.'))
+        channel_id = channel.id if channel else None
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced:
+            async with advanced.transaction():
+                await advanced.conn.execute('UPDATE ticket_config SET log_channel=? WHERE guild_id=?', (channel_id, ctx.guild.id))
+                await advanced.conn.execute('INSERT INTO ticket_panel_settings (guild_id,log_channel) VALUES (?,?) '
+                                            'ON CONFLICT(guild_id) DO UPDATE SET log_channel=excluded.log_channel', (ctx.guild.id, channel_id))
+        elif await cfg(ctx.guild.id):
+            await db.execute('UPDATE ticket_config SET log_channel=? WHERE guild_id=?', channel_id, ctx.guild.id)
+        else:
+            return await ctx.send(view=error('Tickets are not configured.'))
+        await ctx.send(view=success(f'Transcript channel set to {channel.mention}.' if channel else 'Default transcript channel cleared.'),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @ticket.command(name="transcript", extras={"perm": "Support Role / Ticket Owner"})
     async def t_transcript(self, ctx):
@@ -486,6 +586,10 @@ class Tickets(commands.Cog):
 
     # ---------------- core actions
     async def open_ticket(self, i: discord.Interaction, cat_id: int, answers=None):
+        async with ticket_open_lock(self.bot, i.guild.id, i.user.id):
+            return await self._open_ticket(i, cat_id, answers)
+
+    async def _open_ticket(self, i: discord.Interaction, cat_id: int, answers=None):
         g = i.guild
         c = await cfg(g.id)
         cat = next((x for x in await categories(g.id) if x["id"] == cat_id), None)
@@ -494,8 +598,7 @@ class Tickets(commands.Cog):
         existing = await db.fetchone("SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1", g.id, i.user.id)
         if existing and g.get_channel(existing[0]):
             return await i.followup.send(f"You already have an open ticket: <#{existing[0]}>", ephemeral=True)
-        await db.execute("UPDATE ticket_config SET counter=counter+1 WHERE guild_id=?", g.id)
-        num = (await db.fetchone("SELECT counter FROM ticket_config WHERE guild_id=?", g.id))[0]
+        num = await next_ticket_number(self.bot, g.id)
         ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
               g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
               i.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)}
@@ -526,6 +629,9 @@ class Tickets(commands.Cog):
         await send(view=panel(ui.TextDisplay(f"<@{t['owner']}>\nYour ticket has been claimed by {member.mention}\nPlease be patient!"), timeout=None))
 
     async def send_transcript(self, channel, t, by, requested=False):
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and await advanced.is_advanced(channel.id):
+            return await advanced.transcript(channel, by, requested=requested)
         g = channel.guild
         cat = next((x for x in await categories(g.id) if x["id"] == t["category"]), {"name": "Unknown"})
         fname = f"transcript-{t['number']:03d}.html"
@@ -555,6 +661,9 @@ class Tickets(commands.Cog):
                 pass
 
     async def close(self, channel, by):
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and await advanced.is_advanced(channel.id):
+            return await advanced.close(channel, by, automatic=False)
         t = await ticket_row(channel.id)
         if not t:
             return
@@ -590,17 +699,17 @@ class Tickets(commands.Cog):
         if not t:
             return await i.response.send_message("This ticket is already closed.", ephemeral=True)
         if cid == "tkt:claim":
-            if not await is_support(i.user):
+            if not await is_support(i.user, i.channel_id):
                 return await i.response.send_message("Only support staff can claim tickets.", ephemeral=True)
             await i.response.defer()
             await self.claim(i.channel, i.user, t, lambda **kw: i.followup.send(**kw))
         elif cid == "tkt:close":
-            if i.user.id != t["owner"] and not await is_support(i.user):
+            if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):
                 return await i.response.send_message("You can't close this ticket.", ephemeral=True)
             await i.response.send_message(view=panel(ui.TextDisplay(f"{E.WARN} | Closing this ticket in 5 seconds..."), timeout=None))
             await self.close(i.channel, i.user)
         elif cid == "tkt:transcript":
-            if i.user.id != t["owner"] and not await is_support(i.user):
+            if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):
                 return await i.response.send_message("You can't do that.", ephemeral=True)
             await i.response.defer(ephemeral=True, thinking=True)
             await self.send_transcript(i.channel, t, i.user, requested=True)

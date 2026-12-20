@@ -123,6 +123,15 @@ class Liability(commands.Bot):
             self._seen_message_ids.pop(next(iter(self._seen_message_ids)))
         await super().on_message(message)
 
+    async def process_commands(self, message):
+        if message.author.bot:
+            return
+        ctx = await self.get_context(message)
+        custom = self.get_cog("CustomCommands")
+        if ctx.prefix and not ctx.command and message.guild and custom and await custom.process(ctx):
+            return
+        await self.invoke(ctx)
+
     async def setup_hook(self):
         await db.init()
         for file in sorted(os.listdir("cogs")):
@@ -134,10 +143,14 @@ class Liability(commands.Bot):
         print("[slash] removed global application commands")
 
     async def close(self):
-        await super().close()
-        if db.conn:  # DB band na ho to shutdown ke baad process atak jata hai
-            conn, db.conn = db.conn, None
-            await conn.close()
+        try:
+            await super().close()
+        finally:
+            if db.conn:  # DB band na ho to shutdown ke baad process atak jata hai
+                conn = db.conn
+                await conn.close()
+                db.conn = None
+            db.release_use_lock()
 
     async def on_ready(self):
         print(f"Bot connected ({self.user.id}) | {len(self.guilds)} servers")

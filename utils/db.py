@@ -1,5 +1,6 @@
 import logging
 import os
+import fcntl
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -8,6 +9,7 @@ import aiosqlite
 DEFAULT_DB_PATH = "data/liability.db"
 DB_PATH = DEFAULT_DB_PATH
 conn: aiosqlite.Connection | None = None
+use_lock = None
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS guilds (guild_id INTEGER PRIMARY KEY, prefix TEXT);
@@ -36,17 +38,47 @@ def _other_bot_databases():
 
 
 async def init():
-    global conn, DB_PATH
+    global conn, DB_PATH, use_lock
+    if conn is not None:
+        raise RuntimeError('Database is already initialized.')
     os.makedirs("data", exist_ok=True)
-    existing = _other_bot_databases()
-    if len(existing) > 1 or (existing and Path(DEFAULT_DB_PATH).exists()):
-        raise RuntimeError("Multiple bot databases exist; reconcile them before starting the bot.")
-    DB_PATH = str(existing[0]) if existing else DEFAULT_DB_PATH
-    if existing:
-        logging.warning("Database migration pending: stop every bot instance and run tools/migrate_database.py.")
-    conn = await aiosqlite.connect(DB_PATH)
-    await conn.executescript(SCHEMA)
-    await conn.commit()
+    release_use_lock()
+    use_lock = acquire_use_lock(exclusive=False)
+    try:
+        existing = _other_bot_databases()
+        if len(existing) > 1 or (existing and Path(DEFAULT_DB_PATH).exists()):
+            raise RuntimeError("Multiple bot databases exist; reconcile them before starting the bot.")
+        DB_PATH = str(existing[0]) if existing else DEFAULT_DB_PATH
+        if existing:
+            logging.warning("Database migration pending: stop every bot instance and run tools/migrate_database.py.")
+        conn = await aiosqlite.connect(DB_PATH)
+        await conn.executescript(SCHEMA)
+        await conn.commit()
+    except BaseException:
+        if conn:
+            await conn.close()
+            conn = None
+        release_use_lock()
+        raise
+
+
+def acquire_use_lock(*, exclusive):
+    """Prevent an offline restore from running with cooperating bot processes."""
+    os.makedirs('data', exist_ok=True)
+    fd = os.open('data/.database-use.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def release_use_lock():
+    global use_lock
+    if use_lock is not None:
+        os.close(use_lock)
+        use_lock = None
 
 
 async def fetchone(query, *args):

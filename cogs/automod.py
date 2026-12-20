@@ -291,6 +291,37 @@ class Automod(commands.Cog):
     async def on_message(self, m: discord.Message):
         if not m.guild or m.author.bot or not isinstance(m.author, discord.Member):
             return
+        security = self.bot.get_cog('SecurityExtras')
+        if security and await security.scan(m):
+            return
+        if await self.scan_existing(m):
+            return
+        whitelisted = None
+        blacklist = self.bot.get_cog('WordBlacklist')
+        if blacklist and blacklist.words.get(m.guild.id):
+            whitelisted = await self.whitelisted(m)
+            if not whitelisted and await blacklist.scan(m):
+                return
+        source_filter = self.bot.get_cog('SourceFilter')
+        if source_filter and source_filter.configs.get(m.guild.id, {}).get('enabled'):
+            if whitelisted is None:
+                whitelisted = await self.whitelisted(m)
+            if not whitelisted and await source_filter.scan(m):
+                return
+        channel_rules = self.bot.get_cog('ChannelRules')
+        if channel_rules and await channel_rules.on_message(m):
+            return
+        source_locks = self.bot.get_cog('SourceLocks')
+        if source_locks:
+            await source_locks.on_message(m)
+        keto = self.bot.get_cog('Keto')
+        if keto and await keto.on_message(m):
+            return
+        highlights = self.bot.get_cog('Highlights')
+        if highlights:
+            await highlights.on_message(m)
+
+    async def scan_existing(self, m: discord.Message):
         c = await self.cfg(m.guild.id)
         if not c or not c["enabled"]:
             return
@@ -319,6 +350,7 @@ class Automod(commands.Cog):
                                  delete_after=5)
         except discord.HTTPException:
             pass
+        return True
 
 
 async def setup(bot):

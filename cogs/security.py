@@ -1,4 +1,7 @@
+import asyncio
 import datetime
+import logging
+import weakref
 import discord
 from discord import ui
 from discord.ext import commands
@@ -6,6 +9,7 @@ from utils import db
 from utils import emojis as E
 from utils.checks import premium, owner_or_extraowner, server_owner, is_extraowner
 from utils.ui import success, error, sep, box
+from utils.restoreguard import referenced_files, referenced_tables
 
 A = discord.AuditLogAction
 # event -> audit log action jo check hoga
@@ -18,6 +22,11 @@ PROTECTIONS = {
     "Anti Emoji Delete": A.emoji_delete, "Anti Everyone Ping": None,
 }
 NOT_CONFIGURED = "Antinuke is not configured. Run `antinuke enable` first."
+SOURCE_MODULES = ('ban', 'kick', 'channelDelete', 'channelCreate', 'roleDelete', 'roleCreate', 'webhook',
+                  'dangerousRole', 'botAdd', 'prune', 'everyoneMention', 'guildUpdate', 'integrationUpdate')
+EXTRA_MODULES = ('dangerousRole', 'prune', 'integrationUpdate')
+SOURCE_NOTE = ('Existing AntiNuke protections stay active and act immediately. '
+               'Dangerous-role, prune and integration monitoring are optional and off by default.')
 
 
 async def antinuke_row(guild_id):
@@ -69,6 +78,14 @@ def row_of(item):
 class Security(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.recovery_locks = weakref.WeakValueDictionary()
+
+    async def cog_load(self):
+        await db.conn.executescript('''
+          CREATE TABLE IF NOT EXISTS antinuke_source_options (guild_id INTEGER PRIMARY KEY, threshold INTEGER, recovery INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS antinuke_source_modules (guild_id INTEGER, name TEXT, enabled INTEGER, PRIMARY KEY(guild_id,name));
+        ''')
+        await db.conn.commit()
 
     # ---------------- antinuke ----------------
     @commands.group(name="antinuke", invoke_without_command=True, extras={"perm": "Server Owner / Extra Owner"}, case_insensitive=True)
@@ -77,7 +94,7 @@ class Security(commands.Cog):
         """Protect your server from nukers, malicious bots and mass pings."""
         await ctx.invoke(self.bot.get_command("help"), command="antinuke")
 
-    @antinuke.command(name="enable", extras={"perm": "Server Owner / Extra Owner"})
+    @antinuke.command(name="enable", aliases=['on'], extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
     @premium("ANTINUKE_PREMIUM")
     async def an_enable(self, ctx):
@@ -88,7 +105,7 @@ class Security(commands.Cog):
         await ctx.send(view=box(ui.TextDisplay(f"### {E.CATEGORY['Security']} Antinuke Enabled\n"
                                                f"Your server is now protected.\n\n{lines}")))
 
-    @antinuke.command(name="disable", extras={"perm": "Server Owner / Extra Owner"})
+    @antinuke.command(name="disable", aliases=['off'], extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
     @premium("ANTINUKE_PREMIUM")
     async def an_disable(self, ctx):
@@ -113,6 +130,107 @@ class Security(commands.Cog):
         ))
         await ctx.send(view=view)
 
+    @antinuke.command(name='punishment')
+    @owner_or_extraowner()
+    @premium('ANTINUKE_PREMIUM')
+    async def an_punishment(self, ctx, punishment: str):
+        """Set the existing AntiNuke punishment."""
+        punishment = punishment.lower()
+        if punishment not in ('ban', 'kick', 'strip'):
+            return await ctx.send(view=error('Choose ban, kick or strip.'))
+        if not await antinuke_row(ctx.guild.id):
+            return await ctx.send(view=error(NOT_CONFIGURED))
+        await db.execute('UPDATE antinuke SET punishment=? WHERE guild_id=?', punishment, ctx.guild.id)
+        await ctx.send(view=success(f'AntiNuke punishment set to **{punishment}**.'))
+
+    @antinuke.command(name='threshold')
+    @owner_or_extraowner()
+    @premium('ANTINUKE_PREMIUM')
+    async def an_threshold(self, ctx, count: int):
+        """Store the source threshold without delaying existing protection."""
+        if not 1 <= count <= 1000000:
+            return await ctx.send(view=error('Choose a positive threshold up to 1,000,000.'))
+        await db.execute('INSERT INTO antinuke_source_options (guild_id,threshold) VALUES (?,?) '
+                         'ON CONFLICT(guild_id) DO UPDATE SET threshold=excluded.threshold', ctx.guild.id, count)
+        await ctx.send(view=success(f'Threshold saved: **{count}** (informational). {SOURCE_NOTE}'))
+
+    @antinuke.command(name='module')
+    @owner_or_extraowner()
+    @premium('ANTINUKE_PREMIUM')
+    async def an_module(self, ctx, name: str, state: str):
+        """Save a source module preference without disabling existing protection."""
+        name = next((module for module in SOURCE_MODULES if module.casefold() == name.casefold()), None)
+        if not name or state.lower() not in ('on', 'off'):
+            return await ctx.send(view=error('Choose a listed module and on or off.'))
+        enabled = state.lower() == 'on'
+        if enabled and name in EXTRA_MODULES and (not ctx.guild.me or not ctx.guild.me.guild_permissions.view_audit_log):
+            return await ctx.send(view=error('I need View Audit Log to monitor that module.'))
+        await db.execute('INSERT INTO antinuke_source_modules VALUES (?,?,?) '
+                         'ON CONFLICT(guild_id,name) DO UPDATE SET enabled=excluded.enabled', ctx.guild.id, name, int(enabled))
+        detail = (f'Optional **{name}** monitoring is **{state.lower()}**. It can punish the actor immediately.'
+                  if name in EXTRA_MODULES else f'Module preference **{name}** saved for reference.')
+        await ctx.send(view=success(f'{detail} {SOURCE_NOTE}'))
+
+    @antinuke.command(name='modules')
+    @owner_or_extraowner()
+    @premium('ANTINUKE_PREMIUM')
+    async def an_modules(self, ctx):
+        rows = await db.fetchall('SELECT name,enabled FROM antinuke_source_modules WHERE guild_id=?', ctx.guild.id)
+        preferences = dict(rows)
+        lines = [f'`{name}` — {"on" if preferences.get(name, 0 if name in EXTRA_MODULES else 1) else "off"}' for name in SOURCE_MODULES]
+        await ctx.send(view=box(ui.TextDisplay('### Stored Module Preferences\n' + '\n'.join(lines) + '\n-# ' + SOURCE_NOTE)))
+
+    @antinuke.command(name='recovery')
+    @owner_or_extraowner()
+    @premium('ANTINUKE_PREMIUM')
+    async def an_recovery(self, ctx, state: str):
+        """Enable or disable recovery after unauthorized changes."""
+        state = state.lower()
+        if state not in ('on', 'off'):
+            return await ctx.send(view=error('Choose on or off.'))
+        if not await antinuke_row(ctx.guild.id):
+            return await ctx.send(view=error(NOT_CONFIGURED))
+        if state == 'on' and (not ctx.guild.me or not ctx.guild.me.guild_permissions.view_audit_log):
+            return await ctx.send(view=error('I need View Audit Log for automatic recovery.'))
+        await db.execute('INSERT INTO antinuke_source_options (guild_id,recovery) VALUES (?,?) '
+                         'ON CONFLICT(guild_id) DO UPDATE SET recovery=excluded.recovery', ctx.guild.id, int(state == 'on'))
+        text = f'AntiNuke recovery is **{state}**.'
+        if state == 'on':
+            text += (' Unauthorized creations may be removed and deletions may be recreated with new IDs. '
+                     'Recovery skips resources referenced by bot settings; message history and role memberships cannot be restored.')
+        await ctx.send(view=success(text))
+
+    @antinuke.command(name='whitelist')
+    @owner_or_extraowner()
+    async def an_whitelist(self, ctx, user: discord.User):
+        await self.wl_add.callback(self, ctx, user)
+
+    @antinuke.command(name='unwhitelist')
+    @owner_or_extraowner()
+    async def an_unwhitelist(self, ctx, user: discord.User):
+        await self.wl_remove.callback(self, ctx, user)
+
+    @antinuke.group(name='extraowner', aliases=['extraowners'], invoke_without_command=True, case_insensitive=True)
+    @server_owner()
+    async def an_extraowner(self, ctx):
+        """Manage extra owners using the existing server-owner policy."""
+        await self.eo_manage.callback(self, ctx)
+
+    @an_extraowner.command(name='list')
+    @server_owner()
+    async def an_extraowner_list(self, ctx):
+        await self.eo_manage.callback(self, ctx)
+
+    @an_extraowner.command(name='add')
+    @server_owner()
+    async def an_extraowner_add(self, ctx, user: discord.Member):
+        await self.eo_add.callback(self, ctx, user)
+
+    @an_extraowner.command(name='remove')
+    @server_owner()
+    async def an_extraowner_remove(self, ctx, user: discord.User):
+        await self.eo_remove.callback(self, ctx, user)
+
     @antinuke.command(name="status", extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
     @premium("ANTINUKE_PREMIUM")
@@ -133,7 +251,7 @@ class Security(commands.Cog):
     @premium("ANTINUKE_PREMIUM")
     async def an_reset(self, ctx):
         """Reset all antinuke settings."""
-        for t in ("antinuke", "whitelist"):
+        for t in ("antinuke", "whitelist", "antinuke_source_options", "antinuke_source_modules"):
             await db.execute(f"DELETE FROM {t} WHERE guild_id=?", ctx.guild.id)
         await ctx.send(view=success("Antinuke settings have been **reset**."))
 
@@ -165,6 +283,86 @@ class Security(commands.Cog):
             return await ctx.send(view=error(NOT_CONFIGURED))
         await db.execute("DELETE FROM whitelist WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id)
         await ctx.send(view=success(f"**{user.name}** has been removed from the whitelist."))
+
+    async def risk_whitelist_change(self, ctx, target, add):
+        cog = self.bot.get_cog('RiskSecurity')
+        if not cog:
+            return await ctx.send(view=error('Risk monitoring is unavailable.'))
+        await cog.set_exemption(ctx, target, add)
+
+    @whitelist.command(name='add_user', aliases=['add-user'])
+    @commands.has_guild_permissions(administrator=True)
+    async def risk_add_user(self, ctx, user: discord.User):
+        """Exempt a user from the separate risky-role monitor."""
+        await self.risk_whitelist_change(ctx, user, True)
+
+    @whitelist.command(name='remove_user', aliases=['remove-user'])
+    @commands.has_guild_permissions(administrator=True)
+    async def risk_remove_user(self, ctx, user: discord.User):
+        await self.risk_whitelist_change(ctx, user, False)
+
+    @whitelist.command(name='add_role', aliases=['add-role'])
+    @commands.has_guild_permissions(administrator=True)
+    async def risk_add_role(self, ctx, role: discord.Role):
+        """Exempt members already holding a role from the risky-role monitor."""
+        await self.risk_whitelist_change(ctx, role, True)
+
+    @whitelist.command(name='remove_role', aliases=['remove-role'])
+    @commands.has_guild_permissions(administrator=True)
+    async def risk_remove_role(self, ctx, role: discord.Role):
+        await self.risk_whitelist_change(ctx, role, False)
+
+    async def risk_whitelist_view(self, ctx, kind):
+        rows = await db.fetchall('SELECT target_id FROM risk_exemptions WHERE guild_id=? AND kind=? ORDER BY target_id', ctx.guild.id, kind)
+        mark = '@&' if kind == 'role' else '@'
+        text = '\n'.join(f'<{mark}{row[0]}>' for row in rows) or 'None.'
+        await ctx.send(view=box(ui.TextDisplay(f'### Risk Monitor Exemptions\n{text[:3000]}\n-# These do not change the AntiNuke whitelist.')),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @whitelist.command(name='view_users', aliases=['view-users'])
+    @commands.has_guild_permissions(administrator=True)
+    async def risk_view_users(self, ctx):
+        await self.risk_whitelist_view(ctx, 'user')
+
+    @whitelist.command(name='view_roles', aliases=['view-roles'])
+    @commands.has_guild_permissions(administrator=True)
+    async def risk_view_roles(self, ctx):
+        await self.risk_whitelist_view(ctx, 'role')
+
+    async def filter_channel_change(self, ctx, channel, action):
+        cog = self.bot.get_cog('SourceFilter')
+        if not cog:
+            return await ctx.send(view=error('Source filters are unavailable.'))
+        await cog.exempt(ctx, action, str(channel.id))
+
+    @whitelist.command(name='add_channel', aliases=['add-channel'])
+    @commands.has_guild_permissions(administrator=True)
+    async def filter_add_channel(self, ctx, channel: discord.TextChannel):
+        """Exempt a channel from the optional source filters."""
+        await self.filter_channel_change(ctx, channel, 'add')
+
+    @whitelist.command(name='remove_channel', aliases=['remove-channel'])
+    @commands.has_guild_permissions(administrator=True)
+    async def filter_remove_channel(self, ctx, channel: discord.TextChannel):
+        await self.filter_channel_change(ctx, channel, 'remove')
+
+    @whitelist.command(name='view_channels', aliases=['view-channels'])
+    @commands.has_guild_permissions(administrator=True)
+    async def filter_view_channels(self, ctx):
+        cog = self.bot.get_cog('SourceFilter')
+        if not cog:
+            return await ctx.send(view=error('Source filters are unavailable.'))
+        channels = cog.config(ctx.guild.id)['channels']
+        text = '\n'.join(f'<#{channel_id}>' for channel_id in channels) or 'None.'
+        await ctx.send(view=box(ui.TextDisplay(f'### Source Filter Exemptions\n{text[:3000]}\n-# Existing AutoMod settings are separate.')),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="whitelistcheck", extras={"perm": "Server Owner / Extra Owner"})
+    @commands.guild_only()
+    @owner_or_extraowner()
+    async def whitelistcheck(self, ctx):
+        """View the existing AntiNuke user whitelist."""
+        await Security.whitelist.callback(self, ctx)
 
     # ---------------- extraowner ----------------
     @commands.group(name="extraowner", invoke_without_command=True, extras={"perm": "Server Owner"}, case_insensitive=True)
@@ -242,12 +440,188 @@ class Security(commands.Cog):
         except discord.Forbidden:
             pass
 
+    async def recovery_enabled(self, guild_id):
+        row = await antinuke_row(guild_id)
+        settings = await db.fetchone('SELECT recovery FROM antinuke_source_options WHERE guild_id=?', guild_id)
+        return bool(row and row[0] and settings and settings[0])
+
+    async def extra_module_enabled(self, guild_id, name):
+        row = await antinuke_row(guild_id)
+        option = await db.fetchone('SELECT enabled FROM antinuke_source_modules WHERE guild_id=? AND name=?', guild_id, name)
+        return bool(row and row[0] and option and option[0])
+
+    @staticmethod
+    def recent_entry(entry):
+        age = (discord.utils.utcnow() - entry.created_at).total_seconds()
+        return -5 <= age <= 30
+
+    async def monitor_extra_audit(self, entry):
+        module = ('prune' if entry.action == A.member_prune else 'integrationUpdate')
+        guild = entry.guild
+        if (not entry.user or not self.recent_entry(entry) or not await self.extra_module_enabled(guild.id, module)
+                or await self.is_trusted(guild, entry.user.id)):
+            return
+        row = await antinuke_row(guild.id)
+        if row and row[0] and await self.extra_module_enabled(guild.id, module):
+            await self.punish(guild, entry.user.id, f'AntiNuke | {module}', row[1])
+            await self.recovery_notice(guild, f'AntiNuke detected an unauthorized {module} action.')
+
+    async def monitor_dangerous_role(self, before, after):
+        guild = after.guild
+        old_ids = {role.id for role in before.roles}
+        added = [role for role in after.roles if role.id not in old_ids and
+                 (role.permissions.administrator or role.permissions.ban_members or role.permissions.manage_guild)]
+        if not added or not await self.extra_module_enabled(guild.id, 'dangerousRole'):
+            return
+        lock = self.recovery_locks.setdefault((guild.id, after.id, 'member_role'), asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            try:
+                actor = None
+                for attempt in range(3):
+                    async for entry in guild.audit_logs(limit=5, action=A.member_role_update):
+                        changed = getattr(entry.after, 'roles', None)
+                        if (entry.target and entry.target.id == after.id and entry.user and self.recent_entry(entry) and
+                                changed is not None and any(role.id in {item.id for item in changed} for role in added)):
+                            actor = entry.user
+                            break
+                    if actor:
+                        break
+                    if attempt < 2:
+                        await asyncio.sleep(1)
+                if (not actor or await self.is_trusted(guild, actor.id) or
+                        not await self.extra_module_enabled(guild.id, 'dangerousRole')):
+                    return
+                removed = False
+                if await self.recovery_enabled(guild.id):
+                    removable = [role for role in added if not role.managed and role < guild.me.top_role]
+                    if removable and after.id != guild.owner_id and after.top_role < guild.me.top_role:
+                        try:
+                            await after.remove_roles(*removable, reason='AntiNuke recovery')
+                            removed = len(removable) == len(added)
+                        except discord.HTTPException:
+                            pass
+                row = await antinuke_row(guild.id)
+                if row and row[0] and await self.extra_module_enabled(guild.id, 'dangerousRole'):
+                    await self.punish(guild, actor.id, 'AntiNuke | dangerous role granted', row[1])
+                    await self.recovery_notice(guild, 'AntiNuke detected an unauthorized dangerous-role grant.' +
+                                               (' Added roles were removed.' if removed else ' Check the member’s roles.'))
+            except (discord.HTTPException, asyncio.TimeoutError):
+                logging.exception('AntiNuke could not verify a dangerous-role grant')
+
+    async def recovery_safe(self, guild, target_id):
+        try:
+            references = await referenced_tables(db.DB_PATH, guild.id, {target_id})
+            references |= referenced_files('data', guild.id, {target_id})
+            return not references
+        except Exception:
+            logging.exception('Could not check references before AntiNuke recovery')
+            return False
+
+    async def recovery_notice(self, guild, text):
+        try:
+            owner = guild.owner or await guild.fetch_member(guild.owner_id)
+            await owner.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.HTTPException, asyncio.TimeoutError):
+            logging.warning('Could not notify the server owner about AntiNuke recovery')
+
+    async def recover_created(self, entry):
+        guild, target = entry.guild, entry.target
+        if (not target or not entry.user or not await self.recovery_enabled(guild.id) or
+                await self.is_trusted(guild, entry.user.id)):
+            return
+        if not self.recent_entry(entry):
+            return
+        lock = self.recovery_locks.setdefault((guild.id, target.id), asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            if not await self.recovery_enabled(guild.id):
+                return
+            try:
+                if entry.action == A.ban:
+                    await guild.unban(discord.Object(id=target.id), reason='AntiNuke recovery')
+                    return await self.recovery_notice(guild, 'AntiNuke recovery reversed an unauthorized ban.')
+                if entry.action not in (A.channel_create, A.role_create, A.webhook_create):
+                    return
+                if not await self.recovery_safe(guild, target.id):
+                    return await self.recovery_notice(guild, 'AntiNuke recovery skipped a resource referenced by bot settings.')
+                if entry.action == A.channel_create:
+                    resource = await guild.fetch_channel(target.id)
+                elif entry.action == A.role_create:
+                    resource = next((role for role in await guild.fetch_roles() if role.id == target.id and not role.managed), None)
+                else:
+                    resource = await self.bot.fetch_webhook(target.id)
+                    if resource.guild_id != guild.id:
+                        return
+                if resource:
+                    await resource.delete(reason='AntiNuke recovery')
+                    await self.recovery_notice(guild, 'AntiNuke recovery removed an unauthorized resource.')
+            except discord.NotFound:
+                pass
+            except (discord.HTTPException, asyncio.TimeoutError):
+                logging.exception('AntiNuke recovery failed to undo an unauthorized action')
+
+    async def recover_deleted(self, target, action):
+        guild = target.guild
+        if not await self.recovery_enabled(guild.id):
+            return
+        lock = self.recovery_locks.setdefault((guild.id, target.id), asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            try:
+                actor = None
+                for attempt in range(3):
+                    async for entry in guild.audit_logs(limit=5, action=action):
+                        if (entry.target and entry.target.id == target.id and entry.user and
+                                self.recent_entry(entry)):
+                            actor = entry.user
+                            break
+                    if actor:
+                        break
+                    if attempt < 2:
+                        await asyncio.sleep(1)
+                if not actor or await self.is_trusted(guild, actor.id) or not await self.recovery_enabled(guild.id):
+                    return
+                if not await self.recovery_safe(guild, target.id):
+                    return await self.recovery_notice(guild, 'AntiNuke recovery skipped a deleted resource referenced by bot settings.')
+                if action == A.channel_delete:
+                    await target.clone(reason='AntiNuke recovery')
+                    text = 'AntiNuke recovery recreated a channel with a new ID; its message history was not restored.'
+                else:
+                    if target.managed:
+                        return
+                    await guild.create_role(name=target.name, permissions=target.permissions, colour=target.colour,
+                                            hoist=target.hoist, mentionable=target.mentionable, reason='AntiNuke recovery')
+                    text = 'AntiNuke recovery recreated a role with a new ID; its member assignments were not restored.'
+                await self.recovery_notice(guild, text)
+            except (discord.HTTPException, asyncio.TimeoutError):
+                logging.exception('AntiNuke recovery could not recreate a deleted resource')
+
     @commands.Cog.listener()
     async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
         for name, action in PROTECTIONS.items():
             if action is not None and entry.action == action:
                 await self.handle(entry.guild, action, name)
                 break
+        if entry.action in (A.ban, A.channel_create, A.role_create, A.webhook_create):
+            await self.recover_created(entry)
+        if entry.action in (A.member_prune, A.integration_create, A.integration_update, A.integration_delete):
+            await self.monitor_extra_audit(entry)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel):
+        await self.recover_deleted(channel, A.channel_delete)
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role):
+        await self.recover_deleted(role, A.role_delete)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        await self.monitor_dangerous_role(before, after)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):

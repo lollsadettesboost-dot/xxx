@@ -99,7 +99,7 @@ class Images(commands.Cog, name="Image & Meme Tools"):
             url = twemoji(emoji)
         await self.send_url(ctx, url, f"[Download]({url})")
 
-    @commands.command(name="steal", aliases=["addemoji"], extras={"perm": "Manage Expressions", "usage": "steal <emoji|url> [name]"})
+    @commands.command(name="steal", aliases=["addemoji", "stealemoji"], extras={"perm": "Manage Expressions", "usage": "steal <emoji|url> [name]"})
     @commands.guild_only()
     @commands.has_permissions(manage_expressions=True)
     @commands.bot_has_permissions(manage_expressions=True)

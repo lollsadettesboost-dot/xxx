@@ -1,4 +1,5 @@
 import time
+import discord
 from discord.ext import commands
 from cogs.help import show_usage
 from utils import db
@@ -37,6 +38,44 @@ class Owner(commands.Cog):
         """Remove premium from a server."""
         await db.execute("DELETE FROM premium WHERE guild_id=?", guild_id)
         await ctx.send(view=success(f"Premium removed for `{guild_id}`."))
+
+    @premium.command(name="grant", extras={"perm": "Bot Owner", "usage": "premium grant <user> <basic|pro|ultra>"})
+    @commands.is_owner()
+    async def premium_grant_user(self, ctx, user: discord.User, plan: str):
+        """Grant a user a 30-day internal credit plan."""
+        from cogs.premiumcredits import PLANS
+        plan = plan.lower()
+        if plan not in PLANS:
+            return await ctx.send(view=error("Choose basic, pro or ultra."))
+        credits = self.bot.get_cog("PremiumCredits")
+        if not credits:
+            return await ctx.send(view=error("User credit plans are unavailable."))
+        await credits.grant(user.id, plan)
+        await ctx.send(view=success(f"Granted **{plan}** user credits for 30 days. Prior allocations were removed; server Premium is unchanged."))
+
+    @premium.command(name="revoke", extras={"perm": "Bot Owner", "usage": "premium revoke <user>"})
+    @commands.is_owner()
+    async def premium_revoke_user(self, ctx, user: discord.User):
+        """Revoke a user credit plan and its allocations."""
+        credits = self.bot.get_cog("PremiumCredits")
+        if not credits:
+            return await ctx.send(view=error("User credit plans are unavailable."))
+        await credits.revoke(user.id)
+        await ctx.send(view=success("User credit plan and allocations removed."))
+
+    @premium.command(name="status", extras={"usage": "premium status [user]"})
+    async def premium_user_status(self, ctx, user: discord.User = None):
+        """Show a user's internal credit plan."""
+        from cogs.premiumcredits import PLANS
+        credits = self.bot.get_cog("PremiumCredits")
+        if not credits:
+            return await ctx.send(view=error("User credit plans are unavailable."))
+        user = user or ctx.author
+        plan, used = await credits.status(user.id)
+        if not plan or plan[0] not in PLANS:
+            return await ctx.send(view=box(ui.TextDisplay("No active user credit plan.")))
+        text = f"### User Credits\n**Plan:** {plan[0]}\n**Credits:** {used}/{PLANS[plan[0]]} used\n**Expires:** <t:{plan[1]}:R>\n-# Separate from server Premium."
+        await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot):

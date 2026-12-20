@@ -12,6 +12,14 @@ class NotAntinukeAdmin(commands.CheckFailure):
     pass
 
 
+class CommandDisabledHere(commands.CheckFailure):
+    pass
+
+
+class IgnoredCommandUser(commands.CheckFailure):
+    pass
+
+
 async def guild_has_premium(guild_id: int) -> bool:
     row = await db.fetchone("SELECT expires FROM premium WHERE guild_id=?", guild_id)
     return bool(row) and (row[0] == 0 or row[0] > time.time())
