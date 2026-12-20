@@ -1,6 +1,7 @@
 """Persistent temporary roles and channels."""
 import asyncio
 import logging
+import sqlite3
 import time
 
 import discord
@@ -71,7 +72,12 @@ class TemporaryResources(commands.Cog):
 
     @tasks.loop(seconds=30)
     async def expire(self):
-        await self.expire_due()
+        try:
+            await self.expire_due()
+        except sqlite3.OperationalError as exc:
+            if not db.is_busy_error(exc):
+                raise
+            logging.warning('Temporary resource database busy; expirations will be checked again.')
 
     @expire.before_loop
     async def before_expire(self):

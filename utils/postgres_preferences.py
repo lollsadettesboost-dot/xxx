@@ -70,6 +70,7 @@ def apply_source(path, rows):
     uri = path.resolve().as_uri() + '?mode=rw'
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as connection:
         try:
+            connection.execute('PRAGMA synchronous=FULL')
             connection.execute('BEGIN IMMEDIATE')
             connection.execute('CREATE TABLE IF NOT EXISTS source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
             previous = dict(connection.execute('SELECT key, revision FROM source_import_revisions'))

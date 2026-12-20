@@ -26,7 +26,7 @@ class Messaging(commands.Cog):
         self.massdm_resumer = None
 
     async def cog_load(self):
-        self.massdm_conn = await aiosqlite.connect(db.DB_PATH)
+        self.massdm_conn = await db.open_connection()
         await self.massdm_conn.executescript('''
             CREATE TABLE IF NOT EXISTS massdm_jobs (
                 guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, guild_name TEXT NOT NULL,

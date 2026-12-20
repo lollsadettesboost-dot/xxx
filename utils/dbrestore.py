@@ -76,6 +76,21 @@ def extract_checked(archive, target):
         raise
 
 
+def finish_stopped_wal(target):
+    """Checkpoint a stopped WAL database without deleting journal files ourselves."""
+    try:
+        with closing(sqlite3.connect(Path(target).resolve().as_uri() + '?mode=rw', uri=True, timeout=0)) as connection:
+            mode = connection.execute('PRAGMA journal_mode').fetchone()[0].lower()
+            if mode == 'wal':
+                busy, _, _ = connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                if busy or connection.execute('PRAGMA journal_mode=DELETE').fetchone()[0].lower() != 'delete':
+                    raise ValueError('Database journal files are still present; stop every bot instance.')
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, 'sqlite_errorcode', 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise ValueError('Database journal files are still present; stop every bot instance.') from exc
+        raise
+
+
 def restore_database(archive, target, lock_fd):
     """Replace a stopped database atomically after saving a consistent safety copy."""
     held, expected = os.fstat(lock_fd), os.stat('data/.database-use.lock')
@@ -109,6 +124,7 @@ def restore_database(archive, target, lock_fd):
         except BaseException:
             safety.unlink(missing_ok=True)
             raise
+        finish_stopped_wal(target)
         if any(Path(str(target) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
             raise ValueError('Database journal files are still present; stop every bot instance.')
         os.replace(candidate, target)

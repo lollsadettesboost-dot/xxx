@@ -88,6 +88,7 @@ class PingOnJoin(commands.Cog):
 
     async def set_enabled(self, guild_id, enabled):
         async with aiosqlite.connect(db.DB_PATH) as connection:
+            await db.configure_connection(connection)
             await connection.execute('BEGIN IMMEDIATE')
             async with connection.execute('SELECT 1 FROM ping_on_join_channels WHERE guild_id=? LIMIT 1', (guild_id,)) as cursor:
                 has_channels = await cursor.fetchone()
@@ -101,6 +102,7 @@ class PingOnJoin(commands.Cog):
 
     async def set_channels(self, guild_id, channels):
         async with aiosqlite.connect(db.DB_PATH) as connection:
+            await db.configure_connection(connection)
             await connection.execute('BEGIN IMMEDIATE')
             try:
                 await connection.execute('DELETE FROM ping_on_join_channels WHERE guild_id=?', (guild_id,))
@@ -114,6 +116,7 @@ class PingOnJoin(commands.Cog):
 
     async def change_channel(self, guild_id, channel_id, add):
         async with aiosqlite.connect(db.DB_PATH) as connection:
+            await db.configure_connection(connection)
             await connection.execute('BEGIN IMMEDIATE')
             try:
                 if add:

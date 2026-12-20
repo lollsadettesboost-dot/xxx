@@ -21,6 +21,26 @@ CREATE TABLE IF NOT EXISTS extraowners (guild_id INTEGER, user_id INTEGER, PRIMA
 """
 
 
+def is_busy_error(exc):
+    return (isinstance(exc, sqlite3.OperationalError) and
+            getattr(exc, 'sqlite_errorcode', 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+
+
+async def configure_connection(connection):
+    """Keep committed writes durable even on SQLite builds with weaker WAL defaults."""
+    await connection.execute('PRAGMA synchronous=FULL')
+
+
+async def open_connection():
+    connection = await aiosqlite.connect(DB_PATH)
+    try:
+        await configure_connection(connection)
+        return connection
+    except BaseException:
+        await connection.close()
+        raise
+
+
 def _other_bot_databases():
     target = Path(DEFAULT_DB_PATH).resolve()
     found = []
@@ -51,7 +71,17 @@ async def init():
         DB_PATH = str(existing[0]) if existing else DEFAULT_DB_PATH
         if existing:
             logging.warning("Database migration pending: stop every bot instance and run tools/migrate_database.py.")
-        conn = await aiosqlite.connect(DB_PATH)
+        conn = await open_connection()
+        try:
+            async with conn.execute('PRAGMA journal_mode=WAL') as cursor:
+                mode = (await cursor.fetchone())[0]
+            if mode.lower() != 'wal':
+                logging.warning('SQLite could not enable WAL; concurrent readers may block writes.')
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc):
+                raise
+            logging.warning('SQLite WAL setup was blocked; concurrent readers may block writes.')
+        await configure_connection(conn)
         await conn.executescript(SCHEMA)
         await conn.commit()
     except BaseException:

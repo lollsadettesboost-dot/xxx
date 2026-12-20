@@ -6,7 +6,6 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 
-import aiosqlite
 import discord
 from discord import ui
 from discord.ext import commands
@@ -26,7 +25,7 @@ class Economy(commands.Cog):
         self.objective_clean_day = None
 
     async def cog_load(self):
-        self.conn = await aiosqlite.connect(db.DB_PATH)
+        self.conn = await db.open_connection()
         await self.conn.executescript('''
             CREATE TABLE IF NOT EXISTS economy_accounts (
                 user_id INTEGER PRIMARY KEY, wallet INTEGER NOT NULL DEFAULT 0, bank INTEGER NOT NULL DEFAULT 0,
@@ -56,11 +55,10 @@ class Economy(commands.Cog):
             await self.conn.execute('BEGIN IMMEDIATE')
             try:
                 yield
+                await self.conn.commit()
             except BaseException:
                 await self.conn.rollback()
                 raise
-            else:
-                await self.conn.commit()
 
     async def account(self, uid):
         await self.conn.execute('INSERT OR IGNORE INTO economy_accounts (user_id) VALUES (?)', (uid,))
