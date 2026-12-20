@@ -1,8 +1,6 @@
 import os
 import asyncio
 import colorsys
-import random
-import datetime
 import io
 import re
 import aiohttp
@@ -20,6 +18,7 @@ from utils.components import panel, TextModal
 
 LAVALINK_URI = os.getenv("LAVALINK_URI", "http://localhost:2333")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "youshallnotpass")
+STAY_RETURN_DELAY = 1.5
 STYLES = ["container", "embed", "minimal"]
 MUSIC_SOURCES = {"yt": "ytsearch", "youtube": "ytsearch", "sp": "spsearch", "spotify": "spsearch",
                  "sc": "scsearch", "soundcloud": "scsearch", "am": "amsearch", "apple": "amsearch",
@@ -199,6 +198,12 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.settings = {}  # guild -> {"fair": bool, "style": str, "stay": bool, "text": channel_id}
+        self._node = None
+        self._node_session = None
+        self._node_task = None
+        self._stay_task = None
+        self._stay_returns = {}
+        self._stay_locks = {}
 
     async def cog_load(self):
         await db.conn.executescript("""
@@ -210,13 +215,87 @@ class Music(commands.Cog):
         for g, style, stay, ch, fair in await db.fetchall("SELECT * FROM music_settings"):
             self.settings[g] = {"style": style, "stay": bool(stay), "stay_channel": ch, "fair": bool(fair)}
         self._node_task = asyncio.create_task(self.connect_node())
+        self._stay_task = asyncio.create_task(self.restore_stay_channels())
+
+    async def cog_unload(self):
+        tasks = [task for task in (self._node_task, self._stay_task, *self._stay_returns.values()) if task]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._node:
+            await self._node.close(eject=wavelink.Pool.nodes.get(self._node.identifier) is self._node)
+        if self._node_session:
+            await self._node_session.close()
 
     async def connect_node(self):
         await self.bot.wait_until_ready()
+        if not LAVALINK_URI.strip() or not LAVALINK_PASSWORD.strip():
+            print("[music] Lavalink is not configured; no connection attempt will be made.")
+            return
         try:
-            await wavelink.Pool.connect(nodes=[wavelink.Node(identifier="main", uri=LAVALINK_URI, password=LAVALINK_PASSWORD)], client=self.bot, cache_capacity=100)
-        except Exception as e:
-            print(f"[music] Lavalink connect failed: {e!r}")
+            self._node_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15, connect=10))
+            self._node = wavelink.Node(identifier="main", uri=LAVALINK_URI, password=LAVALINK_PASSWORD,
+                                       retries=0, session=self._node_session)
+            await wavelink.Pool.connect(nodes=[self._node], client=self.bot, cache_capacity=100)
+            if self._node.status is not wavelink.NodeStatus.DISCONNECTED:
+                return
+        except Exception as exc:
+            print(f"[music] Lavalink connection failed ({type(exc).__name__}); restart after fixing the configuration.")
+        else:
+            print("[music] Lavalink connection failed; restart after fixing the configuration.")
+        if self._node:
+            await self._node.close(eject=wavelink.Pool.nodes.get(self._node.identifier) is self._node)
+            self._node = None
+        if self._node_session:
+            await self._node_session.close()
+            self._node_session = None
+
+    def stay_lock(self, guild_id):
+        return self._stay_locks.setdefault(guild_id, asyncio.Lock())
+
+    @staticmethod
+    def can_stay_in(guild, channel):
+        if not channel or channel.type not in (discord.ChannelType.voice, discord.ChannelType.stage_voice) or not guild.me:
+            return False
+        permissions = channel.permissions_for(guild.me)
+        return permissions.view_channel and permissions.connect
+
+    def cancel_stay_return(self, guild_id):
+        task = self._stay_returns.pop(guild_id, None)
+        if task and task is not asyncio.current_task():
+            task.cancel()
+
+    def schedule_stay_return(self, guild):
+        if guild.id in self._stay_returns:
+            return
+
+        async def restore():
+            try:
+                await asyncio.sleep(STAY_RETURN_DELAY)
+                async with self.stay_lock(guild.id):
+                    settings = self.st(guild.id)
+                    channel = guild.get_channel(settings['stay_channel']) if settings['stay_channel'] else None
+                    current = guild.me.voice.channel if guild.me and guild.me.voice else None
+                    if settings['stay'] and self.can_stay_in(guild, channel) and current != channel:
+                        await guild.change_voice_state(channel=channel, self_deaf=True)
+            except (discord.HTTPException, discord.ClientException, OSError) as exc:
+                print(f"[24/7] Voice connection failed ({type(exc).__name__}).")
+
+        task = asyncio.create_task(restore())
+        self._stay_returns[guild.id] = task
+        task.add_done_callback(lambda finished: self._stay_returns.pop(guild.id, None)
+                               if self._stay_returns.get(guild.id) is finished else None)
+
+    async def restore_stay_channels(self):
+        await self.bot.wait_until_ready()
+        for guild_id, settings in self.settings.items():
+            if settings['stay'] and settings['stay_channel'] and (guild := self.bot.get_guild(guild_id)):
+                self.schedule_stay_return(guild)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        await self.restore_stay_channels()
 
     def st(self, gid):
         return self.settings.setdefault(gid, {"style": "container", "stay": False, "stay_channel": None, "fair": False})
@@ -435,14 +514,18 @@ class Music(commands.Cog):
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
         print(f"[music] Lavalink node ready: {payload.node.identifier}")
-        for gid, s in self.settings.items():  # 24/7 wale channels mein wapas jao
-            if s["stay"] and s["stay_channel"] and (ch := self.bot.get_channel(s["stay_channel"])) and not ch.guild.voice_client:
-                try:
-                    p = await ch.connect(cls=wavelink.Player, self_deaf=True)
-                    p.inactive_timeout = None
-                    p.autoplay = wavelink.AutoPlayMode.partial
-                except Exception:
-                    pass
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        if not self.bot.user or member.id != self.bot.user.id or before.channel == after.channel:
+            return
+        settings = self.st(member.guild.id)
+        if not settings['stay'] or not settings['stay_channel']:
+            return
+        if after.channel and after.channel.id == settings['stay_channel']:
+            self.cancel_stay_return(member.guild.id)
+        else:
+            self.schedule_stay_return(member.guild)
 
     @commands.Cog.listener()
     async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload):
@@ -1012,23 +1095,63 @@ class Music(commands.Cog):
                 await np.play(cur, start=pos)
             await ctx.send(view=success("Reconnected and fixed the player."))
 
-    @commands.command(name="247", aliases=["24/7"], extras={"perm": "Manage Server"})
+    @commands.command(name="247", aliases=["24/7"], extras={"perm": "Manage Server", "usage": "247 [on|off|status|channel]"})
     @commands.has_permissions(manage_guild=True)
-    async def stay(self, ctx):
-        """Toggle staying in the voice channel 24/7."""
-        s = self.st(ctx.guild.id)
-        s["stay"] = not s["stay"]
-        p: wavelink.Player = ctx.voice_client
-        if s["stay"]:
-            if not p and not (p := await self.get_player(ctx)):
-                s["stay"] = False
-                return
-            s["stay_channel"] = p.channel.id
-            p.inactive_timeout = None
-        elif p:
-            p.inactive_timeout = 300
-        await self.save_st(ctx.guild.id)
-        await ctx.send(view=success(f"24/7 mode **{'enabled' if s['stay'] else 'disabled'}**."))
+    async def stay(self, ctx, *, target: str = None):
+        """Stay in a voice channel without needing the music server."""
+        guild = ctx.guild
+        argument = (target or '').strip()
+        option = argument.casefold()
+        async with self.stay_lock(guild.id):
+            settings = self.st(guild.id)
+            if option == 'status':
+                text = f"24/7 is set to <#{settings['stay_channel']}>." if settings['stay'] and settings['stay_channel'] else '24/7 is off.'
+                return await ctx.send(view=success(text))
+            if option == 'off' or (not argument and settings['stay']):
+                self.cancel_stay_return(guild.id)
+                settings['stay'], settings['stay_channel'] = False, None
+                await self.save_st(guild.id)
+                if guild.voice_client:
+                    guild.voice_client.inactive_timeout = 300
+                elif guild.me and guild.me.voice and guild.me.voice.channel:
+                    try:
+                        await guild.change_voice_state(channel=None)
+                    except (discord.HTTPException, discord.ClientException, OSError):
+                        return await ctx.send(view=error('24/7 is off, but I could not leave the voice channel.'))
+                return await ctx.send(view=success('24/7 mode **disabled**.'))
+
+            if not argument or option == 'on':
+                channel = ctx.author.voice.channel if ctx.author.voice else None
+            else:
+                match = re.fullmatch(r'<#(\d{15,20})>|(\d{15,20})', argument)
+                if match:
+                    channel = guild.get_channel(int(match.group(1) or match.group(2)))
+                else:
+                    matches = [ch for ch in guild.channels if self.can_stay_in(guild, ch)
+                               and ch.name.casefold() == option
+                               and ch.permissions_for(ctx.author).view_channel
+                               and ch.permissions_for(ctx.author).connect]
+                    if len(matches) > 1:
+                        return await ctx.send(view=error('More than one voice channel has that name. Use a mention or ID.'))
+                    channel = matches[0] if matches else None
+            if not self.can_stay_in(guild, channel):
+                return await ctx.send(view=error('Choose a voice channel I can view and connect to.'))
+            permissions = channel.permissions_for(ctx.author)
+            if not permissions.view_channel or not permissions.connect:
+                return await ctx.send(view=error('You need permission to view and join that voice channel.'))
+
+            self.cancel_stay_return(guild.id)
+            settings['stay'], settings['stay_channel'] = True, channel.id
+            await self.save_st(guild.id)
+            if guild.voice_client:
+                guild.voice_client.inactive_timeout = None
+            current = guild.me.voice.channel if guild.me and guild.me.voice else None
+            if current != channel:
+                try:
+                    await guild.change_voice_state(channel=channel, self_deaf=True)
+                except (discord.HTTPException, discord.ClientException, OSError):
+                    return await ctx.send(view=error('24/7 was saved, but I could not join that voice channel.'))
+            await ctx.send(view=success(f'24/7 mode **enabled** in {channel.mention}.'))
 
     @commands.command(name="autoplay", aliases=["automix"], extras={"perm": "None"})
     async def autoplay(self, ctx, state: str = None):
