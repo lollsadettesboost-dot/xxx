@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import json
 import os
 import sys
@@ -276,6 +277,56 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.write_source({'notify_jobs': jobs})
         await self.synchronize()
         self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM notify_targets WHERE job_id=?', 'fresh'), (1,))
+
+    async def test_scraper_configuration_and_cursor_restore_without_overwriting_local_edits(self):
+        await db.execute('INSERT INTO video_scrapers (guild_id,target_id,prefix) VALUES (?,?,?)', 101, 210, 'newer')
+        await db.execute('INSERT INTO video_scraper_sources (guild_id,channel_id,operator_id,label) VALUES (?,?,?,?)',
+                         101, 220, 42, 'local')
+        source = {'enabled': True, 'targetChannelId': '201', 'schedule': {'count': 3, 'intervalMs': 7200000, 'randomize': False},
+                  'renamePrefix': 'video', 'embedConfig': {'color': 0x123456, 'title': 'Title', 'description': '', 'footer': 'F' * 600},
+                  'sources': [{'channelId': '202', 'label': 'Source'}, {'channelId': 'invalid', 'label': 'Invalid'}]}
+        existing = {**source, 'targetChannelId': '211', 'sources': [{'channelId': '221', 'label': 'Old'}]}
+        await self.write_source({'scraper_cursor': source_map([['100', source_map([['202', '900']])]]),
+                                 'scraper_cfg': source_map([['100', source], ['101', existing]])})
+        with self.assertLogs(level='WARNING') as logs:
+            await self.synchronize()
+        self.assertIn('scraper_cfg.sources_need_verification', ' '.join(logs.output))
+        scraper = self.bot.get_cog('VideoScraper')
+        cfg = await scraper.config(100)
+        self.assertEqual(cfg[:10], (1, 201, 3, 7200, 0, 'video', 'Title', '', 'F' * 600, 0x123456))
+        self.assertEqual(await db.fetchone('SELECT operator_id,label,cursor,item_index FROM video_scraper_sources WHERE guild_id=?', 100),
+                         (0, 'Source', 900, 1000000))
+        self.assertEqual((await scraper.config(101))[1:2], (210,))
+        self.assertEqual(await db.fetchall('SELECT channel_id,operator_id FROM video_scraper_sources WHERE guild_id=?', 101), [(220, 42)])
+        await db.execute('UPDATE video_scrapers SET prefix=? WHERE guild_id=?', 'edited', 100)
+        await self.synchronize()
+        self.assertEqual((await scraper.config(100))[5], 'edited')
+        await db.execute('UPDATE video_scraper_sources SET operator_id=? WHERE guild_id=?', 42, 100)
+        with self.assertLogs(level='WARNING') as logs:
+            await self.synchronize()
+        self.assertNotIn('scraper_cfg.sources_need_verification', ' '.join(logs.output))
+
+    async def test_keto_imports_from_previously_applied_guild_revision(self):
+        cfg = {'ketoConfig': source_map([
+            ['100', {'enabled': True, 'deleteOriginal': True, 'channelIds': {'__type': 'Set', 'values': ['201', '202']}}],
+            ['101', {'enabled': True, 'deleteOriginal': True, 'channelIds': None}], ['102', 'invalid'],
+        ])}
+        await self.write_source({'guild_configs': cfg})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        raw, updated = rows['guild_configs']
+        digest = hashlib.sha256(('1\0' + updated + '\0' + raw).encode()).hexdigest()
+        await db.execute('CREATE TABLE source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        await db.execute('INSERT INTO source_import_revisions VALUES (?,?)', 'guild_configs', digest)
+        await db.execute('INSERT INTO keto_settings VALUES (?,?,?,?)', 101, 0, 0, 0)
+        with self.assertLogs(level='WARNING') as logs:
+            await self.synchronize()
+        self.assertIn('guild_configs.ketoConfig.invalid_or_partial', ' '.join(logs.output))
+        keto = self.bot.get_cog('Keto')
+        self.assertEqual(keto.configs[100], {'enabled': True, 'delete': True, 'restricted': True, 'channels': {201, 202}})
+        self.assertEqual(keto.configs[101], {'enabled': False, 'delete': False, 'restricted': False, 'channels': set()})
+        await db.execute('UPDATE keto_settings SET enabled=0 WHERE guild_id=?', 100)
+        await self.synchronize()
+        self.assertFalse(keto.configs[100]['enabled'])
 
 
 if __name__ == '__main__':

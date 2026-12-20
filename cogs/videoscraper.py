@@ -66,11 +66,14 @@ class VideoScraperPanel(AdminPanel):
 
     async def view(self):
         enabled, target, count, interval, jitter, prefix, title, description, footer, colour, _ = await self.cog.config(self.guild_id)
-        rows = await db.fetchall('SELECT channel_id,label FROM video_scraper_sources WHERE guild_id=?', self.guild_id)
-        sources = ', '.join(discord.utils.escape_markdown(label or str(cid)) for cid, label in rows) or 'None'
+        rows = await db.fetchall('SELECT channel_id,label,operator_id FROM video_scraper_sources WHERE guild_id=?', self.guild_id)
+        sources = ', '.join(discord.utils.escape_markdown(label or str(cid)) + (f' (`{cid}`, verify)' if not operator else '')
+                            for cid, label, operator in rows) or 'None'
+        pending = any(not operator for _, _, operator in rows)
         text = (f'### Video Scraper\n**Status:** {"On" if enabled else "Off"}\n**Target:** {f"<#{target}>" if target else "Not set"}\n'
                 f'**Sources:** {sources[:800]}\n**Schedule:** {count} per {interval}s · jitter {bool(jitter)}\n'
-                f'**Filename:** {discord.utils.escape_markdown(prefix)}\n-# The scraper cycles old videos.')
+                f'**Filename:** {discord.utils.escape_markdown(prefix)}\n-# The scraper cycles old videos.'
+                + ('\n-# Verify the imported sources before they can be used.' if pending else ''))
 
         async def add(interaction):
             if not await self.allowed(interaction):
@@ -121,6 +124,22 @@ class VideoScraperPanel(AdminPanel):
         async def run_now(interaction):
             await self.run(interaction, self.cog.run.callback.__get__(self.cog))
 
+        async def verify_sources(interaction):
+            async def verify(ctx):
+                verified, inaccessible = 0, 0
+                async with self.cog.lock_for(self.guild_id):
+                    sources = await db.fetchall('SELECT channel_id FROM video_scraper_sources WHERE guild_id=? AND operator_id=0', self.guild_id)
+                    for (channel_id,) in sources:
+                        channel = self.cog.bot.get_channel(channel_id)
+                        if not await self.cog.source_access(channel, ctx.author.id):
+                            inaccessible += 1
+                            continue
+                        await db.execute('UPDATE video_scraper_sources SET operator_id=? '
+                                         'WHERE guild_id=? AND channel_id=? AND operator_id=0', ctx.author.id, self.guild_id, channel_id)
+                        verified += 1
+                await ctx.send(view=success(f'Verified {verified} sources. {inaccessible} still need access.'))
+            await self.run(interaction, verify)
+
         async def appearance(interaction):
             if not await self.allowed(interaction):
                 return
@@ -140,10 +159,10 @@ class VideoScraperPanel(AdminPanel):
                     await ctx.send(view=success('Video appearance updated.'))
                 await self.run(i, save)
             await interaction.response.send_modal(TextModal('Video Appearance', [
-                ('Filename prefix', prefix, False, True, '', 70),
-                ('Title', title, True, False, '', 1000),
-                ('Description', description, True, False, '', 2000),
-                ('Footer', footer, True, False, '', 500),
+                ('Filename prefix', prefix[:70], False, True, '', 70),
+                ('Title', title[:1000], True, False, '', 1000),
+                ('Description', description[:2000], True, False, '', 2000),
+                ('Footer', footer[:500], True, False, '', 500),
                 ('Colour', f'#{colour:06x}', False, True, '#ffffff', 7)], submit))
 
         async def reset(interaction):
@@ -158,11 +177,14 @@ class VideoScraperPanel(AdminPanel):
                 ui.TextDisplay('Reset the video scraper configuration?'), sep(),
                 row(button('Confirm Reset', confirm, discord.ButtonStyle.danger), button('Cancel', cancel))))
 
+        actions = [button('Disable' if enabled else 'Enable', toggle), button('Run Now', run_now),
+                   button('Appearance', appearance), button('Reset', reset)]
+        if pending:
+            actions.append(button('Verify Sources', verify_sources))
         return panel(banner('liability'), header(self.ctx.guild, '> Configure video reposts.'), sep(), ui.TextDisplay(text), sep(),
                      row(button('Add Source', add), button('Remove Source', remove), button('Target', target_button),
                          button('Schedule', schedule)),
-                     row(button('Disable' if enabled else 'Enable', toggle), button('Run Now', run_now),
-                         button('Appearance', appearance), button('Reset', reset)))
+                     row(*actions))
 
 
 class VideoScraper(commands.Cog):
@@ -210,7 +232,7 @@ class VideoScraper(commands.Cog):
                          f'ON CONFLICT(guild_id) DO UPDATE SET {field}=excluded.{field}', guild_id, value)
 
     async def source_access(self, channel, operator_id):
-        if not channel or not getattr(channel, 'guild', None) or not hasattr(channel, 'history'):
+        if not operator_id or not channel or not getattr(channel, 'guild', None) or not hasattr(channel, 'history'):
             return False
         guild = channel.guild
         try:

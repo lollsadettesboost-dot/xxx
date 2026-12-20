@@ -103,6 +103,30 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.cog.config(1))[1], 11)
         self.assertIn('different channels', str(ctx.send.await_args.kwargs['view'].to_components()))
 
+    async def test_imported_source_requires_access_verification(self):
+        await db.execute('UPDATE video_scraper_sources SET operator_id=0,label=? WHERE guild_id=?', 'Old source', 1)
+        self.guild.name, self.guild.icon = 'Server', None
+        self.actor.guild_permissions = discord.Permissions(administrator=True)
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
+        view = await VideoScraperPanel(ctx, self.cog).view()
+        self.assertIn('Old source (`12`, verify)', str(view.to_components()))
+        with patch('cogs.videoscraper.fetch_public', AsyncMock()) as fetch:
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (0, 1))
+            fetch.assert_not_awaited()
+            self.guild.fetch_member.assert_not_awaited()
+        verify = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Verify Sources')
+        interaction = SimpleNamespace(user=self.actor, guild_id=1,
+                                      response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                                      followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(edit=AsyncMock()))
+        self.allowed = False
+        await verify.callback(interaction)
+        self.assertEqual(await db.fetchone('SELECT operator_id FROM video_scraper_sources WHERE guild_id=?', 1), (0,))
+        self.allowed = True
+        await verify.callback(interaction)
+        self.assertEqual(await db.fetchone('SELECT operator_id FROM video_scraper_sources WHERE guild_id=?', 1), (5,))
+        with patch('cogs.videoscraper.fetch_public', AsyncMock(return_value=b'synthetic')):
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (1, 0))
+
     async def test_cursor_progresses_after_a_full_nonvideo_page(self):
         self.items = [message(i) for i in range(1, 2001)] + [message(2001, ['https://cdn.example/last.mp4'])]
         with patch('cogs.videoscraper.fetch_public', AsyncMock(return_value=b'synthetic')):
