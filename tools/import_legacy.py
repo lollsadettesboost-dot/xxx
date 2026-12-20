@@ -165,6 +165,79 @@ def build_plan(data, *, overwrite=False):
     def reject(category):
         unsupported[category] += 1
 
+    messages = mapping(data.get('legacy_custom_messages', {}), 'guild_configs.customMessages.invalid')
+    if messages:
+        try:
+            if any(name not in ('boost', 'unboost', 'ping') for name in messages):
+                reject('guild_configs.customMessages.invalid')
+            converted = []
+            for name in ('boost', 'unboost', 'ping'):
+                value = messages.get(name)
+                if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 1800):
+                    raise ValueError('Invalid custom message.')
+                converted.append(value)
+            if any(value is not None for value in converted):
+                add('perks.messages', 'INSERT OR IGNORE INTO perks_settings '
+                    '(id,enabled,boost_message,unboost_message,ping_message) VALUES (1,0,?,?,?)', tuple(converted))
+        except (ValueError, TypeError):
+            reject('guild_configs.customMessages.invalid')
+
+    security = mapping(data.get('legacy_security', {}), 'guild_configs._generalCfg.security.invalid')
+    for guild, config in security.items():
+        try:
+            from cogs.risksecurity import PERMISSIONS
+            from cogs.securitylimits import ACTIONS, PUNISHMENTS
+            guild = number(guild)
+            if not isinstance(config, dict):
+                raise ValueError('Invalid security settings.')
+            limits, punishments = config.get('actionLimits', {}), config.get('actionPunishments', {})
+            if not isinstance(limits, dict) or not isinstance(punishments, dict):
+                raise ValueError('Invalid action settings.')
+            for action in limits.keys() | punishments.keys():
+                try:
+                    if action not in ACTIONS:
+                        raise ValueError('Unknown security action.')
+                    limit = limits.get(action)
+                    punishment = punishments.get(action)
+                    count, seconds = (None, None) if limit is None else (limit['count'], limit['seconds'])
+                    if ((limit is not None and (type(count) is not int or not 1 <= count <= 1000000 or
+                                               type(seconds) is not int or not 1 <= seconds <= 1000000)) or
+                            (punishment is not None and punishment not in PUNISHMENTS)):
+                        raise ValueError('Invalid action settings.')
+                    add('security.limits', 'INSERT OR IGNORE INTO security_action_settings '
+                        '(guild_id,action,count,seconds,punishment) VALUES (?,?,?,?,?)',
+                        (guild, action, count, seconds, punishment))
+                except (ValueError, TypeError, KeyError):
+                    reject('guild_configs._generalCfg.actionSettings.invalid')
+            try:
+                risky, labels, whitelist = config.get('riskyRoles', {}), config.get('riskyPerms', []), config.get('securityWhitelist', {})
+                if not isinstance(risky, dict) or not isinstance(whitelist, dict) or not isinstance(labels, list):
+                    raise ValueError('Invalid risky role settings.')
+                roles, users, exempt_roles = risky.get('roles', []), whitelist.get('users', []), whitelist.get('roles', [])
+                action = risky.get('action', 'strip')
+                if (not all(isinstance(items, list) for items in (roles, users, exempt_roles)) or
+                        action not in ('strip', 'kick', 'ban') or any(label not in PERMISSIONS for label in labels)):
+                    raise ValueError('Invalid risky role settings.')
+                role_ids = list(dict.fromkeys(number(item) for item in roles))
+                user_ids = list(dict.fromkeys(number(item) for item in users))
+                exempt_ids = list(dict.fromkeys(number(item) for item in exempt_roles))
+                permissions = list(dict.fromkeys(PERMISSIONS[label] for label in labels))
+                if role_ids or permissions or user_ids or exempt_ids or action != 'strip':
+                    add('security.risk_config', 'INSERT OR IGNORE INTO risk_config (guild_id,action,permissions) '
+                        'SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM risk_roles WHERE guild_id=?) '
+                        'AND NOT EXISTS (SELECT 1 FROM risk_exemptions WHERE guild_id=?)',
+                        (guild, action, json.dumps(permissions), guild, guild))
+                    for role in role_ids:
+                        add('security.risk_role', 'INSERT OR IGNORE INTO risk_roles (guild_id,role_id) VALUES (?,?)', (guild, role))
+                    for kind, targets in (('user', user_ids), ('role', exempt_ids)):
+                        for target in targets:
+                            add('security.risk_exemption', 'INSERT OR IGNORE INTO risk_exemptions (guild_id,target_id,kind) VALUES (?,?,?)',
+                                (guild, target, kind))
+            except (ValueError, TypeError, KeyError):
+                reject('guild_configs._generalCfg.riskSettings.invalid')
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            reject('guild_configs._generalCfg.security.invalid')
+
     legacy_panels = mapping(data.get('legacy_ticket_panels', {}), 'guild_configs._generalCfg.invalid')
     for guild, config in legacy_panels.items():
         try:
@@ -328,9 +401,20 @@ def build_plan(data, *, overwrite=False):
             continue
         occurrences = Counter()
         for record in records:
+            if not isinstance(record, dict):
+                reject('warns.records.invalid_shape')
+                continue
             try:
                 reason = text_value(record['reason'], 5000)
+            except (ValueError, TypeError, KeyError):
+                reject('warns.records.invalid_reason')
+                continue
+            try:
                 created = timestamp(record['date'])
+            except (ValueError, TypeError, KeyError, OverflowError, OSError):
+                reject('warns.records.invalid_date')
+                continue
+            try:
                 moderator = record.get('modId', record.get('moderatorId', record.get('mod')))
                 if type(moderator) is int or (isinstance(moderator, str) and moderator.isdigit()):
                     moderator = number(moderator)
@@ -338,6 +422,10 @@ def build_plan(data, *, overwrite=False):
                     moderator = number(match.group(1))
                 else:
                     moderator = text_value(moderator, 200)
+            except (ValueError, TypeError, OverflowError):
+                reject('warns.records.invalid_moderator')
+                continue
+            try:
                 identity = json.dumps([guild, user, moderator, reason, created], ensure_ascii=False, separators=(',', ':'))
                 occurrences[identity] += 1
                 ordinal = occurrences[identity]
@@ -423,6 +511,13 @@ def build_plan(data, *, overwrite=False):
             kind, _, uid = key.partition('-')
             if key.isdigit():
                 uid, kind = key, 'wallet'
+            if kind in ('rob', 'bankrupt'):
+                uid = number(uid)
+                if type(value) not in (int, float) or not 0 <= value <= 2**53 - 1:
+                    raise ValueError('Invalid economy cooldown.')
+                add('economy.cooldowns', 'INSERT OR IGNORE INTO economy_cooldowns (user_id,kind,used_at) VALUES (?,?,?)',
+                    (uid, kind, int(value / 1000)))
+                continue
             if kind not in ('wallet', 'daily', 'weekly', 'monthly', 'work', 'crime'):
                 reject('economy.other'); continue
             uid = number(uid)
@@ -548,10 +643,18 @@ def build_plan(data, *, overwrite=False):
                 elif field == 'birthdayChannel':
                     upsert('birthday_channels', 'birthday_channels', ('guild_id', 'channel_id'), (number(key), number(value)), ('guild_id',))
                 elif field == 'userTimezones':
-                    from zoneinfo import ZoneInfo
-                    zone = text_value(value, 200)
-                    ZoneInfo(zone)
-                    upsert('timezones', 'user_tz', ('user_id', 'zone'), (number(key), zone), ('user_id',))
+                    from utils.timezones import normalize_zone
+                    try:
+                        user_id = number(key)
+                    except (ValueError, TypeError):
+                        reject('guild_configs.userTimezones.invalid_user')
+                        continue
+                    try:
+                        zone = normalize_zone(value)
+                    except (ValueError, TypeError, KeyError):
+                        reject('guild_configs.userTimezones.invalid_zone')
+                        continue
+                    upsert('timezones', 'user_tz', ('user_id', 'zone'), (user_id, zone), ('user_id',))
                 elif field == 'levelingEnabled':
                     if type(value) is not bool:
                         raise ValueError('Invalid leveling setting.')
@@ -798,7 +901,7 @@ def build_plan(data, *, overwrite=False):
     for key, value in data.items():
         if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last',
                        'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor',
-                       'legacy_ticket_panels') and value:
+                       'legacy_ticket_panels', 'legacy_security', 'legacy_custom_messages') and value:
             reject(key)
     return plan, unsupported
 
@@ -830,7 +933,7 @@ def preview(connection, plan):
 
 def execute_plan(connection, plan):
     """Apply a validated plan; keep existing notification jobs and targets intact."""
-    applied, conflicts, new_jobs, new_scrapers, new_keto, new_age = Counter(), Counter(), set(), set(), set(), set()
+    applied, conflicts, new_jobs, new_scrapers, new_keto, new_age, new_risk = Counter(), Counter(), set(), set(), set(), set(), set()
     for category, statement, values in plan:
         if category == 'notify.targets' and values[0] not in new_jobs:
             continue
@@ -841,6 +944,8 @@ def execute_plan(connection, plan):
         if category == 'age.channels' and values[0] not in new_age:
             continue
         if category == 'age.media' and values[1] not in new_age:
+            continue
+        if category in ('security.risk_role', 'security.risk_exemption') and values[0] not in new_risk:
             continue
         cursor = connection.execute(statement, values)
         if cursor.rowcount > 0:
@@ -865,6 +970,13 @@ def execute_plan(connection, plan):
                 new_age.add(values[0])
             else:
                 conflicts['guild_configs.antiMinorsConfig'] += 1
+        elif category == 'security.risk_config':
+            if cursor.rowcount:
+                new_risk.add(values[0])
+            else:
+                conflicts['guild_configs._generalCfg.riskSettings'] += 1
+        elif category == 'perks.messages' and cursor.rowcount == 0:
+            conflicts['guild_configs.customMessages'] += 1
         elif category == 'scraper.cursor' and cursor.rowcount == 0:
             conflicts['scraper_cursor.existing_or_missing'] += 1
         elif category in ('cases.records', 'warns.records', 'invite_tracker.records') and cursor.rowcount == 0:

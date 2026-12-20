@@ -14,7 +14,7 @@ from tools.import_legacy import MAX_EXPORT, build_plan, execute_plan, object_hoo
 from utils import db, postgres_restore
 
 SOURCE_KEYS = frozenset(('guild_configs', 'music_247', 'bot_vc_last', 'economy', 'xp', 'birthdays', 'afk', 'highlights',
-                         'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor'))
+                         'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor', 'bot_config'))
 KNOWN_OTHER_KEYS = frozenset(('moderation_notes', 'warns', 'giveaways', 'sticky', 'reminders', 'booster_state',
                               'massdm', 'bot_config', 'cases', 'polls', 'todos', 'tags', 'temp_bans',
                               'server_stats', 'mute_history', 'channel_perms', 'scraper_cfg', 'scraper_cursor',
@@ -31,7 +31,14 @@ KNOWN_CONFIG_FIELDS = frozenset(('perksSystemConfig', 'customMessages', 'antiMin
                                  'confessions', 'fakePerms'))
 MAPPING_VERSION = '1'
 KNOWN_DIAGNOSTICS = frozenset(('scraper_cfg.sources_need_verification', 'scraper_cfg.existing',
-                               'scraper_cursor.existing_or_missing'))
+                               'scraper_cursor.existing_or_missing', 'invite_tracker.joined_at',
+                               'invite_tracker.records.invalid', 'invite_tracker.records.existing',
+                               'warns.records.invalid', 'warns.records.invalid_shape', 'warns.records.invalid_reason',
+                               'warns.records.invalid_date', 'warns.records.invalid_moderator', 'warns.records.existing', 'economy.other',
+                               'economy.invalid', 'guild_configs._generalCfg.riskSettings',
+                               'guild_configs.userTimezones.invalid_user', 'guild_configs.userTimezones.invalid_zone',
+                               'guild_configs._generalCfg.riskSettings.invalid',
+                               'guild_configs._generalCfg.actionSettings.invalid'))
 
 
 async def fetch_source(url):
@@ -75,14 +82,24 @@ def apply_source(path, rows):
             invalid[key + '.invalid'] += 1
             continue
         prepared[key] = (digest, decoded)
+        if key == 'economy' and isinstance(decoded, dict):
+            cooldowns = {name: value for name, value in decoded.items()
+                         if isinstance(name, str) and name.partition('-')[0] in ('rob', 'bankrupt')}
+            revision = hashlib.sha256(('economy-cooldowns-v1\0' + digest).encode('utf-8')).hexdigest()
+            prepared['economy.cooldowns.v1'] = (revision, cooldowns)
         if key == 'guild_configs' and isinstance(decoded, dict) and 'ketoConfig' in decoded:
             revision = hashlib.sha256(('keto-v1\0' + digest).encode('utf-8')).hexdigest()
             prepared['guild_configs.ketoConfig.v1'] = (revision, decoded['ketoConfig'])
+        if key == 'guild_configs' and isinstance(decoded, dict) and 'userTimezones' in decoded:
+            revision = hashlib.sha256(('timezones-v2\0' + digest).encode('utf-8')).hexdigest()
+            prepared['guild_configs.userTimezones.v2'] = (revision, decoded['userTimezones'])
         if key == 'guild_configs' and isinstance(decoded, dict) and 'antiMinorsConfig' in decoded:
             revision = hashlib.sha256(('age-v1\0' + digest).encode('utf-8')).hexdigest()
             prepared['guild_configs.antiMinorsConfig.v1'] = (revision, decoded['antiMinorsConfig'])
         if key == 'guild_configs' and isinstance(decoded, dict) and isinstance(decoded.get('_generalCfg'), dict):
             general, tickets = decoded['_generalCfg'], decoded.get('ticketConfig', {})
+            revision = hashlib.sha256(('security-v1\0' + digest).encode('utf-8')).hexdigest()
+            prepared['guild_configs.security.v1'] = (revision, general)
             if isinstance(tickets, dict):
                 panels = {}
                 for guild, entry in general.items():
@@ -101,15 +118,42 @@ def apply_source(path, rows):
                 revision = hashlib.sha256(('ticket-panels-v1\0' + digest).encode('utf-8')).hexdigest()
                 prepared['guild_configs.ticketPanels.v1'] = (revision, panels)
 
+    guild = prepared.get('guild_configs', (None, {}))[1]
+    bot = prepared.get('bot_config', (None, {}))[1]
+    complete = all(key not in rows or key in prepared for key in ('guild_configs', 'bot_config'))
+    if complete and isinstance(guild, dict) and isinstance(bot, dict) and ('customMessages' in guild or 'customMessages' in bot):
+        messages = guild.get('customMessages') or {}
+        override = bot.get('customMessages') or {}
+        if isinstance(messages, dict) and isinstance(override, dict):
+            combined = {**messages, **override}
+        else:
+            combined = None
+        revision = hashlib.sha256(('custom-messages-v1\0' + str(prepared.get('guild_configs', ('',))[0]) + '\0' +
+                                   str(prepared.get('bot_config', ('',))[0])).encode('utf-8')).hexdigest()
+        prepared['guild_configs.customMessages.v1'] = (revision, combined)
+
     def plan_key(key, value):
+        if key == 'economy.cooldowns.v1':
+            return build_plan({'economy': value})
+        if key == 'economy' and isinstance(value, dict):
+            value = {name: entry for name, entry in value.items()
+                     if not isinstance(name, str) or name.partition('-')[0] not in ('rob', 'bankrupt')}
         if key == 'guild_configs.ketoConfig.v1':
             return build_plan({'guild_configs': {'ketoConfig': value}})
+        if key == 'guild_configs.userTimezones.v2':
+            return build_plan({'guild_configs': {'userTimezones': value}})
         if key == 'guild_configs.antiMinorsConfig.v1':
             return build_plan({'guild_configs': {'antiMinorsConfig': value}})
         if key == 'guild_configs.ticketPanels.v1':
             return build_plan({'legacy_ticket_panels': value})
+        if key == 'guild_configs.security.v1':
+            return build_plan({'legacy_security': value})
+        if key == 'guild_configs.customMessages.v1':
+            return build_plan({'legacy_custom_messages': value})
+        if key == 'bot_config' and isinstance(value, dict):
+            value = {name: entry for name, entry in value.items() if name != 'customMessages'}
         if key == 'guild_configs' and isinstance(value, dict):
-            value = {name: entry for name, entry in value.items() if name not in ('ketoConfig', 'antiMinorsConfig')}
+            value = {name: entry for name, entry in value.items() if name not in ('ketoConfig', 'antiMinorsConfig', 'userTimezones', 'customMessages')}
         return build_plan({key: value}, overwrite=True)
 
     uri = path.resolve().as_uri() + '?mode=rw'

@@ -1,13 +1,14 @@
 """Small utilities using the current bot's existing data and behavior."""
 import datetime
 import io
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfoNotFoundError
 
 import discord
 from discord import ui
 from discord.ext import commands
 from cogs.misc import Misc
 from utils import db
+from utils.timezones import timezone_for
 from utils.ui import box, error, success
 
 
@@ -98,8 +99,8 @@ class SourceShortcuts(commands.Cog):
             if uid not in members:
                 continue
             try:
-                current = datetime.datetime.now(ZoneInfo(zone)).strftime('%H:%M %Z')
-            except ZoneInfoNotFoundError:
+                current = datetime.datetime.now(timezone_for(zone)).strftime('%H:%M %Z')
+            except (ZoneInfoNotFoundError, ValueError):
                 current = 'unavailable'
             lines.append(f'**{discord.utils.escape_markdown(members[uid].display_name)}** — {zone} ({current})')
         await ctx.send(view=box(ui.TextDisplay('### Server Timezones\n' + ('\n'.join(lines)[:3700] or 'None set.'))),

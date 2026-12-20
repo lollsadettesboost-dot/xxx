@@ -6,7 +6,8 @@ import random
 import asyncio
 import datetime
 import urllib.parse
-from zoneinfo import ZoneInfo, available_timezones
+from zoneinfo import available_timezones
+from utils.timezones import normalize_zone, timezone_for
 import aiohttp
 import discord
 from discord import ui
@@ -14,7 +15,7 @@ from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db, timeparse
 from utils import emojis as E
-from utils.ui import sep, error, success, box, ACCENT, WHITE
+from utils.ui import error, success, box, ACCENT, WHITE
 from utils.components import panel
 
 AFK_BLUE = 0x8FD3F4
@@ -55,6 +56,10 @@ FIXERS = [(r"(?:x|twitter)\.com/", "fxtwitter.com/"), (r"instagram\.com/", "ddin
 
 
 def zone_for(text):
+    try:
+        return normalize_zone(text)
+    except (KeyError, ValueError):
+        pass
     t = text.strip().replace(" ", "_").lower()
     for z in TZS:
         if z.lower() == t or z.lower().endswith("/" + t):
@@ -272,7 +277,7 @@ class Misc(commands.Cog):
                 return await ctx.send(view=error("Set yours with `timezone set <city>` (e.g. `timezone set Kolkata`)."))
         if not zone:
             return await ctx.send(view=error("Unknown timezone. Try a city like `Kolkata`, `London` or `New_York`."))
-        now = datetime.datetime.now(ZoneInfo(zone))
+        now = datetime.datetime.now(timezone_for(zone))
         await ctx.send(view=box(ui.TextDisplay(f"### 🕐 {zone}\n**{now.strftime('%I:%M %p')}** — {now.strftime('%A, %d %B %Y')}\n-# UTC{now.strftime('%z')}")))
 
     @timezone.command(name="set", extras={"usage": "timezone set <city>"})
