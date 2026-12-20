@@ -8,14 +8,23 @@ import logging
 import os
 import zlib
 from urllib.parse import urlsplit
+from typing import NamedTuple
 
 import psycopg
+from psycopg import sql
 
 from utils.dbrestore import MAX_ARCHIVE
 
 MAX_JSON = 64 * 1024 * 1024
 GZIP_THRESHOLD = 8 * 1024 * 1024
 SEND_TIMEOUT = 60
+FALLBACK_TABLE = 'liability_db_read_kv'
+FALLBACK_MARKER = 'Liability db read source store v1'
+
+
+class RestoreResult(NamedTuple):
+    count: int
+    separate: bool
 
 
 class BackupError(ValueError):
@@ -95,8 +104,58 @@ def safety_backup(rows):
     return output, 'pre-restore-postgresql.json.gz' if compressed else 'pre-restore-postgresql.json'
 
 
+async def source_table(connection):
+    """Use our marked alternate store after an incompatible legacy table was found."""
+    cursor = await connection.execute(
+        "SELECT to_regclass(%s)::text, obj_description(to_regclass(%s), 'pg_class')",
+        (FALLBACK_TABLE, FALLBACK_TABLE),
+    )
+    name, marker = await cursor.fetchone()
+    return FALLBACK_TABLE if name and marker == FALLBACK_MARKER else 'bot_kv'
+
+
+async def lock_and_validate(connection, table):
+    """Check write compatibility under a savepoint without changing table data."""
+    async with connection.transaction():
+        await connection.execute(sql.SQL('LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE').format(sql.Identifier(table)))
+        await connection.execute(
+            sql.SQL('EXPLAIN INSERT INTO {} ("key", "value", updated_at) VALUES (%s, %s, NOW()) '
+                    'ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", updated_at = NOW()')
+            .format(sql.Identifier(table)), ('', ''),
+        )
+
+
+async def prepare_table(connection):
+    """Select or create a source store, preserving incompatible existing tables."""
+    # Serializes table discovery/creation between cooperating restore requests.
+    await connection.execute('SELECT pg_advisory_xact_lock(%s, %s)', (1919251315, 1089855041))
+    table = await source_table(connection)
+    cursor = await connection.execute('SELECT to_regclass(%s)::text', (table,))
+    exists = (await cursor.fetchone())[0] is not None
+    if exists:
+        try:
+            await lock_and_validate(connection, table)
+            return table, table == FALLBACK_TABLE
+        except (psycopg.errors.UndefinedColumn, psycopg.errors.InvalidColumnReference,
+                psycopg.errors.DatatypeMismatch, psycopg.errors.InvalidTextRepresentation,
+                psycopg.errors.WrongObjectType):
+            if table == FALLBACK_TABLE:
+                raise BackupError('The separate Liability restore table has an incompatible schema.') from None
+            table = FALLBACK_TABLE
+            cursor = await connection.execute('SELECT to_regclass(%s)::text', (table,))
+            if (await cursor.fetchone())[0] is not None:
+                raise BackupError('The separate Liability restore table name is already in use.') from None
+    await connection.execute(sql.SQL('CREATE TABLE {} ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, '
+                                     'updated_at TIMESTAMPTZ DEFAULT NOW())').format(sql.Identifier(table)))
+    if table == FALLBACK_TABLE:
+        await connection.execute(sql.SQL('COMMENT ON TABLE {} IS {}')
+                                 .format(sql.Identifier(table), sql.Literal(FALLBACK_MARKER)))
+    await lock_and_validate(connection, table)
+    return table, table == FALLBACK_TABLE
+
+
 async def restore(url, entries, send_backup):
-    """Lock bot_kv, deliver a consistent backup, then commit every supplied key."""
+    """Prepare a store, deliver a consistent backup, then commit every supplied key."""
     connection = await psycopg.AsyncConnection.connect(url, connect_timeout=10)
     committing = False
     try:
@@ -104,15 +163,10 @@ async def restore(url, entries, send_backup):
             async with connection.transaction():
                 await connection.execute("SET LOCAL lock_timeout = '5s'")
                 await connection.execute("SET LOCAL statement_timeout = '30s'")
-                await connection.execute('LOCK TABLE bot_kv IN SHARE ROW EXCLUSIVE MODE')
-                await connection.execute(
-                    'EXPLAIN INSERT INTO bot_kv ("key", "value", updated_at) VALUES (%s, %s, NOW()) '
-                    'ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", updated_at = NOW()',
-                    ('', ''),
-                )
+                table, separate = await prepare_table(connection)
                 snapshot, size = {}, 0
                 async with connection.cursor(name='liability_restore_snapshot') as cursor:
-                    await cursor.execute('SELECT "key", "value" FROM bot_kv ORDER BY "key"')
+                    await cursor.execute(sql.SQL('SELECT "key", "value" FROM {} ORDER BY "key"').format(sql.Identifier(table)))
                     async for key, value in cursor:
                         if not isinstance(key, str) or not isinstance(value, str):
                             raise BackupError('The PostgreSQL bot_kv table contains non-text data.')
@@ -127,8 +181,9 @@ async def restore(url, entries, send_backup):
                     raise BackupDeliveryError from exc
                 async with connection.cursor() as cursor:
                     await cursor.executemany(
-                        'INSERT INTO bot_kv ("key", "value", updated_at) VALUES (%s, %s, NOW()) '
-                        'ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", updated_at = NOW()',
+                        sql.SQL('INSERT INTO {} ("key", "value", updated_at) VALUES (%s, %s, NOW()) '
+                                'ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", updated_at = NOW()')
+                        .format(sql.Identifier(table)),
                         entries.items(),
                     )
                 committing = True
@@ -141,4 +196,4 @@ async def restore(url, entries, send_backup):
             await connection.close()
         except (psycopg.Error, OSError) as exc:
             logging.warning('PostgreSQL connection close failed: %s', type(exc).__name__)
-    return len(entries)
+    return RestoreResult(len(entries), separate)

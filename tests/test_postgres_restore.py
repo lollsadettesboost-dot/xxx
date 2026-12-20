@@ -16,7 +16,7 @@ import discord
 import psycopg
 
 from cogs.ownerextras import OwnerExtras
-from utils import postgres_restore
+from utils import postgres_preferences, postgres_restore
 
 
 def source_backup(data):
@@ -93,7 +93,7 @@ class PostgresReadCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('secret', description)
         self.assertNotIn('unknown:key', description)
         outsider = self.interaction(SimpleNamespace(id=999))
-        with patch('cogs.ownerextras.postgres_restore.restore', new=AsyncMock(return_value=2)) as restore:
+        with patch('cogs.ownerextras.postgres_restore.restore', new=AsyncMock(return_value=postgres_restore.RestoreResult(2, False))) as restore:
             await button.callback(outsider)
             restore.assert_not_awaited()
             owner = self.interaction()
@@ -168,7 +168,7 @@ class PostgresReadCommandTests(unittest.IsolatedAsyncioTestCase):
             return True
         self.bot.is_owner.side_effect = slow_owner_check
         first, second = self.interaction(), self.interaction()
-        with patch('cogs.ownerextras.postgres_restore.restore', new=AsyncMock(return_value=2)) as restore:
+        with patch('cogs.ownerextras.postgres_restore.restore', new=AsyncMock(return_value=postgres_restore.RestoreResult(2, False))) as restore:
             task = asyncio.create_task(button.callback(first))
             await started.wait()
             await button.callback(second)
@@ -176,6 +176,15 @@ class PostgresReadCommandTests(unittest.IsolatedAsyncioTestCase):
             await task
             self.assertIn('already used', second.response.send_message.await_args.args[0])
             restore.assert_awaited_once()
+
+    async def test_owner_is_told_when_existing_table_was_preserved(self):
+        _, button = await self.prepare()
+        interaction = self.interaction()
+        with patch('cogs.ownerextras.postgres_restore.restore',
+                   new=AsyncMock(return_value=postgres_restore.RestoreResult(2, True))):
+            await button.callback(interaction)
+        self.assertIn('existing rows were not imported', interaction.followup.send.await_args.args[0])
+        self.bot.close.assert_awaited_once()
 
 
 class CommitOutcomeTests(unittest.IsolatedAsyncioTestCase):
@@ -200,7 +209,8 @@ class CommitOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 raise psycopg.OperationalError('connection lost')
         connection = SimpleNamespace(execute=AsyncMock(), close=AsyncMock(),
                                      transaction=lambda: Transaction(), cursor=lambda **kwargs: Cursor())
-        with patch('utils.postgres_restore.psycopg.AsyncConnection.connect', new=AsyncMock(return_value=connection)):
+        with patch('utils.postgres_restore.psycopg.AsyncConnection.connect', new=AsyncMock(return_value=connection)), \
+                patch('utils.postgres_restore.prepare_table', new=AsyncMock(return_value=('bot_kv', False))):
             with self.assertRaises(postgres_restore.CommitUncertain):
                 await postgres_restore.restore('postgresql://localhost/db', {'a': 'b'}, AsyncMock())
         connection.close.assert_awaited_once()
@@ -249,6 +259,7 @@ class PostgreSQLIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('DROP TABLE IF EXISTS liability_db_read_kv')
             await conn.execute('DROP TABLE IF EXISTS bot_kv')
             await conn.execute('CREATE TABLE bot_kv ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW())')
             await conn.execute('INSERT INTO bot_kv ("key", "value") VALUES (%s,%s),(%s,%s)',
@@ -266,7 +277,7 @@ class PostgreSQLIntegrationTests(unittest.IsolatedAsyncioTestCase):
         special_key = "x'); DROP TABLE bot_kv; --"
         entries = {'existing': '{"changed":true}', 'unrecognized:key': '{ "untouched": [1,2] }', special_key: '"safe"'}
         count = await postgres_restore.restore(self.url, entries, deliver)
-        self.assertEqual(count, 3)
+        self.assertEqual(count, postgres_restore.RestoreResult(3, False))
         self.assertEqual(snapshot[0][0], {'existing': 'old', 'unrelated': 'keep'})
         self.assertEqual(await self.rows(), {'existing': '{"changed":true}', 'unrecognized:key': '{ "untouched": [1,2] }',
                                              special_key: '"safe"', 'unrelated': 'keep'})
@@ -336,22 +347,103 @@ class PostgreSQLIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked, [True])
         self.assertEqual((await self.rows())['existing'], 'new')
 
-    async def test_missing_table_does_not_create_a_database_or_send_backup(self):
+    async def test_missing_table_is_created_and_restored_after_backup(self):
         async with await psycopg.AsyncConnection.connect(self.url) as conn:
             await conn.execute('DROP TABLE bot_kv')
         deliver = AsyncMock()
-        with self.assertRaises(psycopg.errors.UndefinedTable):
-            await postgres_restore.restore(self.url, {'x': 'y'}, deliver)
-        deliver.assert_not_awaited()
+        result = await postgres_restore.restore(self.url, {'x': 'y'}, deliver)
+        self.assertEqual(result, postgres_restore.RestoreResult(1, False))
+        deliver.assert_awaited_once()
+        self.assertEqual(postgres_restore.parse_backup(deliver.await_args.args[0]), {})
         async with await psycopg.AsyncConnection.connect(self.url) as conn:
-            cursor = await conn.execute("SELECT to_regclass('bot_kv')")
-            self.assertEqual((await cursor.fetchone())[0], None)
+            cursor = await conn.execute('SELECT "key", "value" FROM bot_kv')
+            self.assertEqual(await cursor.fetchall(), [('x', 'y')])
 
-    async def test_incompatible_table_is_detected_before_backup(self):
+    async def test_incompatible_table_is_preserved_and_preferences_use_separate_store(self):
         async with await psycopg.AsyncConnection.connect(self.url) as conn:
             await conn.execute('ALTER TABLE bot_kv DROP COLUMN updated_at')
         deliver = AsyncMock()
-        with self.assertRaises(psycopg.errors.UndefinedColumn):
+        result = await postgres_restore.restore(self.url, {'music_247': '{"__type":"Map","entries":[["1","2"]]}'}, deliver)
+        self.assertEqual(result, postgres_restore.RestoreResult(1, True))
+        deliver.assert_awaited_once()
+        self.assertEqual(postgres_restore.parse_backup(deliver.await_args.args[0]), {})
+        self.assertEqual(await self.rows(), {'existing': 'old', 'unrelated': 'keep'})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        self.assertIn('music_247', rows)
+        self.assertEqual(rows['music_247'][0], '{"__type":"Map","entries":[["1","2"]]}')
+        await postgres_restore.restore(self.url, {'another': '"value"'}, deliver)
+        self.assertIn('music_247', postgres_restore.parse_backup(deliver.await_args.args[0]))
+
+    async def test_new_table_is_rolled_back_if_safety_delivery_fails(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('DROP TABLE bot_kv')
+        with self.assertRaises(postgres_restore.BackupDeliveryError):
+            await postgres_restore.restore(self.url, {'x': 'y'}, AsyncMock(side_effect=RuntimeError('DM failed')))
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            cursor = await conn.execute("SELECT to_regclass('bot_kv')")
+            self.assertIsNone((await cursor.fetchone())[0])
+
+    async def test_separate_table_is_rolled_back_if_safety_delivery_fails(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('ALTER TABLE bot_kv DROP COLUMN updated_at')
+        with self.assertRaises(postgres_restore.BackupDeliveryError):
+            await postgres_restore.restore(self.url, {'x': 'y'}, AsyncMock(side_effect=RuntimeError('DM failed')))
+        self.assertEqual(await self.rows(), {'existing': 'old', 'unrelated': 'keep'})
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            cursor = await conn.execute("SELECT to_regclass('liability_db_read_kv')")
+            self.assertIsNone((await cursor.fetchone())[0])
+
+    async def test_unrelated_separate_table_is_never_overwritten(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('ALTER TABLE bot_kv DROP COLUMN updated_at')
+            await conn.execute('CREATE TABLE liability_db_read_kv (private TEXT)')
+            await conn.execute("INSERT INTO liability_db_read_kv VALUES ('keep')")
+        deliver = AsyncMock()
+        with self.assertRaises(postgres_restore.BackupError):
             await postgres_restore.restore(self.url, {'x': 'y'}, deliver)
         deliver.assert_not_awaited()
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            cursor = await conn.execute('SELECT private FROM liability_db_read_kv')
+            self.assertEqual(await cursor.fetchall(), [('keep',)])
+
+    async def test_different_existing_table_layout_is_preserved(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('DROP TABLE bot_kv')
+            await conn.execute('CREATE TABLE bot_kv (id INTEGER PRIMARY KEY, note TEXT)')
+            await conn.execute("INSERT INTO bot_kv VALUES (1, 'keep')")
+        result = await postgres_restore.restore(self.url, {'music_247': '{}'}, AsyncMock())
+        self.assertTrue(result.separate)
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            cursor = await conn.execute('SELECT id, note FROM bot_kv')
+            self.assertEqual(await cursor.fetchall(), [(1, 'keep')])
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        self.assertEqual(rows['music_247'][0], '{}')
+
+    async def test_missing_unique_constraint_uses_separate_table(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('ALTER TABLE bot_kv DROP CONSTRAINT bot_kv_pkey')
+        result = await postgres_restore.restore(self.url, {'x': 'y'}, AsyncMock())
+        self.assertTrue(result.separate)
         self.assertEqual(await self.rows(), {'existing': 'old', 'unrelated': 'keep'})
+
+    async def test_concurrent_first_imports_serialize_table_creation(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('DROP TABLE bot_kv')
+        started, release = asyncio.Event(), asyncio.Event()
+        async def slow_delivery(data, filename):
+            started.set()
+            await release.wait()
+        second_delivery = AsyncMock()
+        first = asyncio.create_task(postgres_restore.restore(self.url, {'a': '1'}, slow_delivery))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            second = asyncio.create_task(postgres_restore.restore(self.url, {'b': '2'}, second_delivery))
+            await asyncio.sleep(0.05)
+            self.assertFalse(second.done())
+            release.set()
+            await asyncio.gather(first, second)
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+        self.assertEqual(await self.rows(), {'a': '1', 'b': '2'})
+        self.assertEqual(postgres_restore.parse_backup(second_delivery.await_args.args[0]), {'a': '1'})

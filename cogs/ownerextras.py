@@ -87,7 +87,7 @@ class OwnerExtras(commands.Cog):
                                             allowed_mentions=discord.AllowedMentions.none())
 
             try:
-                count = await postgres_restore.restore(url, entries, send_backup)
+                result = await postgres_restore.restore(url, entries, send_backup)
             except postgres_restore.CommitUncertain:
                 return await interaction.followup.send('PostgreSQL did not confirm the restore result. Check the database before retrying.', ephemeral=True)
             except postgres_restore.BackupError as exc:
@@ -105,14 +105,17 @@ class OwnerExtras(commands.Cog):
                 return await interaction.followup.send('PostgreSQL restore failed. Check the connection, permissions and bot logs.', ephemeral=True)
             self.bot.restart_requested = True
             try:
-                await interaction.followup.send(f'Restored **{count}** PostgreSQL keys. A safety backup was sent by DM. '
-                                                'The bot will restart and apply supported settings; check logs for unsupported data.', ephemeral=True)
+                extra = (' An incompatible `bot_kv` was preserved; its existing rows were not imported.'
+                         if result.separate else '')
+                await interaction.followup.send(f'Restored **{result.count}** PostgreSQL keys. A backup of the destination table was sent by DM.'
+                                                f'{extra} The bot will restart and apply supported settings; check logs for unsupported data.', ephemeral=True)
             finally:
                 await self.bot.close()
 
         await ctx.send(view=confirm_view(ctx,
-            f'Restore **{len(entries)}** keys to the PostgreSQL `bot_kv` table? Matching keys will be overwritten. '
-            'A safety backup will be sent by DM first. Stop other bots writing to this database while restoring. '
+            f'Restore **{len(entries)}** keys to PostgreSQL? Matching keys will be overwritten. '
+            'A backup of the destination table will be sent by DM first. Stop other bots writing to this database while restoring. '
+            'A missing table will be created. An incompatible `bot_kv` will be preserved and a separate table used; its existing rows will not be copied. '
             'The bot will restart and apply supported settings to SQLite. Unsupported source data stays in PostgreSQL.',
             'Confirm Restore', confirm, on_cancel_text='Restore cancelled.', timeout=300))
 
