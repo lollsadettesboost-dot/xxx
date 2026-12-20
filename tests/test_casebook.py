@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import sqlite3
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -46,3 +47,10 @@ class CaseBookTests(unittest.IsolatedAsyncioTestCase):
             user.kick.side_effect = None
             await Moderation.kick.callback(cog, self.ctx, user, reason='test')
             cases.record.assert_awaited_once_with(1, 'kick', 5, 4, 'test')
+
+    async def test_failed_case_does_not_commit_counter_on_later_write(self):
+        await db.execute("CREATE TRIGGER reject_case BEFORE INSERT ON moderation_cases BEGIN SELECT RAISE(ABORT, 'failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.book.record(1, 'warn', 5, 4, 'test')
+        await db.execute('INSERT INTO guilds(guild_id,prefix) VALUES (?,?)', 1, '!')
+        self.assertIsNone(await db.fetchone('SELECT next_number FROM moderation_case_counters WHERE guild_id=1'))

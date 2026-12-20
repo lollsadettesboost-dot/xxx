@@ -186,9 +186,7 @@ class PanelWizard(ui.LayoutView):
                         return await interaction.response.send_message('This panel no longer exists.', ephemeral=True)
                     await db.execute('UPDATE ticket_panels SET data=? WHERE id=? AND guild_id=?', json.dumps(self.data), self.panel_id, self.guild_id)
             else:
-                async with db.conn.execute('INSERT INTO ticket_panels (guild_id,data) VALUES (?,?)', (self.guild_id, json.dumps(self.data))) as cursor:
-                    self.panel_id = cursor.lastrowid
-                await db.conn.commit()
+                self.panel_id = await db.insert('INSERT INTO ticket_panels (guild_id,data) VALUES (?,?)', self.guild_id, json.dumps(self.data))
             self.stop()
             await interaction.response.edit_message(view=box(ui.TextDisplay(f'Panel **{self.panel_id}** saved. Use `ticketpanel send {self.panel_id}` to publish it.')))
         finally:

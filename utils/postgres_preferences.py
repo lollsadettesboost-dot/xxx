@@ -10,10 +10,11 @@ from contextlib import closing
 import psycopg
 from psycopg import sql
 
-from tools.import_legacy import MAX_EXPORT, build_plan, object_hook, preview, safety_backup
+from tools.import_legacy import MAX_EXPORT, build_plan, execute_plan, object_hook, preview, safety_backup
 from utils import db, postgres_restore
 
-SOURCE_KEYS = frozenset(('guild_configs', 'music_247', 'bot_vc_last', 'economy', 'xp', 'birthdays', 'afk', 'highlights'))
+SOURCE_KEYS = frozenset(('guild_configs', 'music_247', 'bot_vc_last', 'economy', 'xp', 'birthdays', 'afk', 'highlights',
+                         'cases', 'warns', 'invite_tracker', 'notify_jobs'))
 KNOWN_OTHER_KEYS = frozenset(('moderation_notes', 'warns', 'giveaways', 'sticky', 'reminders', 'booster_state',
                               'massdm', 'bot_config', 'cases', 'polls', 'todos', 'tags', 'temp_bans',
                               'server_stats', 'mute_history', 'channel_perms', 'scraper_cfg', 'scraper_cursor',
@@ -90,14 +91,14 @@ def apply_source(path, rows):
                 if key not in changed:
                     _, skipped = build_plan({key: value}, overwrite=True)
                     unsupported.update(skipped)
-            counts = preview(connection, plan)
+            preview(connection, plan)
             # A separate reader sees the committed database while the write lock
             # excludes concurrent writers, giving the safety backup a stable state.
             if plan:
                 with closing(sqlite3.connect(uri, uri=True, timeout=10)) as reader:
                     safety_backup(reader)
-            for _, statement, values in plan:
-                connection.execute(statement, values)
+            counts, conflicts = execute_plan(connection, plan)
+            unsupported.update(conflicts)
             connection.executemany('INSERT INTO source_import_revisions VALUES (?,?) '
                                    'ON CONFLICT(key) DO UPDATE SET revision=excluded.revision',
                                    [(key, revision) for key, (revision, _) in changed.items()])

@@ -6,7 +6,7 @@ import discord
 from discord import ui
 from discord.ext import commands
 from utils import db
-from utils.ui import box, error, success
+from utils.ui import box, error, success, warning_moderator
 
 
 class CaseBook(commands.Cog):
@@ -23,12 +23,12 @@ class CaseBook(commands.Cog):
 
     async def record(self, guild_id, kind, user_id, moderator_id, reason):
         async with self.lock:
-            await db.conn.execute('INSERT INTO moderation_case_counters VALUES (?, 1) ON CONFLICT(guild_id) DO UPDATE SET next_number=next_number+1', (guild_id,))
-            async with db.conn.execute('SELECT next_number FROM moderation_case_counters WHERE guild_id=?', (guild_id,)) as cursor:
-                number = (await cursor.fetchone())[0]
-            await db.conn.execute('INSERT INTO moderation_cases VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                  (guild_id, number, kind, user_id, moderator_id, reason, int(time.time())))
-            await db.conn.commit()
+            async with db.transaction() as connection:
+                await connection.execute('INSERT INTO moderation_case_counters VALUES (?, 1) ON CONFLICT(guild_id) DO UPDATE SET next_number=next_number+1', (guild_id,))
+                async with connection.execute('SELECT next_number FROM moderation_case_counters WHERE guild_id=?', (guild_id,)) as cursor:
+                    number = (await cursor.fetchone())[0]
+                await connection.execute('INSERT INTO moderation_cases VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                         (guild_id, number, kind, user_id, moderator_id, reason, int(time.time())))
         return number
 
     @commands.command(name='case')
@@ -59,8 +59,8 @@ class CaseBook(commands.Cog):
     async def history(self, ctx, user: discord.User = None):
         """Show recorded warnings and the current ban, when accessible."""
         user = user or ctx.author
-        warnings = await db.fetchall('SELECT reason, mod_id, created FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 15', ctx.guild.id, user.id)
-        lines = [f'**Warning:** {reason[:120]} — <@{moderator}> (<t:{created}:d>)' for reason, moderator, created in warnings]
+        warnings = await db.fetchall('SELECT reason, mod_id, created FROM warnings WHERE guild_id=? AND user_id=? ORDER BY created DESC,id DESC LIMIT 15', ctx.guild.id, user.id)
+        lines = [f'**Warning:** {reason[:120]} — {warning_moderator(moderator)} (<t:{created}:d>)' for reason, moderator, created in warnings]
         if ctx.guild.me.guild_permissions.ban_members:
             try:
                 ban = await ctx.guild.fetch_ban(user)

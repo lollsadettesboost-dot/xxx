@@ -1,5 +1,6 @@
 import os
 import tempfile
+import sqlite3
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -58,3 +59,11 @@ class MemberHistoryTests(unittest.IsolatedAsyncioTestCase):
         row = await db.fetchone('SELECT role_ids FROM member_role_snapshots WHERE guild_id=11 AND user_id=2')
         self.assertEqual(row[0], '[77]')
         self.assertEqual((await db.fetchone('SELECT COUNT(*) FROM member_leaves'))[0], 1)
+
+    async def test_failed_snapshot_does_not_commit_partial_leave(self):
+        await db.execute("CREATE TRIGGER reject_snapshot BEFORE INSERT ON member_role_snapshots BEGIN SELECT RAISE(ABORT, 'failure'); END")
+        member = SimpleNamespace(guild=SimpleNamespace(id=11), id=2, roles=[])
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.cog.on_member_remove(member)
+        await db.execute('INSERT INTO guilds(guild_id,prefix) VALUES (?,?)', 11, '!')
+        self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM member_leaves'), (0,))

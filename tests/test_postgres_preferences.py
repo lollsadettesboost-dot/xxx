@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import os
 import sys
@@ -212,6 +213,69 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.synchronize()
         self.assertEqual(self.bot.get_cog('CustomCommands').responses[100, 'hi'], 'hello')
         self.assertEqual(self.bot.get_cog('Music').settings[100]['stay_channel'], 205)
+
+    async def test_imports_cases_warnings_and_invites_without_overwriting_newer_records(self):
+        await db.execute('INSERT INTO moderation_cases VALUES (?,?,?,?,?,?,?)', 100, 2, 'new', 5, 6, 'local', 123)
+        await db.execute('INSERT INTO moderation_case_counters VALUES (?,?)', 100, 5)
+        await db.execute('INSERT INTO invite_stats (guild_id,user_id,joins) VALUES (?,?,?)', 100, 50, 7)
+        await db.execute('INSERT INTO invited_by (guild_id,user_id,inviter_id,code) VALUES (?,?,?,?)', 100, 7, 50, 'new-code')
+        record = {'reason': 'old warning', 'mod': '@everyone', 'date': '2026-01-01T00:00:00.000Z'}
+        data = {
+            'cases': {'cases': source_map([
+                ['100-1', {'id': 1, 'type': 'ban', 'userId': '7', 'modId': '6', 'reason': 'source', 'date': '2026-01-01T00:00:00.000Z'}],
+                ['100-2', {'id': 2, 'type': 'kick', 'userId': '7', 'modId': '6', 'reason': 'old', 'date': '2026-01-01T00:00:00.000Z'}],
+            ]), 'caseCounter': source_map([['100', 3]])},
+            'warns': source_map([['100-7', [record, record]]]),
+            'invite_tracker': source_map([['100', source_map([
+                ['7', {'inviterId': '50', 'code': 'old-code', 'joinedAt': 1767225600000}],
+                ['8', {'inviterId': '50', 'code': 'source-code', 'joinedAt': 1767225600000}],
+            ])]]),
+        }
+        await self.write_source(data)
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT reason FROM moderation_cases WHERE guild_id=? AND number=?', 100, 1), ('source',))
+        self.assertEqual(await db.fetchone('SELECT reason FROM moderation_cases WHERE guild_id=? AND number=?', 100, 2), ('local',))
+        self.assertEqual(await db.fetchone('SELECT next_number FROM moderation_case_counters WHERE guild_id=?', 100), (5,))
+        self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?', 100, 7), (2,))
+        self.assertEqual(await db.fetchone('SELECT mod_id FROM warnings LIMIT 1'), ('@everyone',))
+        self.assertEqual(await db.fetchone('SELECT code FROM invited_by WHERE guild_id=? AND user_id=?', 100, 7), ('new-code',))
+        self.assertEqual(await db.fetchone('SELECT code FROM invited_by WHERE guild_id=? AND user_id=?', 100, 8), ('source-code',))
+        self.assertEqual(await db.fetchone('SELECT joins FROM invite_stats WHERE guild_id=? AND user_id=?', 100, 50), (8,))
+        # A later explicit import keeps case numbers and does not double-count data.
+        await self.write_source(data)
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?', 100, 7), (2,))
+        self.assertEqual(await db.fetchone('SELECT joins FROM invite_stats WHERE guild_id=? AND user_id=?', 100, 50), (8,))
+        self.assertEqual(await self.bot.get_cog('CaseBook').record(100, 'warn', 7, 6, 'next'), 6)
+
+    async def test_notification_import_preserves_existing_jobs_and_delivery_limits(self):
+        await db.execute('INSERT INTO notify_jobs (id,message,hour,minute,active) VALUES (?,?,?,?,?)', 'same', 'local', 8, 0, 0)
+        await db.execute('INSERT INTO notify_targets VALUES (?,?,?,?,?,?)', 'orphan', 100, 201, 301, 'local-token', 1)
+        target = {'guildId': '100', 'channelId': '202', 'webhookId': '302', 'webhookToken': 'synthetic-secret', 'everSent': True}
+        base = {'message': 'source message', 'hour': 9, 'minute': 30, 'endAt': None, 'active': True,
+                'lastSentDate': '2026-01-01', 'firesDate': '2026-01-01', 'firesToday': 2, 'targets': [target]}
+        jobs = source_map([[name, {'id': name, **base}] for name in ('fresh', 'same', 'orphan')])
+        await self.write_source({'notify_jobs': jobs})
+        with self.assertLogs(level='WARNING') as logs:
+            await self.synchronize()
+        self.assertNotIn('synthetic-secret', ' '.join(logs.output))
+        self.assertEqual(await db.fetchone('SELECT message,active,last_date,fires_date,fires_today FROM notify_jobs WHERE id=?', 'fresh'),
+                         ('source message', 1, '2026-01-01', '2026-01-01', 2))
+        self.assertEqual(await db.fetchone('SELECT guild_id,channel_id,webhook_id,token,ever_sent FROM notify_targets WHERE job_id=?', 'fresh'),
+                         (100, 202, 302, 'synthetic-secret', 1))
+        self.assertEqual(await db.fetchone('SELECT message,active FROM notify_jobs WHERE id=?', 'same'), ('local', 0))
+        self.assertIsNone(await db.fetchone('SELECT 1 FROM notify_targets WHERE job_id=?', 'same'))
+        self.assertIsNone(await db.fetchone('SELECT 1 FROM notify_jobs WHERE id=?', 'orphan'))
+        self.assertEqual(await db.fetchone('SELECT token FROM notify_targets WHERE job_id=?', 'orphan'), ('local-token',))
+        notify = self.bot.get_cog('Notify')
+        now = datetime.datetime(2026, 1, 1, 8, 30, tzinfo=datetime.timezone.utc)
+        with patch.object(notify, 'send_target', new=AsyncMock()) as send:
+            self.assertEqual(await notify.fire('fresh', 'scheduled', now), ('not_due', 0, 0))
+            self.assertEqual(await notify.fire('fresh', 'start', now), ('daily_limit', 0, 0))
+            send.assert_not_awaited()
+        await self.write_source({'notify_jobs': jobs})
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM notify_targets WHERE job_id=?', 'fresh'), (1,))
 
 
 if __name__ == '__main__':
