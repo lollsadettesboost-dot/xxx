@@ -6,6 +6,7 @@ is explicitly requested. Unsupported categories require --allow-partial.
 import argparse
 import datetime
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -117,6 +118,32 @@ def text_value(value, maximum):
     return value
 
 
+def timestamp(value):
+    if type(value) in (int, float):
+        if not 0 <= value <= 253402300799999:
+            raise ValueError('Invalid timestamp.')
+        return int(value / 1000 if value >= 100000000000 else value)
+    if isinstance(value, str):
+        parsed = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        result = int(parsed.timestamp())
+        if 0 <= result <= 253402300799:
+            return result
+    raise ValueError('Invalid timestamp.')
+
+
+def optional_date(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('Invalid date.')
+    parsed = datetime.date.fromisoformat(value)
+    if value != parsed.isoformat():
+        raise ValueError('Invalid date.')
+    return value
+
+
 def build_plan(data, *, overwrite=False):
     """Return parameterized insertions and explicit categories requiring review."""
     plan, unsupported = [], Counter()
@@ -137,6 +164,136 @@ def build_plan(data, *, overwrite=False):
         return value
     def reject(category):
         unsupported[category] += 1
+
+    cases_data = mapping(data.get('cases', {}), 'cases.invalid')
+    cases = mapping(cases_data.get('cases', {}), 'cases.records.invalid')
+    counters = mapping(cases_data.get('caseCounter', {}), 'cases.counters.invalid')
+    max_case = {}
+    for guild, counter in counters.items():
+        try:
+            guild = number(guild)
+            if type(counter) is not int or not 0 <= counter <= MAX_ID:
+                raise ValueError('Invalid case counter.')
+            max_case[guild] = counter
+        except (ValueError, TypeError):
+            reject('cases.counters.invalid')
+    for key, case in cases.items():
+        try:
+            guild, case_id = str(key).split('-', 1)
+            guild, case_id = number(guild), number(case_id)
+            if type(case.get('id')) is not int or case['id'] != case_id:
+                raise ValueError('Invalid case number.')
+            kind = text_value(case['type'], 100)
+            user, moderator = number(case['userId']), number(case['modId'])
+            reason, created = text_value(case['reason'], 5000), timestamp(case['date'])
+            add('cases.records', 'INSERT OR IGNORE INTO moderation_cases '
+                '(guild_id,number,kind,user_id,moderator_id,reason,created) VALUES (?,?,?,?,?,?,?)',
+                (guild, case_id, kind, user, moderator, reason, created))
+            max_case[guild] = max(max_case.get(guild, 0), case_id)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+            reject('cases.records.invalid')
+    for guild, count in max_case.items():
+        add('cases.counters', 'INSERT INTO moderation_case_counters (guild_id,next_number) VALUES (?,?) '
+            'ON CONFLICT(guild_id) DO UPDATE SET next_number=MAX(moderation_case_counters.next_number,excluded.next_number)',
+            (guild, count))
+
+    for key, records in mapping(data.get('warns', {}), 'warns.invalid').items():
+        try:
+            guild, user = str(key).split('-', 1)
+            guild, user = number(guild), number(user)
+            if not isinstance(records, list):
+                raise ValueError('Invalid warnings.')
+        except (ValueError, TypeError):
+            reject('warns.invalid')
+            continue
+        occurrences = Counter()
+        for record in records:
+            try:
+                reason = text_value(record['reason'], 5000)
+                created = timestamp(record['date'])
+                moderator = record.get('modId', record.get('moderatorId', record.get('mod')))
+                if type(moderator) is int or (isinstance(moderator, str) and moderator.isdigit()):
+                    moderator = number(moderator)
+                elif isinstance(moderator, str) and (match := re.fullmatch(r'<@!?(\d+)>', moderator)):
+                    moderator = number(match.group(1))
+                else:
+                    moderator = text_value(moderator, 200)
+                identity = json.dumps([guild, user, moderator, reason, created], ensure_ascii=False, separators=(',', ':'))
+                occurrences[identity] += 1
+                ordinal = occurrences[identity]
+                digest = hashlib.sha256(f'{identity}\0{ordinal}'.encode('utf-8')).digest()
+                legacy_id = -1 - (int.from_bytes(digest[:8], 'big') % (2**63 - 1))
+                add('warns.records', 'INSERT OR IGNORE INTO warnings '
+                    '(id,guild_id,user_id,mod_id,reason,created) '
+                    'SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM warnings '
+                    'WHERE guild_id=? AND user_id=? AND mod_id IS ? AND reason=? AND created=?) < ?',
+                    (legacy_id, guild, user, moderator, reason, created,
+                     guild, user, moderator, reason, created, ordinal))
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+                reject('warns.records.invalid')
+
+    for guild, members in mapping(data.get('invite_tracker', {}), 'invite_tracker.invalid').items():
+        try:
+            guild = number(guild)
+            if not isinstance(members, dict):
+                raise ValueError('Invalid invite records.')
+        except (ValueError, TypeError):
+            reject('invite_tracker.invalid')
+            continue
+        for member, record in members.items():
+            try:
+                member, inviter = number(member), number(record['inviterId'])
+                code = text_value(record['code'], 200)
+                timestamp(record['joinedAt'])
+                add('invite_tracker.stats', 'INSERT INTO invite_stats (guild_id,user_id,joins) '
+                    'SELECT ?,?,1 WHERE NOT EXISTS (SELECT 1 FROM invited_by WHERE guild_id=? AND user_id=?) '
+                    'ON CONFLICT(guild_id,user_id) DO UPDATE SET joins=joins+1', (guild, inviter, guild, member))
+                add('invite_tracker.records', 'INSERT OR IGNORE INTO invited_by '
+                    '(guild_id,user_id,inviter_id,code) VALUES (?,?,?,?)',
+                    (guild, member, inviter, code))
+                reject('invite_tracker.joined_at')
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+                reject('invite_tracker.records.invalid')
+
+    for key, job in mapping(data.get('notify_jobs', {}), 'notify_jobs.invalid').items():
+        try:
+            job_id = identifier(key)
+            if job.get('id', job_id) != job_id:
+                raise ValueError('Invalid notification ID.')
+            message = text_value(job['message'], 1800)
+            hour, minute, active = job['hour'], job['minute'], job.get('active', True)
+            if (type(hour) is not int or not 0 <= hour <= 23 or type(minute) is not int or not 0 <= minute <= 59 or
+                    type(active) is not bool):
+                raise ValueError('Invalid notification schedule.')
+            end = job.get('endAt')
+            end = timestamp(end) if end else None
+            last_date, fires_date = optional_date(job.get('lastSentDate')), optional_date(job.get('firesDate'))
+            fires_today = job.get('firesToday') or 0
+            if type(fires_today) is not int or not 0 <= fires_today <= 10000:
+                raise ValueError('Invalid notification counter.')
+            targets = job.get('targets', [])
+            if not isinstance(targets, list):
+                raise ValueError('Invalid notification targets.')
+            parsed_targets, guilds = [], set()
+            for target in targets:
+                guild = number(target['guildId'])
+                if guild in guilds or type(target.get('everSent', False)) is not bool:
+                    raise ValueError('Invalid notification target.')
+                guilds.add(guild)
+                token = text_value(target['webhookToken'], 500)
+                if '\x00' in token:
+                    raise ValueError('Invalid webhook token.')
+                parsed_targets.append((job_id, guild, number(target['channelId']), number(target['webhookId']),
+                                       token, int(target.get('everSent', False))))
+            add('notify.jobs', 'INSERT OR IGNORE INTO notify_jobs '
+                '(id,message,hour,minute,end_at,active,last_date,fires_date,fires_today,mentions) '
+                'SELECT ?,?,?,?,?,?,?,?,?,0 WHERE NOT EXISTS (SELECT 1 FROM notify_targets WHERE job_id=?)',
+                (job_id, message, hour, minute, end, int(active), last_date, fires_date, fires_today, job_id))
+            for target in parsed_targets:
+                add('notify.targets', 'INSERT INTO notify_targets (job_id,guild_id,channel_id,webhook_id,token,ever_sent) '
+                    'VALUES (?,?,?,?,?,?)', target)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+            reject('notify_jobs.invalid')
 
     economy = mapping(data.get('economy', {}), 'economy.invalid')
     accounts = {}
@@ -487,14 +644,20 @@ def build_plan(data, *, overwrite=False):
             reject('bot_vc_last.invalid')
 
     for key, value in data.items():
-        if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last') and value:
+        if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last',
+                       'cases', 'warns', 'invite_tracker', 'notify_jobs') and value:
             reject(key)
     return plan, unsupported
 
 
 def preview(connection, plan):
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required = {(statement.split(' INTO ', 1)[1] if ' INTO ' in statement else statement.split(' FROM ', 1)[1]).split(' ', 1)[0].split('(', 1)[0] for _, statement, _ in plan}
+    required = set()
+    for _, statement, _ in plan:
+        match = re.match(r'^(?:INSERT(?: OR IGNORE)? INTO|DELETE FROM|UPDATE)\s+([a-zA-Z_][a-zA-Z_0-9]*)', statement)
+        if not match:
+            raise LegacySchemaError('The import plan contains an unsupported statement.')
+        required.add(match.group(1))
     missing = sorted(required - tables)
     if missing:
         raise LegacySchemaError('Current database is missing tables; start the bot once before importing: ' + ', '.join(missing))
@@ -510,6 +673,25 @@ def preview(connection, plan):
             raise
         seen.add(statement)
     return Counter(category for category, _, _ in plan)
+
+
+def execute_plan(connection, plan):
+    """Apply a validated plan; keep existing notification jobs and targets intact."""
+    applied, conflicts, new_jobs = Counter(), Counter(), set()
+    for category, statement, values in plan:
+        if category == 'notify.targets' and values[0] not in new_jobs:
+            continue
+        cursor = connection.execute(statement, values)
+        if cursor.rowcount > 0:
+            applied[category] += cursor.rowcount
+        if category == 'notify.jobs':
+            if cursor.rowcount:
+                new_jobs.add(values[0])
+            else:
+                conflicts['notify_jobs.existing'] += 1
+        elif category in ('cases.records', 'warns.records', 'invite_tracker.records') and cursor.rowcount == 0:
+            conflicts[category + '.existing'] += 1
+    return applied, conflicts
 
 
 def safety_backup(connection):
@@ -576,12 +758,12 @@ def main():
             if args.apply:
                 phase = 'backup'
                 safety = safety_backup(connection)
-                inserted = Counter()
                 phase = 'write'
                 with connection:
-                    for category, statement, values in plan:
-                        inserted[category] += connection.execute(statement, values).rowcount
+                    inserted, conflicts = execute_plan(connection, plan)
                 print('Imported records:', dict(inserted))
+                if conflicts:
+                    print('Preserved existing records:', dict(conflicts))
                 print('Safety backup:', safety)
         return 0
     except Exception as exc:

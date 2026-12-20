@@ -2,7 +2,8 @@ import logging
 import os
 import fcntl
 import sqlite3
-from contextlib import closing
+import asyncio
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 import aiosqlite
 
@@ -39,6 +40,39 @@ async def open_connection():
     except BaseException:
         await connection.close()
         raise
+
+
+class ManagedConnection:
+    """Keep schema operations separate from serialized runtime queries."""
+    def __init__(self, primary, runtime):
+        self.primary = primary
+        self.runtime = runtime
+        self.lock = asyncio.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.primary, name)
+
+    async def close(self):
+        try:
+            await self.runtime.close()
+        finally:
+            await self.primary.close()
+
+
+@asynccontextmanager
+async def transaction():
+    """Run a multi-statement operation on its own connection."""
+    connection = await open_connection()
+    try:
+        await connection.execute('BEGIN IMMEDIATE')
+        try:
+            yield connection
+            await connection.commit()
+        except BaseException:
+            await connection.rollback()
+            raise
+    finally:
+        await connection.close()
 
 
 def _other_bot_databases():
@@ -84,6 +118,8 @@ async def init():
         await configure_connection(conn)
         await conn.executescript(SCHEMA)
         await conn.commit()
+        runtime = await open_connection()
+        conn = ManagedConnection(conn, runtime)
     except BaseException:
         if conn:
             await conn.close()
@@ -112,18 +148,38 @@ def release_use_lock():
 
 
 async def fetchone(query, *args):
-    async with conn.execute(query, args) as cur:
-        return await cur.fetchone()
+    active = conn
+    async with active.lock:
+        async with active.runtime.execute(query, args) as cur:
+            return await cur.fetchone()
 
 
 async def fetchall(query, *args):
-    async with conn.execute(query, args) as cur:
-        return await cur.fetchall()
+    active = conn
+    async with active.lock:
+        async with active.runtime.execute(query, args) as cur:
+            return await cur.fetchall()
+
+
+async def _write(query, args):
+    active = conn
+    async with active.lock:
+        try:
+            async with active.runtime.execute(query, args) as cursor:
+                lastrowid = cursor.lastrowid
+            await active.runtime.commit()
+            return lastrowid
+        except BaseException:
+            await active.runtime.rollback()
+            raise
 
 
 async def execute(query, *args):
-    await conn.execute(query, args)
-    await conn.commit()
+    await _write(query, args)
+
+
+async def insert(query, *args):
+    return await _write(query, args)
 
 
 async def get_prefix(guild_id):

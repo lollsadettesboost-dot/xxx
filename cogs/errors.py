@@ -2,10 +2,8 @@ import logging
 import math
 import discord
 from discord.ext import commands
-from utils.checks import NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser
-from discord import ui
-from utils.ui import error, box
-from utils import emojis as E
+from utils.checks import NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser, ModerationCommandDisabled
+from utils.ui import error
 from cogs.help import command_embed
 
 
@@ -18,7 +16,7 @@ class Errors(commands.Cog):
         err = getattr(err, "original", err)
         if isinstance(err, commands.CommandNotFound):
             return
-        if isinstance(err, IgnoredCommandUser):
+        if isinstance(err, (IgnoredCommandUser, ModerationCommandDisabled)):
             return
         if ctx.cog and ctx.cog.qualified_name == "DevPanel":
             if isinstance(err, commands.NotOwner):

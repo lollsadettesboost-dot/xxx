@@ -62,6 +62,19 @@ class CustomCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctx.command.name, 'existing')
         self.ctx.send.assert_awaited_once()  # only configuration confirmation
 
+    async def test_moderation_block_ignores_custom_response_and_alias(self):
+        await CustomCommands.cc_add.callback(self.cog, self.ctx, 'hello', response='Hello')
+        await CustomCommands.alias_add.callback(self.cog, self.ctx, 'greet', 'hello')
+        self.assertIsNone(await self.policy.set_moderation_command(1, 'greet', True))
+        self.ctx.send.reset_mock()
+        for name in ('hello', 'greet'):
+            self.ctx.invoked_with = name
+            self.assertTrue(await self.cog.process(self.ctx))
+            self.ctx.send.assert_not_awaited()
+        await self.policy.set_moderation_command(1, 'hello', False)
+        self.assertTrue(await self.cog.process(self.ctx))
+        self.ctx.send.assert_awaited_once()
+
     async def test_cannot_override_existing_command_or_manage_without_permission(self):
         await CustomCommands.cc_add.callback(self.cog, self.ctx, 'existing', response='test')
         self.assertNotIn((1, 'existing'), self.cog.responses)

@@ -30,17 +30,17 @@ class MemberHistory(commands.Cog):
         await db.conn.commit()
 
     async def record(self, user_id, guild_id, kind, value, limit):
-        await db.conn.execute('INSERT INTO identity_history (user_id,guild_id,kind,value,created) VALUES (?,?,?,?,?)',
-                              (user_id, guild_id, kind, value, int(time.time())))
-        if guild_id is None:
-            await db.conn.execute('DELETE FROM identity_history WHERE user_id=? AND kind=? AND guild_id IS NULL AND id NOT IN '
-                                  '(SELECT id FROM identity_history WHERE user_id=? AND kind=? AND guild_id IS NULL ORDER BY id DESC LIMIT ?)',
-                                  (user_id, kind, user_id, kind, limit))
-        else:
-            await db.conn.execute('DELETE FROM identity_history WHERE user_id=? AND kind=? AND guild_id=? AND id NOT IN '
-                                  '(SELECT id FROM identity_history WHERE user_id=? AND kind=? AND guild_id=? ORDER BY id DESC LIMIT ?)',
-                                  (user_id, kind, guild_id, user_id, kind, guild_id, limit))
-        await db.conn.commit()
+        async with db.transaction() as connection:
+            await connection.execute('INSERT INTO identity_history (user_id,guild_id,kind,value,created) VALUES (?,?,?,?,?)',
+                                     (user_id, guild_id, kind, value, int(time.time())))
+            if guild_id is None:
+                await connection.execute('DELETE FROM identity_history WHERE user_id=? AND kind=? AND guild_id IS NULL AND id NOT IN '
+                                         '(SELECT id FROM identity_history WHERE user_id=? AND kind=? AND guild_id IS NULL ORDER BY id DESC LIMIT ?)',
+                                         (user_id, kind, user_id, kind, limit))
+            else:
+                await connection.execute('DELETE FROM identity_history WHERE user_id=? AND kind=? AND guild_id=? AND id NOT IN '
+                                         '(SELECT id FROM identity_history WHERE user_id=? AND kind=? AND guild_id=? ORDER BY id DESC LIMIT ?)',
+                                         (user_id, kind, guild_id, user_id, kind, guild_id, limit))
 
     @commands.Cog.listener()
     async def on_user_update(self, before, after):
@@ -57,17 +57,17 @@ class MemberHistory(commands.Cog):
     @commands.Cog.listener()
     async def on_member_remove(self, member):
         now = int(time.time())
-        await db.conn.execute('INSERT INTO member_leaves (guild_id,created) VALUES (?,?)', (member.guild.id, now))
-        await db.conn.execute('DELETE FROM member_leaves WHERE guild_id=? AND id NOT IN '
-                              '(SELECT id FROM member_leaves WHERE guild_id=? ORDER BY id DESC LIMIT 500)', (member.guild.id, member.guild.id))
-        temporary = {role_id for (role_id,) in await db.fetchall(
-            'SELECT role_id FROM temporary_roles WHERE guild_id=? AND user_id=? UNION '
-            'SELECT role_id FROM temporary_role_exclusions WHERE guild_id=? AND user_id=? AND expires>=?',
-            member.guild.id, member.id, member.guild.id, member.id, now)}
-        roles = [role.id for role in member.roles if not role.is_default() and role.id not in temporary]
-        await db.conn.execute('INSERT OR REPLACE INTO member_role_snapshots VALUES (?,?,?)',
-                              (member.guild.id, member.id, json.dumps(roles)))
-        await db.conn.commit()
+        async with db.transaction() as connection:
+            await connection.execute('INSERT INTO member_leaves (guild_id,created) VALUES (?,?)', (member.guild.id, now))
+            await connection.execute('DELETE FROM member_leaves WHERE guild_id=? AND id NOT IN '
+                                     '(SELECT id FROM member_leaves WHERE guild_id=? ORDER BY id DESC LIMIT 500)', (member.guild.id, member.guild.id))
+            async with connection.execute('SELECT role_id FROM temporary_roles WHERE guild_id=? AND user_id=? UNION '
+                                          'SELECT role_id FROM temporary_role_exclusions WHERE guild_id=? AND user_id=? AND expires>=?',
+                                          (member.guild.id, member.id, member.guild.id, member.id, now)) as cursor:
+                temporary = {role_id for (role_id,) in await cursor.fetchall()}
+            roles = [role.id for role in member.roles if not role.is_default() and role.id not in temporary]
+            await connection.execute('INSERT OR REPLACE INTO member_role_snapshots VALUES (?,?,?)',
+                                     (member.guild.id, member.id, json.dumps(roles)))
 
     @commands.command(name='namehistory')
     @commands.guild_only()

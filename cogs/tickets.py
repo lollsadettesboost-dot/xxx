@@ -8,7 +8,7 @@ from utils import db
 from utils import emojis as E
 from utils.ui import sep, error, success, ACCENT
 from utils.banners import banner
-from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view
+from utils.components import finish, button, row, panel, Owned, TextModal, confirm_view
 from utils import transcript
 from utils.ticketlocks import next_ticket_number, ticket_open_lock
 
@@ -379,9 +379,8 @@ class Tickets(commands.Cog):
             async def open_modal(i):
                 async def done(mi, vals):
                     name, emoji = vals[0].strip(), (vals[1] or "").strip() or None
-                    cur = await db.conn.execute("INSERT INTO ticket_categories (guild_id, name, emoji, questions) VALUES (?, ?, ?, '[]')", mi.guild_id, name, emoji)
-                    await db.conn.commit()
-                    await mi.response.edit_message(view=added_page(cur.lastrowid, name))
+                    category_id = await db.insert("INSERT INTO ticket_categories (guild_id, name, emoji, questions) VALUES (?, ?, ?, '[]')", mi.guild_id, name, emoji)
+                    await mi.response.edit_message(view=added_page(category_id, name))
                 await i.response.send_modal(TextModal("Add Ticket Category", [("Category name", None, False, True), ("Emoji (optional)", None, False, False)], done))
             return panel(ui.TextDisplay("### Add Ticket Category\nEnter a name and optional emoji for the\ncategory.\n-# Click Add Category — you can add\n-# questions to it in the next step."),
                          sep(), row(button("Add Category", s.guard(open_modal), discord.ButtonStyle.success)))

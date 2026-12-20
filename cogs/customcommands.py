@@ -57,8 +57,9 @@ class CustomCommands(commands.Cog):
         policy = self.bot.get_cog('CommandPolicy')
         if policy and ctx.author.id in policy.ignored_users.get(guild_id, set()):
             return True
-        if policy and ({name, resolved} & (policy.disabled_commands.get(guild_id, set()) |
-                                         policy.moderation_custom.get(guild_id, set()))):
+        if policy and {name, resolved} & policy.moderation_custom.get(guild_id, set()):
+            return True
+        if policy and {name, resolved} & policy.disabled_commands.get(guild_id, set()):
             await ctx.send(view=error('That command is disabled in this server.'))
             return True
         response = response.replace('{user}', ctx.author.mention).replace('{server}', ctx.guild.name).replace('{count}', str(ctx.guild.member_count))

@@ -80,6 +80,23 @@ class ConcurrentDatabaseTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await cog.cog_unload()
 
+    async def test_shared_read_snapshot_does_not_poison_later_writes(self):
+        await db.execute('CREATE TABLE shared_snapshot (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)')
+        await db.execute('INSERT INTO shared_snapshot VALUES (1,0),(2,0),(3,0)')
+        cursor = await db.conn.execute('SELECT id,n FROM shared_snapshot ORDER BY id')
+        try:
+            self.assertEqual(await cursor.fetchone(), (1, 0))
+            with closing(sqlite3.connect(db.DB_PATH)) as external:
+                external.execute('UPDATE shared_snapshot SET n=1 WHERE id=2')
+                external.commit()
+            await asyncio.wait_for(db.execute('UPDATE shared_snapshot SET n=n+1 WHERE id=1'), timeout=2)
+        finally:
+            await cursor.close()
+            if db.conn.in_transaction:
+                await db.conn.rollback()
+        await db.execute('UPDATE shared_snapshot SET n=n+1 WHERE id=1')
+        self.assertEqual(await db.fetchone('SELECT n FROM shared_snapshot WHERE id=1'), (2,))
+
     async def test_locked_stats_batch_is_retried_without_losing_counts(self):
         cog = ServerStats(SimpleNamespace())
         await cog.cog_load()
@@ -167,7 +184,7 @@ class ConcurrentDatabaseTests(unittest.IsolatedAsyncioTestCase):
         if task:
             await asyncio.gather(task, return_exceptions=True)
         await db.execute('INSERT INTO temporary_role_exclusions VALUES (1,2,3,0)')
-        await db.conn.execute('PRAGMA busy_timeout=30')
+        await db.conn.runtime.execute('PRAGMA busy_timeout=30')
         try:
             with closing(sqlite3.connect(db.DB_PATH, isolation_level=None)) as blocker:
                 blocker.execute('BEGIN IMMEDIATE')

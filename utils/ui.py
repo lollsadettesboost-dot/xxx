@@ -12,6 +12,12 @@ INVITE_URL = (os.getenv("INVITE_URL") or "https://discord.com")
 VOTE_URL = (os.getenv("VOTE_URL") or "https://top.gg")
 
 
+def warning_moderator(user_id):
+    if isinstance(user_id, int) or (isinstance(user_id, str) and user_id.isdigit()):
+        return f'<@{user_id}>'
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(user_id or 'Unknown'))
+
+
 def sep(visible=True):
     return ui.Separator(visible=visible, spacing=discord.SeparatorSpacing.small)
 

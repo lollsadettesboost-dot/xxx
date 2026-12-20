@@ -10,7 +10,7 @@ from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db, timeparse
 from utils import emojis as E
-from utils.ui import success, error, box
+from utils.ui import success, error, box, warning_moderator
 
 MAX_TIMEOUT = 28 * 86400
 
@@ -272,12 +272,13 @@ class Moderation(commands.Cog):
     @commands.has_permissions(moderate_members=True)
     async def warnings(self, ctx, user: discord.Member):
         """View a member's warnings."""
-        rows = await db.fetchall("SELECT id, mod_id, reason, created FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id",
+        rows = await db.fetchall("SELECT id, mod_id, reason, created FROM warnings WHERE guild_id=? AND user_id=? ORDER BY created,id",
                                  ctx.guild.id, user.id)
         if not rows:
             return await ctx.send(view=error(f"**{user.name}** has no warnings."))
-        body = "\n".join(f"**#{i}** • {r[2]}\n-# by <@{r[1]}> • <t:{r[3]}:R>" for i, r in enumerate(rows[-15:], 1))
-        await ctx.send(view=box(ui.TextDisplay(f"### Warnings for {user.name}\nTotal: **{len(rows)}**\n\n{body}")))
+        body = "\n".join(f"**#{i}** • {r[2]}\n-# by {warning_moderator(r[1])} • <t:{r[3]}:R>" for i, r in enumerate(rows[-15:], 1))
+        await ctx.send(view=box(ui.TextDisplay(f"### Warnings for {user.name}\nTotal: **{len(rows)}**\n\n{body}")),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="clearwarn", aliases=["clearwarns"], extras={"perm": "Moderate Members", "usage": "clearwarn <@user>"})
     @commands.has_permissions(moderate_members=True)
