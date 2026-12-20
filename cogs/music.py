@@ -202,6 +202,8 @@ class Music(commands.Cog):
         self._node_session = None
         self._node_task = None
         self._stay_task = None
+        self._last_voice_task = None
+        self._last_voice_ready = False
         self._stay_returns = {}
         self._stay_locks = {}
 
@@ -210,15 +212,17 @@ class Music(commands.Cog):
         CREATE TABLE IF NOT EXISTS music_settings (guild_id INTEGER PRIMARY KEY, style TEXT DEFAULT 'container', stay INTEGER DEFAULT 0,
             stay_channel INTEGER, fair INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS liked_songs (user_id INTEGER, uri TEXT, title TEXT, author TEXT, PRIMARY KEY (user_id, uri));
+        CREATE TABLE IF NOT EXISTS voice_last_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL);
         """)
         await db.conn.commit()
         for g, style, stay, ch, fair in await db.fetchall("SELECT * FROM music_settings"):
             self.settings[g] = {"style": style, "stay": bool(stay), "stay_channel": ch, "fair": bool(fair)}
         self._node_task = asyncio.create_task(self.connect_node())
         self._stay_task = asyncio.create_task(self.restore_stay_channels())
+        self._last_voice_task = asyncio.create_task(self.restore_last_channels())
 
     async def cog_unload(self):
-        tasks = [task for task in (self._node_task, self._stay_task, *self._stay_returns.values()) if task]
+        tasks = [task for task in (self._node_task, self._stay_task, self._last_voice_task, *self._stay_returns.values()) if task]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -292,6 +296,23 @@ class Music(commands.Cog):
         for guild_id, settings in self.settings.items():
             if settings['stay'] and settings['stay_channel'] and (guild := self.bot.get_guild(guild_id)):
                 self.schedule_stay_return(guild)
+
+    async def restore_last_channels(self):
+        """Rejoin the previous non-24/7 channel once, without starting a player."""
+        await self.bot.wait_until_ready()
+        try:
+            for guild_id, channel_id in await db.fetchall('SELECT guild_id,channel_id FROM voice_last_channels'):
+                if self.st(guild_id)['stay'] or not (guild := self.bot.get_guild(guild_id)):
+                    continue
+                channel = guild.get_channel(channel_id)
+                current = guild.me.voice.channel if guild.me and guild.me.voice else None
+                if self.can_stay_in(guild, channel) and current != channel:
+                    try:
+                        await guild.change_voice_state(channel=channel, self_deaf=True)
+                    except (discord.HTTPException, discord.ClientException, OSError) as exc:
+                        print(f"[voice] Rejoin failed ({type(exc).__name__}).")
+        finally:
+            self._last_voice_ready = True
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -521,6 +542,10 @@ class Music(commands.Cog):
             return
         settings = self.st(member.guild.id)
         if not settings['stay'] or not settings['stay_channel']:
+            if after.channel:
+                await db.execute('INSERT OR REPLACE INTO voice_last_channels VALUES (?,?)', member.guild.id, after.channel.id)
+            elif self._last_voice_ready:
+                await db.execute('DELETE FROM voice_last_channels WHERE guild_id=?', member.guild.id)
             return
         if after.channel and after.channel.id == settings['stay_channel']:
             self.cancel_stay_return(member.guild.id)
