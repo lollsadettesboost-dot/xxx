@@ -1,7 +1,12 @@
+import logging
 import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 import aiosqlite
 
-DB_PATH = "data/hedwig.db"
+DEFAULT_DB_PATH = "data/liability.db"
+DB_PATH = DEFAULT_DB_PATH
 conn: aiosqlite.Connection | None = None
 
 SCHEMA = """
@@ -14,9 +19,31 @@ CREATE TABLE IF NOT EXISTS extraowners (guild_id INTEGER, user_id INTEGER, PRIMA
 """
 
 
+def _other_bot_databases():
+    target = Path(DEFAULT_DB_PATH).resolve()
+    found = []
+    for path in Path("data").glob("*.db"):
+        if path.resolve() == target:
+            continue
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as candidate:
+                tables = {row[0] for row in candidate.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"Cannot inspect existing database {path}: {exc}") from exc
+        if {"guilds", "user_prefixes", "premium"} <= tables:
+            found.append(path)
+    return found
+
+
 async def init():
-    global conn
+    global conn, DB_PATH
     os.makedirs("data", exist_ok=True)
+    existing = _other_bot_databases()
+    if len(existing) > 1 or (existing and Path(DEFAULT_DB_PATH).exists()):
+        raise RuntimeError("Multiple bot databases exist; reconcile them before starting the bot.")
+    DB_PATH = str(existing[0]) if existing else DEFAULT_DB_PATH
+    if existing:
+        logging.warning("Database migration pending: stop every bot instance and run tools/migrate_database.py.")
     conn = await aiosqlite.connect(DB_PATH)
     await conn.executescript(SCHEMA)
     await conn.commit()

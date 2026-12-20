@@ -111,6 +111,17 @@ class Liability(commands.Bot):
             activity=None,
         )
         enable_mobile_presence(self)
+        self._seen_message_ids = {}
+
+    async def on_message(self, message):
+        if message.author.bot:
+            return
+        if message.id in self._seen_message_ids:
+            return
+        self._seen_message_ids[message.id] = None
+        if len(self._seen_message_ids) > 4096:
+            self._seen_message_ids.pop(next(iter(self._seen_message_ids)))
+        await super().on_message(message)
 
     async def setup_hook(self):
         await db.init()

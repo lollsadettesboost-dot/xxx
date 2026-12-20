@@ -718,7 +718,6 @@ class DevPanel(commands.Cog):
         have = {e.name for e in await self.bot.fetch_application_emojis()}
         done, skipped, bad = 0, 0, []
         for name, read in items:
-            name = E.replace_legacy_prefix(name)[:32]
             if name in have:
                 skipped += 1
                 continue

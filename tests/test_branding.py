@@ -1,10 +1,11 @@
 import os
 import sqlite3
 import tempfile
+from pathlib import Path
 from contextlib import closing
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import discord
 
@@ -12,12 +13,13 @@ from cogs.events import welcome_view, small_server_view
 from utils.banners import _names
 from utils.branding import update_identity
 from utils import db
+from tools.migrate_database import migrate
 
 
 class BrandingTests(unittest.IsolatedAsyncioTestCase):
     async def test_updates_bot_username_and_legacy_server_nicknames(self):
-        user = SimpleNamespace(name='Hedwig', edit=AsyncMock())
-        legacy = SimpleNamespace(nick='Hedwig Music', edit=AsyncMock())
+        user = SimpleNamespace(name='Old', edit=AsyncMock())
+        legacy = SimpleNamespace(nick='Old Music', edit=AsyncMock())
         custom = SimpleNamespace(nick='My custom bot', edit=AsyncMock())
         bot = SimpleNamespace(user=user, guilds=[SimpleNamespace(id=1, me=legacy), SimpleNamespace(id=2, me=custom)])
         await update_identity(bot)
@@ -27,9 +29,9 @@ class BrandingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_identity_update_handles_discord_errors_and_long_nicknames(self):
         response = SimpleNamespace(status=403, reason='Forbidden')
-        user = SimpleNamespace(name='Hedwig', edit=AsyncMock(side_effect=discord.HTTPException(response, 'denied')))
-        long_nick = SimpleNamespace(nick='Hedwig' + 'x' * 26, edit=AsyncMock())
-        normal = SimpleNamespace(nick='HEDWIG', edit=AsyncMock())
+        user = SimpleNamespace(name='Old', edit=AsyncMock(side_effect=discord.HTTPException(response, 'denied')))
+        long_nick = SimpleNamespace(nick='Old' + 'x' * 29, edit=AsyncMock())
+        normal = SimpleNamespace(nick='OLD', edit=AsyncMock())
         bot = SimpleNamespace(user=user, guilds=[SimpleNamespace(id=1, me=long_nick), SimpleNamespace(id=2, me=normal)])
         with self.assertLogs('utils.branding', level='WARNING'):
             await update_identity(bot)
@@ -49,11 +51,18 @@ class BrandingTests(unittest.IsolatedAsyncioTestCase):
             try:
                 os.chdir(directory)
                 os.mkdir('data')
-                with closing(sqlite3.connect('data/hedwig.db')) as conn, conn:
-                    conn.execute('CREATE TABLE guilds (guild_id INTEGER PRIMARY KEY, prefix TEXT)')
+                with closing(sqlite3.connect('data/previous.db')) as conn, conn:
+                    conn.executescript(db.SCHEMA)
                     conn.execute("INSERT INTO guilds VALUES (42, '!')")
                 await db.init()
                 self.assertEqual(await db.get_prefix(42), '!')
+                await db.conn.close()
+                db.conn = None
+                migrate(Path('data/previous.db'))
+                self.assertFalse(os.path.exists('data/previous.db'))
+                await db.init()
+                self.assertEqual(await db.get_prefix(42), '!')
+                self.assertEqual(db.DB_PATH, db.DEFAULT_DB_PATH)
             finally:
                 if db.conn:
                     await db.conn.close()
