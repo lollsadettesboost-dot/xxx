@@ -89,7 +89,7 @@ async def finish(i: discord.Interaction, text: str, guild=None):
     await i.channel.send(embed=qembed(text, guild))
 
 
-def confirm_view(ctx, question: str, confirm_label: str, on_confirm, on_cancel_text="Reset cancelled."):
+def confirm_view(ctx, question: str, confirm_label: str, on_confirm, on_cancel_text="Reset cancelled.", *, timeout=60):
     s = Owned(ctx)
 
     async def yes(i):
@@ -103,7 +103,7 @@ def confirm_view(ctx, question: str, confirm_label: str, on_confirm, on_cancel_t
         sep(),
         row(button(confirm_label, s.guard(yes), discord.ButtonStyle.danger),
             button("Cancel", s.guard(no))),
-        timeout=60,
+        timeout=timeout,
     )
 
 

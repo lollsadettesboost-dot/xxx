@@ -57,9 +57,29 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.user.send.assert_awaited_once()
         self.assertFalse(receipt.exists())
 
+    async def test_deferred_confirmation_reports_and_starts_maintenance(self):
+        request = {'kind': 'database', 'backup': 'data/restore-pending/backup.zip', 'user_id': 12}
+        self.interaction.followup = SimpleNamespace(send=AsyncMock())
+        await schedule_maintenance(self.bot, self.interaction, request, deferred=True)
+        await asyncio.sleep(0)
+        self.interaction.followup.send.assert_awaited_once()
+        self.response.send_message.assert_not_awaited()
+        self.bot.close.assert_awaited_once()
+
     async def test_failure_result_reports_partial_server_risk(self):
         request = {'kind': 'server', 'backup': 'a1b2c3d4', 'guild_id': 42, 'user_id': 12}
         with patch('utils.maintenance.subprocess.run', return_value=SimpleNamespace(returncode=1)):
             self.assertFalse(execute_maintenance(request))
         await deliver_results(self.bot)
         self.assertIn('partially restored', self.user.send.await_args.args[0])
+
+    async def test_partial_legacy_result_is_reported_as_partial(self):
+        Path('data/legacy-pending').mkdir()
+        Path('data/legacy-pending/export.json').write_text('{}')
+        request = {'kind': 'legacy', 'backup': 'data/legacy-pending/export.json', 'user_id': 12,
+                   'partial': True, 'overwrite': True}
+        with patch('utils.maintenance.subprocess.run', return_value=SimpleNamespace(returncode=0)):
+            self.assertTrue(execute_maintenance(request))
+        await deliver_results(self.bot)
+        self.assertIn('Partial import', self.user.send.await_args.args[0])
+        self.assertIn('Unsupported', self.user.send.await_args.args[0])

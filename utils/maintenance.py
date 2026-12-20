@@ -33,11 +33,14 @@ def maintenance_command(request):
             raise ValueError('Invalid legacy backup.')
         path = Path(raw).resolve(strict=True)
         if (path.parent != Path('data/legacy-pending').resolve() or not path.is_file() or
-                path.suffix.lower() not in ('.json', '.gz') or type(request.get('partial')) is not bool):
+                path.suffix.lower() not in ('.json', '.gz') or type(request.get('partial')) is not bool or
+                type(request.get('overwrite', False)) is not bool):
             raise ValueError('Only staged legacy exports can be imported from Discord.')
         command = [sys.executable, 'tools/import_legacy.py', str(path), '--apply', '--bot-stopped']
         if request['partial']:
             command.append('--allow-partial')
+        if request.get('overwrite', False):
+            command.append('--overwrite')
         return command
     raise ValueError('Unknown maintenance request.')
 
@@ -56,7 +59,8 @@ def execute_maintenance(request):
     fd, tmp = tempfile.mkstemp(prefix='.maintenance-result-', dir=directory)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as output:
-            json.dump({'user_id': request['user_id'], 'kind': request['kind'], 'succeeded': succeeded}, output)
+            json.dump({'user_id': request['user_id'], 'kind': request['kind'], 'succeeded': succeeded,
+                       'partial': request['kind'] == 'legacy' and request.get('partial', False)}, output)
             output.flush()
             os.fsync(output.fileno())
         os.replace(tmp, path)
@@ -66,19 +70,23 @@ def execute_maintenance(request):
     return succeeded
 
 
-async def schedule_maintenance(bot, interaction, request):
+async def schedule_maintenance(bot, interaction, request, *, deferred=False):
     """Accept a confirmed owner request once, then close the bot for maintenance."""
+    async def reply(message):
+        if deferred:
+            return await interaction.followup.send(message, ephemeral=True)
+        return await interaction.response.send_message(message, ephemeral=True)
     if not await bot.is_owner(interaction.user):
-        return await interaction.response.send_message('Only the bot owner can schedule maintenance.', ephemeral=True)
+        return await reply('Only the bot owner can schedule maintenance.')
     if getattr(bot, 'maintenance_request', None):
-        return await interaction.response.send_message('Maintenance is already scheduled.', ephemeral=True)
+        return await reply('Maintenance is already scheduled.')
     try:
         maintenance_command(request)
     except (ValueError, OSError):
-        return await interaction.response.send_message('The staged backup is no longer available.', ephemeral=True)
+        return await reply('The staged backup is no longer available.')
     bot.maintenance_request = request
     try:
-        await interaction.response.send_message('The bot will restart for maintenance. The result will be sent to you by DM.', ephemeral=True)
+        await reply('The bot will restart for maintenance. The result will be sent to you by DM.')
     except BaseException:
         bot.maintenance_request = None
         raise
@@ -97,7 +105,10 @@ async def deliver_results(bot):
             if not await bot.is_owner(user):
                 continue
             action = 'Import' if info['kind'] == 'legacy' else 'Restore'
-            text = (f'{action} completed. A safety backup was saved.' if info['succeeded'] else
+            complete = ('Partial import completed. Unsupported categories remain in the original export. A safety backup was saved.'
+                        if info['kind'] == 'legacy' and info.get('partial') else
+                        f'{action} completed. A safety backup was saved.')
+            text = (complete if info['succeeded'] else
                     f'{action} failed or was blocked. Check the bot logs; another bot instance may still be running.' +
                     (' The server may be partially restored.' if info['kind'] == 'server' else ''))
             await user.send(text, allowed_mentions=discord.AllowedMentions.none())
