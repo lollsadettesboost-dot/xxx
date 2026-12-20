@@ -78,12 +78,38 @@ def apply_source(path, rows):
         if key == 'guild_configs' and isinstance(decoded, dict) and 'ketoConfig' in decoded:
             revision = hashlib.sha256(('keto-v1\0' + digest).encode('utf-8')).hexdigest()
             prepared['guild_configs.ketoConfig.v1'] = (revision, decoded['ketoConfig'])
+        if key == 'guild_configs' and isinstance(decoded, dict) and 'antiMinorsConfig' in decoded:
+            revision = hashlib.sha256(('age-v1\0' + digest).encode('utf-8')).hexdigest()
+            prepared['guild_configs.antiMinorsConfig.v1'] = (revision, decoded['antiMinorsConfig'])
+        if key == 'guild_configs' and isinstance(decoded, dict) and isinstance(decoded.get('_generalCfg'), dict):
+            general, tickets = decoded['_generalCfg'], decoded.get('ticketConfig', {})
+            if isinstance(tickets, dict):
+                panels = {}
+                for guild, entry in general.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    ticket_cfg = tickets.get(guild, {})
+                    if not isinstance(ticket_cfg, dict):
+                        ticket_cfg = {'modRoleId': 'invalid'}
+                    if not entry.get('ticketPanels') and not any(name in entry for name in ('ticketCounter', 'noResponseMinutes', 'inactivityMinutes')):
+                        continue
+                    panels[guild] = {'ticketPanels': entry.get('ticketPanels', []), 'modRoleId': ticket_cfg.get('modRoleId'),
+                                     'noResponseMinutes': entry.get('noResponseMinutes', ticket_cfg.get('noResponseMinutes', 15)),
+                                     'inactivityMinutes': entry.get('inactivityMinutes', ticket_cfg.get('inactivityMinutes', 120)),
+                                     'ticketCounter': entry.get('ticketCounter', 0), 'logChannelId': ticket_cfg.get('logChannelId'),
+                                     'categoryId': ticket_cfg.get('categoryId')}
+                revision = hashlib.sha256(('ticket-panels-v1\0' + digest).encode('utf-8')).hexdigest()
+                prepared['guild_configs.ticketPanels.v1'] = (revision, panels)
 
     def plan_key(key, value):
         if key == 'guild_configs.ketoConfig.v1':
             return build_plan({'guild_configs': {'ketoConfig': value}})
+        if key == 'guild_configs.antiMinorsConfig.v1':
+            return build_plan({'guild_configs': {'antiMinorsConfig': value}})
+        if key == 'guild_configs.ticketPanels.v1':
+            return build_plan({'legacy_ticket_panels': value})
         if key == 'guild_configs' and isinstance(value, dict):
-            value = {name: entry for name, entry in value.items() if name != 'ketoConfig'}
+            value = {name: entry for name, entry in value.items() if name not in ('ketoConfig', 'antiMinorsConfig')}
         return build_plan({key: value}, overwrite=True)
 
     uri = path.resolve().as_uri() + '?mode=rw'
@@ -166,6 +192,11 @@ async def refresh_caches(bot):
             cog.configs[guild] = {'enabled': bool(enabled), 'delete': bool(delete), 'restricted': bool(restricted), 'channels': set()}
         for guild, channel in await db.fetchall('SELECT guild_id,channel_id FROM keto_channels'):
             cog.get_config(guild)['channels'].add(channel)
+    if cog := bot.get_cog('AgeModeration'):
+        cog.channels = set(await db.fetchall('SELECT guild_id,channel_id FROM age_channels'))
+        cog.configs = {g: (channel, role) for g, channel, role in await db.fetchall('SELECT guild_id,log_channel_id,role_id FROM age_config')}
+    if cog := bot.get_cog('ChannelRules'):
+        cog.required_media = {(guild, channel) for channel, guild in await db.fetchall('SELECT channel_id,guild_id FROM required_media_channels')}
     if cog := bot.get_cog('SourceFilter'):
         from cogs.sourcefilter import default_config
         cog.configs = {guild: {**default_config(), **json.loads(value)}

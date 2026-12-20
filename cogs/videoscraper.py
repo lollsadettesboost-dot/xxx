@@ -311,9 +311,12 @@ class VideoScraper(commands.Cog):
                                 children.append(ui.TextDisplay(title[:1000]))
                             if description:
                                 children.append(ui.TextDisplay(description[:2000]))
+                            children.append(ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
                             children.append(ui.MediaGallery(discord.MediaGalleryItem(media=f'attachment://{filename}')))
-                            if footer:
-                                children.append(ui.TextDisplay('-# ' + footer[:500]))
+                            clean_footer = re.sub(r'^(?:-#\s*)+', '', footer.strip()).strip()
+                            if clean_footer:
+                                children.append(ui.Separator(visible=False, spacing=discord.SeparatorSpacing.small))
+                                children.append(ui.TextDisplay('-# ' + clean_footer[:500]))
                             view = ui.LayoutView(timeout=None)
                             view.add_item(ui.Container(*children, accent_colour=colour))
                             file = discord.File(io.BytesIO(data), filename=filename)

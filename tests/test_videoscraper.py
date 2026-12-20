@@ -73,6 +73,23 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.target.send.await_args.kwargs['allowed_mentions'].everyone)
         self.assertIn('attachment://liability.mp4', str(self.target.send.await_args.kwargs['view'].to_components()))
 
+    async def test_video_layout_matches_source_with_clean_footer(self):
+        for field, value in [('title', '[SENSUAL](https://example.com) just posted'),
+                             ('footer', '-# -# v3.8 | Made by pinkcorset')]:
+            await self.cog.set_field(1, field, value)
+        with patch('cogs.videoscraper.fetch_public', AsyncMock(return_value=b'synthetic')):
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (1, 0))
+        container = self.target.send.await_args.kwargs['view'].to_components()[0]
+        parts = container['components']
+        self.assertEqual([part['type'] for part in parts], [10, 14, 12, 14, 10])
+        self.assertEqual(parts[0]['content'], '[SENSUAL](https://example.com) just posted')
+        self.assertTrue(parts[1]['divider'])
+        self.assertEqual(parts[1]['spacing'], 1)
+        self.assertEqual(parts[2]['items'][0]['media']['url'], 'attachment://liability.mp4')
+        self.assertFalse(parts[3]['divider'])
+        self.assertEqual(parts[3]['spacing'], 1)
+        self.assertEqual(parts[4]['content'], '-# v3.8 | Made by pinkcorset')
+
     async def test_access_revocation_prevents_reposting(self):
         self.allowed = False
         with patch('cogs.videoscraper.fetch_public', AsyncMock()) as fetch:
