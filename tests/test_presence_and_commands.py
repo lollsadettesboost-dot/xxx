@@ -66,7 +66,7 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {'TOKEN': 'dummy'}, clear=False):
             import main
             self.assertNotIn('applications.commands', main.default_invite_url('MTIz.invalid.token'))
-            bot = main.Hedwig()
+            bot = main.Liability()
             @discord.app_commands.command(name='temporary', description='A registered slash command')
             async def temporary(interaction: discord.Interaction):
                 pass
@@ -77,7 +77,7 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
                 await bot.setup_hook()
             bot.tree.sync.assert_awaited_once()
             self.assertEqual(bot.tree.get_commands(), [])
-            fake = SimpleNamespace(user=SimpleNamespace(id=42), guilds=[], change_presence=AsyncMock())
-            await main.Hedwig.on_ready(fake)
+            fake = SimpleNamespace(user=SimpleNamespace(id=42, name='liability'), guilds=[], change_presence=AsyncMock())
+            await main.Liability.on_ready(fake)
             fake.change_presence.assert_awaited_once_with(status=discord.Status.online, activity=None)
             await bot.close()

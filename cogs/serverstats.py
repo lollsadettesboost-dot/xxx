@@ -1,4 +1,4 @@
-"""`stats` - server activity dashboard (image card, 4 tabs + period select), original Hedwig jaisa."""
+"""`stats` - server activity dashboard (image card, 4 tabs + period select)."""
 import time
 import asyncio
 import datetime

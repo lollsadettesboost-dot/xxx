@@ -1,4 +1,4 @@
-# Hedwig — Phase 1
+# Liability — Phase 1
 
 ## Deploy su Railway (basta la variabile TOKEN)
 1. Carica il contenuto di questa cartella su un repo GitHub (`main.py` deve stare nella radice del repo).
@@ -42,8 +42,8 @@ Da sapere:
 
 ## Phase 11: stats + about + welcome/leave DM (videos ke hisaab se)
 - `stats` ab server dashboard hai (image card): 4 tab (Messages / Overview / Activity / Membership) + period select (1D, 7D, 1M, 3M). Data `cogs/serverstats.py` khud track karta hai (messages, joins/leaves, voice) - bot add hone ke baad se count shuru hota hai. Card `utils/statscard.py` banata hai.
-- `about`: HEDWIG banner, Latency/Uptime/Users/Servers, select se About / Instances / Credits pages, Invite Me + Support buttons. Credits mein Developer = `DEVELOPER_ID` (.env, default tumhari ID).
-- Welcome aur "30 members" wale DM ab HEDWIG banner image ke saath (`assets/banners/hedwig.png`).
+- `about`: LIABILITY banner, Latency/Uptime/Users/Servers, select se About / Instances / Credits pages, Invite Me + Support buttons. Credits mein Developer = `DEVELOPER_ID` (.env, default tumhari ID).
+- Welcome aur "30 members" wale DM ab LIABILITY banner image ke saath (`assets/banners/liability.png`).
 
 ## Phase 10: Banner titles + naye setup panels
 - `assets/banners/` mein 7 banner images: selfrole, ticket, staff, automod, leveling, greet, farewell (spaced text ki jagah). Naya banner = `assets/banners/<name>.png` rakho aur panel mein `banner("<name>")` lagao.
@@ -113,7 +113,7 @@ kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, c
 
 ## Phase 1 mein kya hai
 - Prefix `,` + mention, `prefix`, `prefix set`, `setprefix`
-- Mention reply embed ("hedwig here!")
+- Mention reply embed ("liability here!")
 - Server join par welcome message (bot add karne wale ko DM)
 - Help panel (Components V2) — saari 23 categories dropdown mein, `help <command>` detail embed
 - Security: antinuke (enable/disable/config/status/reset), whitelist, extraowner + live protection

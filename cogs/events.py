@@ -14,9 +14,9 @@ MIN_MEMBERS = int(os.getenv("MIN_GUILD_MEMBERS") or "30")  # 0 = check band
 def welcome_view(bot, guild) -> ui.LayoutView:
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
-        banner("hedwig"),
+        banner("liability"),
         ui.TextDisplay(f"> **Thanks** for adding **{bot.user.name}** to **{guild.name}**\n"
-                       f"> You can use `/help` or `{DEFAULT_PREFIX}help` to explore everything I can do!!"),
+                       f"> You can use `{DEFAULT_PREFIX}help` to explore everything I can do!!"),
         sep(),
         ui.TextDisplay(f"-# You can report any issues at my **[Support Server]({SUPPORT_URL})**."),
         sep(),
@@ -28,7 +28,7 @@ def welcome_view(bot, guild) -> ui.LayoutView:
 def small_server_view(bot) -> ui.LayoutView:
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
-        banner("hedwig"),
+        banner("liability"),
         ui.TextDisplay(f"> **{bot.user.name} needs more than {MIN_MEMBERS} members to stay in a server.**\n"
                        f"> Please invite me again once the server has at least {MIN_MEMBERS + 1} members."),
         sep(),
