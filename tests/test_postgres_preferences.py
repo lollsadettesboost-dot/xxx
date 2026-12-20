@@ -14,7 +14,7 @@ import cogs
 from discord.ext import commands
 
 import test_postgres_restore as pg_fixture
-from utils import db, postgres_preferences
+from utils import db, postgres_preferences, postgres_restore
 
 
 def source_map(entries):
@@ -43,6 +43,7 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await db.init()
         await self.load_bot()
         async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('DROP TABLE IF EXISTS liability_db_read_kv')
             await conn.execute('DROP TABLE IF EXISTS bot_kv')
             await conn.execute('CREATE TABLE bot_kv ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW())')
 
@@ -200,6 +201,17 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.synchronize()
         self.assertEqual(await db.fetchone('SELECT response FROM custom_responses WHERE guild_id=?', 100), ('original',))
         self.assertNotIn('secret', ' '.join(logs.output))
+
+    async def test_separate_postgres_table_populates_caches_on_startup(self):
+        async with await psycopg.AsyncConnection.connect(self.url) as conn:
+            await conn.execute('ALTER TABLE bot_kv DROP COLUMN updated_at')
+        data = {'music_247': json.dumps(source_map([['100', '205']])),
+                'guild_configs': json.dumps({'customCommands': source_map([['100-hi', 'hello']])})}
+        result = await postgres_restore.restore(self.url, data, AsyncMock())
+        self.assertTrue(result.separate)
+        await self.synchronize()
+        self.assertEqual(self.bot.get_cog('CustomCommands').responses[100, 'hi'], 'hello')
+        self.assertEqual(self.bot.get_cog('Music').settings[100]['stay_channel'], 205)
 
 
 if __name__ == '__main__':

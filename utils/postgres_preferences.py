@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import closing
 
 import psycopg
+from psycopg import sql
 
 from tools.import_legacy import MAX_EXPORT, build_plan, object_hook, preview, safety_backup
 from utils import db, postgres_restore
@@ -32,8 +33,9 @@ async def fetch_source(url):
         async with connection.transaction():
             await connection.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
             rows, size, other = {}, 0, Counter()
+            table = await postgres_restore.source_table(connection)
             async with connection.cursor(name='liability_preference_read') as cursor:
-                await cursor.execute('SELECT "key", "value", updated_at FROM bot_kv')
+                await cursor.execute(sql.SQL('SELECT "key", "value", updated_at FROM {}').format(sql.Identifier(table)))
                 async for key, value, updated in cursor:
                     if not isinstance(key, str) or not isinstance(value, str):
                         raise ValueError('Invalid source record.')
