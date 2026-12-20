@@ -12,6 +12,7 @@ import re
 import sqlite3
 import sys
 import time
+import traceback
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -20,10 +21,45 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from utils import db
 from utils.dbrestore import current_database
+from utils.import_errors import IMPORT_FAILURE_CODES
 
 MAX_EXPORT = 64 * 1024 * 1024
 MAX_ID = 2**63 - 1
 NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,99}$')
+
+
+class LegacySchemaError(ValueError):
+    """The current database cannot execute the planned import."""
+
+
+def failure_reason(phase, exc):
+    if phase == 'lock' and isinstance(exc, BlockingIOError):
+        return 'database_busy'
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, 'sqlite_errorcode', 0) & 0xff
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return 'database_busy'
+    if phase == 'input':
+        if isinstance(exc, OSError) and not isinstance(exc, gzip.BadGzipFile):
+            return 'export_unavailable'
+        if isinstance(exc, (ValueError, TypeError, OverflowError, EOFError, RecursionError, gzip.BadGzipFile)):
+            return 'invalid_export'
+    if phase == 'unsupported' and isinstance(exc, ValueError):
+        return 'unsupported'
+    if phase == 'lock' and isinstance(exc, OSError):
+        return 'database_unavailable'
+    if phase == 'database' and isinstance(exc, (ValueError, OSError, sqlite3.Error, RuntimeError)):
+        return 'database_unavailable'
+    if phase == 'preview':
+        if isinstance(exc, LegacySchemaError):
+            return 'database_schema'
+        if isinstance(exc, (OSError, sqlite3.Error)):
+            return 'database_unavailable'
+    if phase == 'backup' and isinstance(exc, (OSError, sqlite3.Error, ValueError)):
+        return 'safety_backup'
+    if phase == 'write' and isinstance(exc, (OSError, sqlite3.Error)):
+        return 'write_failed'
+    return 'internal'
 
 
 def object_hook(value):
@@ -259,7 +295,18 @@ def preview(connection, plan):
     required = {(statement.split(' INTO ', 1)[1] if ' INTO ' in statement else statement.split(' FROM ', 1)[1]).split(' ', 1)[0].split('(', 1)[0] for _, statement, _ in plan}
     missing = sorted(required - tables)
     if missing:
-        raise ValueError('Current database is missing tables; start the bot once before importing: ' + ', '.join(missing))
+        raise LegacySchemaError('Current database is missing tables; start the bot once before importing: ' + ', '.join(missing))
+    seen = set()
+    for _, statement, values in plan:
+        if statement in seen:
+            continue
+        try:
+            connection.execute('EXPLAIN ' + statement, values).fetchone()
+        except sqlite3.Error as exc:
+            if isinstance(exc, sqlite3.OperationalError) and getattr(exc, 'sqlite_errorcode', 0) & 0xff == sqlite3.SQLITE_ERROR:
+                raise LegacySchemaError('The current database schema is incompatible with this import.') from exc
+            raise
+        seen.add(statement)
     return Counter(category for category, _, _ in plan)
 
 
@@ -298,34 +345,48 @@ def main():
     parser.add_argument('--bot-stopped', action='store_true', help='confirm every bot instance is stopped')
     parser.add_argument('--allow-partial', action='store_true', help='accept the reported unsupported categories')
     parser.add_argument('--overwrite', action='store_true', help='replace matching supported records')
+    parser.add_argument('--diagnostic-exit-codes', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     lock = None
+    phase = 'input'
     try:
         data = read_export(args.export)
         plan, unsupported = build_plan(data, overwrite=args.overwrite)
         if args.apply:
+            phase = 'preflight'
             if not args.bot_stopped:
                 raise ValueError('Stop every bot instance and pass --bot-stopped.')
+            phase = 'unsupported'
             if unsupported and not args.allow_partial:
                 raise ValueError('Unsupported categories found; inspect the preview before allowing a partial import.')
+            phase = 'lock'
             lock = db.acquire_use_lock(exclusive=True)
+        phase = 'database'
         target = current_database()
         uri = target.resolve().as_uri() + ('?mode=rw' if args.apply else '?mode=ro')
         with closing(sqlite3.connect(uri, uri=True)) as connection:
+            phase = 'preview'
             counts = preview(connection, plan)
             print('Supported planned records:', dict(counts))
             print('Unsupported categories:', dict(unsupported))
             if args.apply:
+                phase = 'backup'
                 safety = safety_backup(connection)
                 inserted = Counter()
+                phase = 'write'
                 with connection:
                     for category, statement, values in plan:
                         inserted[category] += connection.execute(statement, values).rowcount
                 print('Imported records:', dict(inserted))
                 print('Safety backup:', safety)
         return 0
-    except (ValueError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
+    except Exception as exc:
         print('Legacy import blocked:', exc, file=sys.stderr)
+        reason = failure_reason(phase, exc)
+        if reason == 'internal':
+            traceback.print_exc()
+        if args.diagnostic_exit_codes:
+            return IMPORT_FAILURE_CODES[reason]
         return 1
     finally:
         if lock is not None:
