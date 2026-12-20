@@ -24,6 +24,7 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
         if db.conn:
             await db.conn.close()
             db.conn = None
+        db.release_use_lock()
         db.DB_PATH = db.DEFAULT_DB_PATH
         os.chdir(self.previous_cwd)
         self.directory.cleanup()
@@ -40,6 +41,21 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
         await db.init()
         self.assertEqual(await db.get_prefix(42), '!')
         self.assertEqual(db.DB_PATH, db.DEFAULT_DB_PATH)
+
+    async def test_offline_maintenance_and_bot_use_are_mutually_exclusive(self):
+        await db.init()
+        with self.assertRaises(BlockingIOError):
+            db.acquire_use_lock(exclusive=True)
+        await db.conn.close()
+        db.conn = None
+        db.release_use_lock()
+        exclusive = db.acquire_use_lock(exclusive=True)
+        try:
+            with self.assertRaises(BlockingIOError):
+                await db.init()
+        finally:
+            os.close(exclusive)
+        await db.init()
 
     async def test_two_bot_databases_block_startup(self):
         self.make_database('data/previous.db', '!')

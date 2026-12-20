@@ -91,6 +91,33 @@ class Leveling(commands.Cog):
             raise commands.NoPrivateMessage()
         return True
 
+    @commands.command(name='setlevel')
+    @commands.has_guild_permissions(administrator=True)
+    async def setlevel(self, ctx, user: discord.Member, level: int):
+        """Set a member's level and reset progress within it."""
+        if not 0 <= level <= 10000:
+            return await ctx.send(view=error('Choose a level between 0 and 10000.'))
+        total = 5 * level * (level - 1) * (2 * level - 1) // 6 + 25 * level * (level - 1) + 100 * level
+        await db.execute('INSERT INTO levels (guild_id, user_id, level, xp, total) VALUES (?, ?, ?, 0, ?) '
+                         'ON CONFLICT(guild_id, user_id) DO UPDATE SET level=excluded.level, xp=0, total=excluded.total',
+                         ctx.guild.id, user.id, level, total)
+        await ctx.send(view=success(f'Level set to **{level}**.'))
+
+    @commands.command(name='resetxp')
+    @commands.has_guild_permissions(administrator=True)
+    async def resetxp(self, ctx, user: discord.Member):
+        """Reset a member's level and XP in this server."""
+        await db.execute('DELETE FROM levels WHERE guild_id=? AND user_id=?', ctx.guild.id, user.id)
+        await ctx.send(view=success('Member XP reset.'))
+
+    @commands.command(name='xplb')
+    async def xplb(self, ctx):
+        """Show the level leaderboard."""
+        tracking = self.bot.get_cog('Tracking')
+        if not tracking:
+            return await ctx.send(view=error('Leaderboard tools are unavailable.'))
+        await tracking.lb_lvl.callback(tracking, ctx)
+
     async def _cfg(self, gid):
         if gid not in self.cache:
             self.cache[gid] = await cfg(gid)
@@ -141,13 +168,13 @@ class Leveling(commands.Cog):
         self.cache.pop(ctx.guild.id, None)
         await ctx.send(view=success(f"Leveling has been **{'enabled' if on else 'disabled'}**."))
 
-    @leveling.command(name="enable", extras={"perm": "Manage Server"})
+    @leveling.command(name="enable", aliases=['on'], extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def lv_enable(self, ctx):
         """Enable leveling."""
         await self._toggle(ctx, True)
 
-    @leveling.command(name="disable", extras={"perm": "Manage Server"})
+    @leveling.command(name="disable", aliases=['off'], extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def lv_disable(self, ctx):
         """Disable leveling."""

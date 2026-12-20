@@ -13,6 +13,7 @@ from discord import ui
 from discord.ext import commands
 from cogs.help import show_usage
 from utils import db, timeparse
+from utils.music_presets import MUSIC_EQ
 from utils import emojis as E
 from utils.ui import sep, error, success, ACCENT, WHITE
 from utils.components import panel, TextModal
@@ -20,6 +21,28 @@ from utils.components import panel, TextModal
 LAVALINK_URI = os.getenv("LAVALINK_URI", "http://localhost:2333")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "youshallnotpass")
 STYLES = ["container", "embed", "minimal"]
+MUSIC_SOURCES = {"yt": "ytsearch", "youtube": "ytsearch", "sp": "spsearch", "spotify": "spsearch",
+                 "sc": "scsearch", "soundcloud": "scsearch", "am": "amsearch", "apple": "amsearch",
+                 "dz": "dzsearch", "deezer": "dzsearch", "js": "jssearch", "jiosaavn": "jssearch"}
+
+
+def parse_music_query(text):
+    words, source, position = [], None, None
+    parts = text.split()
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        if part in ("--src", "--source", "--pos", "--position") and index + 1 < len(parts):
+            index += 1
+            value = parts[index]
+            if part in ("--src", "--source"):
+                source = MUSIC_SOURCES.get(value.lower())
+            elif value.isdigit() and int(value) > 0:
+                position = int(value)
+        else:
+            words.append(part)
+        index += 1
+    return " ".join(words), source, position
 
 
 def dur(ms):
@@ -253,7 +276,7 @@ class Music(commands.Cog):
                 return player.queue.put_at(idx, track)
         player.queue.put(track)
 
-    async def add_to_queue(self, player, query, user, source=None):
+    async def add_to_queue(self, player, query, user, source=None, position=None):
         """Search + queue mein daalo. Returns (text, ok)."""
         try:
             results = await wavelink.Playable.search(query, source=source) if source else await wavelink.Playable.search(query)
@@ -265,11 +288,20 @@ class Music(commands.Cog):
         if isinstance(results, wavelink.Playlist):
             for t in results.tracks:
                 t.extras = {"requester": user.id}
-            added = player.queue.put(results.tracks)
+            if position is None:
+                added = player.queue.put(results.tracks)
+            else:
+                index = min(position - 1, len(player.queue))
+                for track in reversed(results.tracks):
+                    player.queue.put_at(index, track)
+                added = len(results.tracks)
             return f"{user.mention}: Added `{added}` tracks from `{results.name}` to the queue", True
         t = results[0]
         t.extras = {"requester": user.id}
-        if self.st(player.guild.id)["fair"]:
+        if position is not None:
+            pos = min(position - 1, len(player.queue))
+            player.queue.put_at(pos, t)
+        elif self.st(player.guild.id)["fair"]:
             self.fair_insert(player, t)
             pos = list(player.queue).index(t) if t in list(player.queue) else pos
         else:
@@ -283,11 +315,11 @@ class Music(commands.Cog):
         if not player.playing and not player.queue.is_empty:
             await player.play(player.queue.get(), volume=getattr(player, "vol", 80))
 
-    async def enqueue(self, ctx, player, query, source=None):
+    async def enqueue(self, ctx, player, query, source=None, position=None):
         # original jaisa: pehle "searching for ..." message, phir wahi edit hota hai
         shown = query[:60].replace("`", "")
         msg = await ctx.send(view=plain(f"{E.LOADING} searching for `{shown}`..."))
-        text, ok = await self.add_to_queue(player, query, ctx.author, source)
+        text, ok = await self.add_to_queue(player, query, ctx.author, source, position)
         try:
             await msg.edit(view=plain(text) if ok else error(text), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
@@ -645,14 +677,44 @@ class Music(commands.Cog):
     @commands.command(name="play", aliases=["p"], extras={"perm": "None", "usage": "play <song|url>"})
     async def play(self, ctx, *, query: str):
         """Play a song or playlist (YouTube, Spotify, SoundCloud and more)."""
+        query, source, position = parse_music_query(query)
+        if not query:
+            return await show_usage(ctx)
         if p := await self.get_player(ctx):
-            await self.enqueue(ctx, p, query)
+            await self.enqueue(ctx, p, query, source, position)
+
+    @commands.command(name="playnow", aliases=["pn"], extras={"perm": "None", "usage": "playnow <song|url>"})
+    async def playnow(self, ctx, *, query: str):
+        """Play a song or playlist ahead of the existing queue."""
+        query, source, _ = parse_music_query(query)
+        if not query:
+            return await show_usage(ctx)
+        p = await self.get_player(ctx)
+        if not p:
+            return
+        try:
+            result = await wavelink.Playable.search(query, source=source) if source else await wavelink.Playable.search(query)
+        except Exception:
+            result = None
+        if not result:
+            return await ctx.send(view=error("No results found."))
+        tracks = list(result.tracks) if isinstance(result, wavelink.Playlist) else [result[0]]
+        if not tracks:
+            return await ctx.send(view=error("No results found."))
+        for track in reversed(tracks):
+            track.extras = {"requester": ctx.author.id}
+            p.queue.put_at(0, track)
+        if p.playing or p.paused:
+            await p.skip(force=True)
+        else:
+            await self.kick(p)
+        await ctx.send(view=success(f"Playing **{len(tracks)}** track{'s' if len(tracks) != 1 else ''} next."))
 
     @commands.command(name="spotify", aliases=["sp"], extras={"perm": "None", "usage": "spotify <song>"})
     async def spotify(self, ctx, *, query: str):
         """Search and play from Spotify (needs LavaSrc on Lavalink)."""
         if p := await self.get_player(ctx):
-            await self.enqueue(ctx, p, query if query.startswith("http") else f"spsearch:{query}", source=None)
+            await self.enqueue(ctx, p, query, source="spsearch")
 
     async def music_search(self, ctx, query: str):
         """Search and pick a song from results."""
@@ -670,7 +732,7 @@ class Music(commands.Cog):
         n = await self.queue_similar(p, ctx.author)
         await ctx.send(view=success(f"Added **{n}** similar songs to the queue.") if n else error("Couldn't find similar songs."))
 
-    @commands.command(name="nowplaying", aliases=["np"], extras={"perm": "None"})
+    @commands.command(name="nowplaying", aliases=["np", "current", "playing"], extras={"perm": "None"})
     async def nowplaying(self, ctx):
         """Show the current song."""
         p: wavelink.Player = ctx.voice_client
@@ -691,6 +753,20 @@ class Music(commands.Cog):
         body = "\n".join(tline(t, n) for n, t in enumerate(items[(page - 1) * 10: page * 10], (page - 1) * 10 + 1)) or "Nothing up next."
         total = sum(t.length or 0 for t in items)
         await ctx.send(view=panel(ui.TextDisplay(f"### Queue — {len(items)} tracks • `{dur(total)}`\n**Now:** {tline(p.current) if p.current else 'Nothing'}\n\n{body}\n-# Page {page}/{pages}"), timeout=None))
+
+    @commands.command(name='recent')
+    async def recent(self, ctx):
+        """Show recently played tracks."""
+        player = ctx.voice_client
+        if not player:
+            return await ctx.send(view=error('Nothing is playing.'))
+        items = list(player.queue.history)
+        if items and player.current and items[-1] is player.current:
+            items.pop()
+        if not items:
+            return await ctx.send(view=error('No play history yet.'))
+        body = '\n'.join(tline(track, index) for index, track in enumerate(reversed(items[-10:]), 1))
+        await ctx.send(view=panel(ui.TextDisplay(f'### Recently Played\n{body}'), timeout=None))
 
     @commands.command(name="skip", aliases=["s", "next"], extras={"perm": "None"})
     async def skip(self, ctx):
@@ -770,6 +846,70 @@ class Music(commands.Cog):
             await p.seek(secs * 1000)
             await ctx.send(view=success(f"Seeked to **{dur(secs * 1000)}**."))
 
+    async def seek_relative(self, ctx, seconds, direction):
+        if seconds < 1:
+            return await ctx.send(view=error("Choose a positive number of seconds."))
+        p = await self.get_player(ctx, connect=False)
+        if not p:
+            return
+        if not p.current or not p.current.is_seekable:
+            return await ctx.send(view=error("This track can't be seeked."))
+        position = max(0, p.position + direction * seconds * 1000)
+        if p.current.length:
+            position = min(position, p.current.length)
+        await p.seek(position)
+        await ctx.send(view=success(f"Seeked to **{dur(position)}**."))
+
+    @commands.command(name="forward", aliases=["ff"], extras={"usage": "forward [seconds]"})
+    async def forward(self, ctx, seconds: int = 10):
+        """Move forward in the current track."""
+        await self.seek_relative(ctx, seconds, 1)
+
+    @commands.command(name="rewind", aliases=["rw"], extras={"usage": "rewind [seconds]"})
+    async def rewind(self, ctx, seconds: int = 10):
+        """Move backward in the current track."""
+        await self.seek_relative(ctx, seconds, -1)
+
+    @commands.command(name="replay")
+    async def replay(self, ctx):
+        """Restart the current track."""
+        p = await self.get_player(ctx, connect=False)
+        if not p:
+            return
+        if not p.current or not p.current.is_seekable:
+            return await ctx.send(view=error("This track can't be seeked."))
+        await p.seek(0)
+        await ctx.send(view=success("Restarted the track."))
+
+    @commands.command(name="preset", aliases=["filters"], extras={"usage": "preset <name|8d|clear>"})
+    async def preset(self, ctx, name: str = None):
+        """Apply an equalizer preset or the 8D rotation effect."""
+        p = await self.get_player(ctx, connect=False)
+        if not p:
+            return
+        name = (name or "").lower()
+        if not name:
+            return await ctx.send(view=plain("Presets: " + ", ".join(MUSIC_EQ) + ", 8d, clear"))
+        if name in ("clear", "off", "reset", "none"):
+            await p.set_filters(wavelink.Filters())
+            return await ctx.send(view=success("Audio filters cleared."))
+        filters = p.filters
+        if name == "8d":
+            enabled = not filters.rotation.payload.get("rotationHz")
+            if enabled:
+                filters.rotation.set(rotation_hz=0.2)
+            else:
+                filters.rotation.reset()
+            await p.set_filters(filters)
+            return await ctx.send(view=success(f"8D effect **{'enabled' if enabled else 'disabled'}**."))
+        if name not in MUSIC_EQ:
+            return await ctx.send(view=error("Unknown preset."))
+        # Lavalink's supported equalizer range is -0.25 to 1.0.
+        bands = [{"band": index, "gain": max(-.25, min(1.0, gain))} for index, gain in enumerate(MUSIC_EQ[name])]
+        filters.equalizer.set(bands=bands)
+        await p.set_filters(filters)
+        await ctx.send(view=success(f"Applied **{name}** preset."))
+
     @commands.command(name="loop", aliases=["repeat"], extras={"perm": "None", "usage": "loop [track|queue|off]"})
     async def loop(self, ctx, mode: str = None):
         """Loop the track or the queue."""
@@ -787,7 +927,7 @@ class Music(commands.Cog):
             p.queue.shuffle()
             await ctx.send(view=success("Shuffled the queue."))
 
-    @commands.command(name="move", extras={"perm": "None", "usage": "move <from> <to>"})
+    @commands.command(name="move", aliases=["movetrack", "mt"], extras={"perm": "None", "usage": "move <from> <to>"})
     async def move(self, ctx, frm: int, to: int):
         """Move a song in the queue."""
         if p := await self.get_player(ctx, connect=False):
@@ -809,7 +949,7 @@ class Music(commands.Cog):
             p.queue.delete(position - 1)
             await ctx.send(view=success(f"Removed **{t.title}**."))
 
-    @commands.command(name="clear", aliases=["clearqueue"], extras={"perm": "None"})
+    @commands.command(name="clear", aliases=["clearqueue", "cq"], extras={"perm": "None"})
     async def clear(self, ctx):
         """Clear the queue."""
         if p := await self.get_player(ctx, connect=False):
@@ -890,11 +1030,13 @@ class Music(commands.Cog):
         await self.save_st(ctx.guild.id)
         await ctx.send(view=success(f"24/7 mode **{'enabled' if s['stay'] else 'disabled'}**."))
 
-    @commands.command(name="autoplay", extras={"perm": "None"})
-    async def autoplay(self, ctx):
+    @commands.command(name="autoplay", aliases=["automix"], extras={"perm": "None"})
+    async def autoplay(self, ctx, state: str = None):
         """Toggle autoplay (keeps playing related songs)."""
         if p := await self.get_player(ctx, connect=False):
-            on = p.autoplay != wavelink.AutoPlayMode.enabled
+            if state and state.lower() not in ("on", "off", "true", "false", "enable", "disable"):
+                return await ctx.send(view=error("Choose on or off."))
+            on = state.lower() in ("on", "true", "enable") if state else p.autoplay != wavelink.AutoPlayMode.enabled
             p.autoplay = wavelink.AutoPlayMode.enabled if on else wavelink.AutoPlayMode.partial
             await ctx.send(view=success(f"Autoplay **{'enabled' if on else 'disabled'}**."))
 

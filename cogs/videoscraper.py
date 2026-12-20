@@ -1,0 +1,367 @@
+"""Opt-in scheduled reposts of videos from explicitly accessible channels."""
+import asyncio
+import io
+import logging
+import random
+import re
+import time
+import weakref
+from urllib.parse import parse_qs, urlsplit
+
+import aiohttp
+import discord
+from discord import ui
+from discord.ext import commands, tasks
+
+from utils import db
+from utils.public_fetch import fetch_public, validate_url
+from utils.ui import box, error, success
+
+VIDEO = re.compile(r'\.(?:mp4|mov|webm|mkv|avi|gif)(?:[?#].*)?$', re.I)
+URL = re.compile(r'https?://[^\s<>"\')\]]+', re.I)
+SAFE_NAME = re.compile(r'[^A-Za-z0-9._-]')
+
+
+def video_urls(message):
+    """Collect unique video URLs in the order in which the source presents them."""
+    urls = []
+    def add(value):
+        if not isinstance(value, str):
+            return
+        value = value.rstrip(')>.,')
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return
+        if parsed.hostname and parsed.hostname.lower() in ('fxtwitter.com', 'vxtwitter.com', 'fixupx.com',
+                                                             'api.fxtwitter.com', 'api.vxtwitter.com'):
+            embedded = parse_qs(parsed.query).get('url', [])
+            if embedded:
+                value = embedded[0]
+        if VIDEO.search(value) and value not in urls:
+            try:
+                validate_url(value)
+            except ValueError:
+                return
+            urls.append(value)
+    for attachment in message.attachments:
+        if VIDEO.search(attachment.filename):
+            add(attachment.url)
+    for value in URL.findall(message.content or ''):
+        add(value)
+    for embed in message.embeds:
+        video = embed.video
+        for candidate in (getattr(video, 'url', None), getattr(video, 'proxy_url', None), embed.url):
+            add(candidate)
+    return urls
+
+
+class VideoScraper(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.locks = weakref.WeakValueDictionary()
+        self.transfers = asyncio.Semaphore(2)
+
+    async def cog_load(self):
+        await db.conn.executescript('''
+        CREATE TABLE IF NOT EXISTS video_scrapers (
+            guild_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, target_id INTEGER,
+            count INTEGER NOT NULL DEFAULT 5, interval INTEGER NOT NULL DEFAULT 3600,
+            randomize INTEGER NOT NULL DEFAULT 1, prefix TEXT NOT NULL DEFAULT 'liability',
+            title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', footer TEXT NOT NULL DEFAULT '',
+            colour INTEGER NOT NULL DEFAULT 16777215, next_run INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS video_scraper_sources (
+            guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, operator_id INTEGER NOT NULL,
+            label TEXT NOT NULL DEFAULT '', cursor INTEGER, item_index INTEGER NOT NULL DEFAULT -1,
+            PRIMARY KEY(guild_id,channel_id));
+        ''')
+        await db.conn.commit()
+        self.scraper_loop.start()
+
+    async def cog_unload(self):
+        task = self.scraper_loop.get_task()
+        self.scraper_loop.cancel()
+        if task:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    def lock_for(self, guild_id):
+        return self.locks.setdefault(guild_id, asyncio.Lock())
+
+    async def config(self, guild_id):
+        row = await db.fetchone('SELECT enabled,target_id,count,interval,randomize,prefix,title,description,footer,colour,next_run FROM video_scrapers WHERE guild_id=?', guild_id)
+        return row or (0, None, 5, 3600, 1, 'liability', '', '', '', 0xFFFFFF, 0)
+
+    async def set_field(self, guild_id, field, value):
+        if field not in ('enabled', 'target_id', 'count', 'interval', 'randomize', 'prefix', 'title', 'description', 'footer', 'colour', 'next_run'):
+            raise ValueError('Unknown scraper setting.')
+        await db.execute(f'INSERT INTO video_scrapers (guild_id,{field}) VALUES (?,?) '
+                         f'ON CONFLICT(guild_id) DO UPDATE SET {field}=excluded.{field}', guild_id, value)
+
+    async def source_access(self, channel, operator_id):
+        if not channel or not getattr(channel, 'guild', None) or not hasattr(channel, 'history'):
+            return False
+        guild = channel.guild
+        try:
+            actor = await guild.fetch_member(operator_id)
+        except (discord.HTTPException, asyncio.TimeoutError):
+            return False
+        if not guild.me:
+            return False
+        actor_perms, bot_perms = channel.permissions_for(actor), channel.permissions_for(guild.me)
+        return (actor_perms.view_channel and actor_perms.read_message_history and
+                bot_perms.view_channel and bot_perms.read_message_history)
+
+    async def cursor(self, guild_id, channel_id, message_id, index):
+        await db.execute('UPDATE video_scraper_sources SET cursor=?, item_index=? WHERE guild_id=? AND channel_id=?',
+                         message_id, index, guild_id, channel_id)
+
+    async def run_scraper(self, guild_id, *, force=False):
+        lock = self.lock_for(guild_id)
+        if lock.locked():
+            return None
+        async with lock:
+            cfg = await self.config(guild_id)
+            enabled, target_id, _, _, _, prefix, title, description, footer, colour, _ = cfg
+            guild = self.bot.get_guild(guild_id)
+            target = guild and guild.get_channel(target_id)
+            if not (enabled or force) or not target or not guild.me:
+                return None
+            permissions = target.permissions_for(guild.me)
+            if not permissions.view_channel or not permissions.send_messages or not permissions.attach_files:
+                return (0, 1)
+            sources = await db.fetchall('SELECT channel_id,operator_id,cursor,item_index FROM video_scraper_sources WHERE guild_id=?', guild_id)
+            if not sources:
+                return None
+            random.shuffle(sources)
+            skipped = 0
+            for channel_id, operator_id, cursor, item_index in sources:
+                channel = self.bot.get_channel(channel_id)
+                if not await self.source_access(channel, operator_id):
+                    skipped += 1
+                    continue
+                pending = None
+                if cursor is not None and item_index < 1000000:
+                    try:
+                        pending = await channel.fetch_message(cursor)
+                    except discord.NotFound:
+                        pass
+                    except (discord.HTTPException, asyncio.TimeoutError):
+                        skipped += 1
+                        continue
+                async def process(message, start):
+                    for index, url in enumerate(video_urls(message)):
+                        if index < start:
+                            continue
+                        current = await self.config(guild_id)
+                        if (not force and not current[0]) or current[1] != target_id:
+                            return 'stopped'
+                        if not await self.source_access(channel, operator_id):
+                            return 'stopped'
+                        async with self.transfers:
+                            current = await self.config(guild_id)
+                            if (not force and not current[0]) or current[1] != target_id:
+                                return 'stopped'
+                            try:
+                                limit = min(25 * 1024 * 1024, guild.filesize_limit)
+                                data = await fetch_public(url, limit=limit)
+                            except (ValueError, OSError, asyncio.TimeoutError, aiohttp.ClientError):
+                                await self.cursor(guild_id, channel_id, message.id, index)
+                                continue
+                            current = await self.config(guild_id)
+                            if (not force and not current[0]) or current[1] != target_id or not await self.source_access(channel, operator_id):
+                                return 'stopped'
+                            extension = urlsplit(url).path.rsplit('.', 1)[-1].lower()
+                            filename = (SAFE_NAME.sub('_', prefix).strip('.')[:70] or 'liability') + '.' + extension
+                            children = []
+                            if title:
+                                children.append(ui.TextDisplay(title[:1000]))
+                            if description:
+                                children.append(ui.TextDisplay(description[:2000]))
+                            children.append(ui.MediaGallery(discord.MediaGalleryItem(media=f'attachment://{filename}')))
+                            if footer:
+                                children.append(ui.TextDisplay('-# ' + footer[:500]))
+                            view = ui.LayoutView(timeout=None)
+                            view.add_item(ui.Container(*children, accent_colour=colour))
+                            file = discord.File(io.BytesIO(data), filename=filename)
+                            try:
+                                await target.send(view=view, file=file, allowed_mentions=discord.AllowedMentions.none())
+                            except (discord.HTTPException, asyncio.TimeoutError):
+                                return 'failed'
+                            finally:
+                                file.close()
+                            await self.cursor(guild_id, channel_id, message.id, index)
+                            return 'posted'
+                    await self.cursor(guild_id, channel_id, message.id, 1000000)
+                    return 'continue'
+                if pending:
+                    outcome = await process(pending, item_index + 1)
+                    if outcome == 'posted':
+                        return (1, skipped)
+                    if outcome in ('failed', 'stopped'):
+                        return (0, skipped + (outcome == 'failed'))
+                try:
+                    after = discord.Object(id=cursor) if cursor else None
+                    scanned = 0
+                    async for message in channel.history(limit=2000, after=after, oldest_first=True):
+                        scanned += 1
+                        outcome = await process(message, 0)
+                        if outcome == 'posted':
+                            return (1, skipped)
+                        if outcome in ('failed', 'stopped'):
+                            return (0, skipped + (outcome == 'failed'))
+                except (discord.HTTPException, asyncio.TimeoutError):
+                    skipped += 1
+                    continue
+                if scanned >= 2000:
+                    continue
+                # The source intentionally cycles when it reaches the end.
+                await self.cursor(guild_id, channel_id, None, -1)
+            return (0, skipped)
+
+    @tasks.loop(seconds=30)
+    async def scraper_loop(self):
+        now = int(time.time())
+        rows = await db.fetchall('SELECT guild_id,count,interval,randomize FROM video_scrapers WHERE enabled=1 AND next_run<=?', now)
+        for guild_id, count, interval, randomize in rows:
+            delay = max(30, interval / max(1, count))
+            if randomize:
+                delay *= random.uniform(.5, 1.5)
+            await self.set_field(guild_id, 'next_run', now + max(30, int(delay)))
+            try:
+                await self.run_scraper(guild_id)
+            except Exception:
+                logging.exception('Video scraper failed for guild %s', guild_id)
+
+    @scraper_loop.before_loop
+    async def before_scraper(self):
+        await self.bot.wait_until_ready()
+
+    @commands.group(name='config', invoke_without_command=True, case_insensitive=True)
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    async def config_panel(self, ctx):
+        """Configure the video scraper."""
+        enabled, target, count, interval, jitter, prefix, _, _, _, _, _ = await self.config(ctx.guild.id)
+        rows = await db.fetchall('SELECT channel_id,label FROM video_scraper_sources WHERE guild_id=?', ctx.guild.id)
+        sources = ', '.join(discord.utils.escape_markdown(label or str(cid)) for cid, label in rows) or 'None'
+        text = (f'### Video Scraper\n**Status:** {"On" if enabled else "Off"}\n**Target:** {f"<#{target}>" if target else "Not set"}\n'
+                f'**Sources:** {sources[:800]}\n**Schedule:** {count} per {interval}s · jitter {bool(jitter)}\n**Filename:** {discord.utils.escape_markdown(prefix)}\n'
+                '-# Commands: add, remove, target, schedule, rename, embed, on, off, run, reset. The scraper cycles old videos.')
+        await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
+
+    @config_panel.command(name='add')
+    @commands.has_guild_permissions(administrator=True)
+    async def add(self, ctx, channel_id: int, *, label: str = ''):
+        channel = self.bot.get_channel(channel_id)
+        if len(label) > 80 or not await self.source_access(channel, ctx.author.id):
+            return await ctx.send(view=error('Choose a text source you and I can view and read; labels are at most 80 characters.'))
+        async with self.lock_for(ctx.guild.id):
+            if (await self.config(ctx.guild.id))[1] == channel_id:
+                return await ctx.send(view=error('The source and target must be different channels.'))
+            rows = await db.fetchall('SELECT channel_id FROM video_scraper_sources WHERE guild_id=?', ctx.guild.id)
+            if len(rows) >= 20 and not any(row[0] == channel_id for row in rows):
+                return await ctx.send(view=error('At most 20 sources are supported.'))
+            await db.execute('INSERT INTO video_scraper_sources (guild_id,channel_id,operator_id,label) VALUES (?,?,?,?) '
+                             'ON CONFLICT(guild_id,channel_id) DO UPDATE SET operator_id=excluded.operator_id,label=excluded.label',
+                             ctx.guild.id, channel_id, ctx.author.id, label)
+        await ctx.send(view=success('Video source added.'))
+
+    @config_panel.command(name='remove')
+    @commands.has_guild_permissions(administrator=True)
+    async def remove(self, ctx, channel_id: int):
+        async with self.lock_for(ctx.guild.id):
+            await db.execute('DELETE FROM video_scraper_sources WHERE guild_id=? AND channel_id=?', ctx.guild.id, channel_id)
+        await ctx.send(view=success('Video source removed.'))
+
+    @config_panel.command(name='target')
+    @commands.has_guild_permissions(administrator=True)
+    async def target(self, ctx, channel: discord.TextChannel):
+        perms = channel.permissions_for(ctx.guild.me)
+        if not perms.view_channel or not perms.send_messages or not perms.attach_files:
+            return await ctx.send(view=error('I need View Channel, Send Messages and Attach Files there.'))
+        async with self.lock_for(ctx.guild.id):
+            if await db.fetchone('SELECT 1 FROM video_scraper_sources WHERE guild_id=? AND channel_id=?', ctx.guild.id, channel.id):
+                return await ctx.send(view=error('The source and target must be different channels.'))
+            await self.set_field(ctx.guild.id, 'target_id', channel.id)
+        await ctx.send(view=success(f'Video target set to {channel.mention}.'), allowed_mentions=discord.AllowedMentions.none())
+
+    @config_panel.command(name='schedule')
+    @commands.has_guild_permissions(administrator=True)
+    async def schedule(self, ctx, count: int, seconds: int, randomize: bool = True):
+        if not 1 <= count <= 100 or not 60 <= seconds <= 86400 or seconds / count < 30:
+            return await ctx.send(view=error('Choose 1–100 posts per 60–86,400 seconds, at least 30 seconds apart.'))
+        next_run = int(time.time() + max(30, seconds / count))
+        await db.execute('INSERT INTO video_scrapers (guild_id,count,interval,randomize,next_run) VALUES (?,?,?,?,?) '
+                         'ON CONFLICT(guild_id) DO UPDATE SET count=excluded.count,interval=excluded.interval,randomize=excluded.randomize,next_run=excluded.next_run',
+                         ctx.guild.id, count, seconds, int(randomize), next_run)
+        await ctx.send(view=success('Video schedule updated.'))
+
+    @config_panel.command(name='rename')
+    @commands.has_guild_permissions(administrator=True)
+    async def rename(self, ctx, *, prefix: str):
+        prefix = SAFE_NAME.sub('_', prefix.strip()).strip('.')[:70]
+        if not prefix:
+            return await ctx.send(view=error('Choose a filename prefix.'))
+        await self.set_field(ctx.guild.id, 'prefix', prefix)
+        await ctx.send(view=success('Video filename prefix updated.'))
+
+    @config_panel.command(name='embed')
+    @commands.has_guild_permissions(administrator=True)
+    async def embed(self, ctx, field: str, *, value: str):
+        field = field.lower()
+        limits = {'title': 1000, 'description': 2000, 'footer': 500}
+        if field == 'colour' or field == 'color':
+            try:
+                colour = int(value.lstrip('#'), 16)
+                if not 0 <= colour <= 0xFFFFFF:
+                    raise ValueError()
+            except ValueError:
+                return await ctx.send(view=error('Choose a hexadecimal colour such as `#ffffff`.'))
+            await self.set_field(ctx.guild.id, 'colour', colour)
+        elif field in limits and len(value) <= limits[field]:
+            await self.set_field(ctx.guild.id, field, '' if value.lower() == 'clear' else value)
+        else:
+            return await ctx.send(view=error('Choose title, description, footer or colour within its length limit.'))
+        await ctx.send(view=success('Video appearance updated.'))
+
+    @config_panel.command(name='on')
+    @commands.has_guild_permissions(administrator=True)
+    async def on(self, ctx):
+        cfg = await self.config(ctx.guild.id)
+        sources = await db.fetchone('SELECT 1 FROM video_scraper_sources WHERE guild_id=?', ctx.guild.id)
+        if not cfg[1] or not sources:
+            return await ctx.send(view=error('Set a target and at least one source first.'))
+        await db.execute('INSERT INTO video_scrapers (guild_id,enabled,next_run) VALUES (?,1,0) '
+                         'ON CONFLICT(guild_id) DO UPDATE SET enabled=1,next_run=0', ctx.guild.id)
+        await ctx.send(view=success('Video scraper enabled. It cycles source history when it reaches the end.'))
+
+    @config_panel.command(name='off')
+    @commands.has_guild_permissions(administrator=True)
+    async def off(self, ctx):
+        await self.set_field(ctx.guild.id, 'enabled', 0)
+        async with self.lock_for(ctx.guild.id):
+            pass
+        await ctx.send(view=success('Video scraper disabled.'))
+
+    @config_panel.command(name='run')
+    @commands.has_guild_permissions(administrator=True)
+    async def run(self, ctx):
+        result = await self.run_scraper(ctx.guild.id, force=True)
+        if result is None:
+            return await ctx.send(view=error('Set a target and source, or wait for the current run.'))
+        await ctx.send(view=box(ui.TextDisplay(f'Posted **{result[0]}** videos · skipped or failed **{result[1]}** sources.')))
+
+    @config_panel.command(name='reset')
+    @commands.has_guild_permissions(administrator=True)
+    async def reset(self, ctx):
+        async with self.lock_for(ctx.guild.id):
+            await db.execute('DELETE FROM video_scraper_sources WHERE guild_id=?', ctx.guild.id)
+            await db.execute('DELETE FROM video_scrapers WHERE guild_id=?', ctx.guild.id)
+        await ctx.send(view=success('Video scraper configuration reset.'))
+
+
+async def setup(bot):
+    await bot.add_cog(VideoScraper(bot))

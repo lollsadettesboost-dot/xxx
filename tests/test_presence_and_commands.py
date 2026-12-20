@@ -62,6 +62,25 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[0].id for call in process.await_args_list], [101, 102])
             await bot.close()
 
+    async def test_custom_dispatch_never_invokes_a_second_time(self):
+        with patch.dict(os.environ, {'TOKEN': 'dummy'}, clear=False):
+            import main
+            bot = main.Liability()
+            message = SimpleNamespace(author=SimpleNamespace(bot=False), guild=object())
+            ctx = SimpleNamespace(prefix=',', command=None)
+            custom = SimpleNamespace(process=AsyncMock(return_value=True))
+            with patch.object(bot, 'get_context', AsyncMock(return_value=ctx)), \
+                    patch.object(bot, 'get_cog', return_value=custom), \
+                    patch.object(bot, 'invoke', AsyncMock()) as invoke:
+                await bot.process_commands(message)
+                custom.process.assert_awaited_once_with(ctx)
+                invoke.assert_not_awaited()
+                ctx.command = object()
+                await bot.process_commands(message)
+                self.assertEqual(custom.process.await_count, 1)
+                invoke.assert_awaited_once_with(ctx)
+            await bot.close()
+
     async def test_invite_fallback_does_not_request_slash_commands(self):
         user = SimpleNamespace(id=123, name='bot', display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))
         ctx = SimpleNamespace(send=AsyncMock())

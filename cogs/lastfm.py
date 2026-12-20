@@ -60,7 +60,7 @@ class LastFm(commands.Cog):
         await db.execute("INSERT OR REPLACE INTO lastfm VALUES (?, ?)", ctx.author.id, d["user"]["name"])
         await ctx.send(view=success(f"Linked your Last.fm account **{d['user']['name']}**."))
 
-    @lastfm.command(name="logout", aliases=["unlink"])
+    @lastfm.command(name="logout", aliases=["unlink", "unset"])
     async def fm_logout(self, ctx):
         """Unlink your Last.fm account."""
         await db.execute("DELETE FROM lastfm WHERE user_id=?", ctx.author.id)
@@ -163,6 +163,52 @@ class LastFm(commands.Cog):
         if img:
             e.set_thumbnail(url=img)
         await ctx.send(embed=e)
+
+    async def top_items(self, ctx, category):
+        username = await self.user_of(ctx, None)
+        if not username:
+            return
+        try:
+            response = await self.call(f'user.gettop{category}', user=username, limit=10)
+        except (RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            return await ctx.send(view=error(str(exc) if isinstance(exc, RuntimeError) else 'Last.fm is unavailable.'))
+        payload = response.get(f'top{category}', {}) if isinstance(response, dict) else {}
+        items = payload.get(category[:-1], []) if isinstance(payload, dict) else []
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            items = []
+        lines = []
+        for index, item in enumerate(items[:10], 1):
+            if not isinstance(item, dict):
+                continue
+            name = discord.utils.escape_markdown(str(item.get('name') or 'Unknown'))[:100]
+            artist = item.get('artist') if isinstance(item.get('artist'), dict) else {}
+            by = f" by {discord.utils.escape_markdown(str(artist.get('name') or 'Unknown'))[:100]}" if category != 'artists' else ''
+            plays = discord.utils.escape_markdown(str(item.get('playcount') or '0'))[:20]
+            lines.append(f'`{index}.` **{name}**{by} — {plays} plays')
+        await ctx.send(view=panel(ui.TextDisplay(f'### Top {category.title()} — {discord.utils.escape_markdown(username)}\n' + ('\n'.join(lines) or 'No data found.')), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name='topartists', aliases=['ta'])
+    async def topartists(self, ctx):
+        """Show your most played Last.fm artists."""
+        await self.top_items(ctx, 'artists')
+
+    @commands.command(name='toptracks', aliases=['tt'])
+    async def toptracks(self, ctx):
+        """Show your most played Last.fm tracks."""
+        await self.top_items(ctx, 'tracks')
+
+    @commands.command(name='topalbums', aliases=['tal'])
+    async def topalbums(self, ctx):
+        """Show your most played Last.fm albums."""
+        await self.top_items(ctx, 'albums')
+
+    @commands.command(name='fmprofile', aliases=['fmp'])
+    async def fmprofile(self, ctx, member: discord.Member = None):
+        """Show a linked Last.fm profile."""
+        await LastFm.fm_profile.callback(self, ctx, member)
 
 
 async def setup(bot):

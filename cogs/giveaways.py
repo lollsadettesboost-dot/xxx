@@ -6,7 +6,7 @@ from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db, timeparse
 from utils import emojis as E
-from utils.ui import error, success, ACCENT
+from utils.ui import box, error, success, ACCENT
 
 GIFT = "🎉"
 
@@ -43,6 +43,15 @@ class Giveaways(commands.Cog):
         """Create and manage Discord giveaways."""
         await ctx.invoke(self.bot.get_command("help"), command="giveaway")
 
+    @giveaway.command(name='list')
+    async def g_list(self, ctx):
+        """List active giveaways in this server."""
+        rows = await db.fetchall('SELECT prize,end,channel_id,message_id FROM giveaways WHERE guild_id=? AND ended=0 ORDER BY end LIMIT 20', ctx.guild.id)
+        lines = [f'**{discord.utils.escape_markdown(prize)[:100]}** · <t:{end}:R> · [Jump](https://discord.com/channels/{ctx.guild.id}/{channel_id}/{message_id})'
+                 for prize, end, channel_id, message_id in rows]
+        await ctx.send(view=box(ui.TextDisplay('### Active Giveaways\n' + ('\n'.join(lines) or 'No active giveaways.'))),
+                       allowed_mentions=discord.AllowedMentions.none())
+
     @giveaway.command(name="start", aliases=["create"], extras={"perm": "Manage Guild", "usage": "giveaway start <duration>\n<winners> <prize>"})
     @commands.has_permissions(manage_guild=True)
     async def g_start(self, ctx, duration: str, winners: int, *, prize: str):
@@ -59,10 +68,28 @@ class Giveaways(commands.Cog):
         except discord.HTTPException:
             pass
 
-    @commands.command(name="gstart", aliases=["gcreate"], hidden=True, extras={"perm": "Manage Server", "usage": "gstart <duration> <winners> <prize>"})
+    @commands.command(name="gend", extras={"perm": "Manage Guild", "usage": "gend <message_id>"})
     @commands.has_permissions(manage_guild=True)
-    async def gstart(self, ctx, duration: str, winners: int, *, prize: str):
-        """Shortcut for giveaway start."""
+    async def gend(self, ctx, message_id: int):
+        """End a giveaway using the short syntax."""
+        await self.g_end(ctx, message_id)
+
+    @commands.command(name="greroll", extras={"perm": "Manage Guild", "usage": "greroll <message_id>"})
+    @commands.has_permissions(manage_guild=True)
+    async def greroll(self, ctx, message_id: int):
+        """Reroll a finished giveaway using the short syntax."""
+        await self.g_reroll(ctx, message_id)
+
+    @commands.command(name="gstart", aliases=["gcreate"], hidden=True, extras={"perm": "Manage Server", "usage": "gstart <duration> [winners] <prize>"})
+    @commands.has_permissions(manage_guild=True)
+    async def gstart(self, ctx, duration: str, *, details: str):
+        """Start a giveaway with an optional winner count."""
+        parts = details.split(maxsplit=1)
+        try:
+            winners = int(parts[0]) if len(parts) == 2 else 1
+            prize = parts[1] if len(parts) == 2 else details
+        except ValueError:
+            winners, prize = 1, details
         await self.g_start(ctx, duration, winners, prize=prize)
 
     async def _get(self, ctx, message_id):

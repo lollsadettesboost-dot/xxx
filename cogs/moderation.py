@@ -1,5 +1,8 @@
 import time
 import datetime
+import logging
+import asyncio
+import weakref
 import discord
 from discord import ui
 from discord.ext import commands, tasks
@@ -61,11 +64,14 @@ class Moderation(commands.Cog):
         self.snipes: dict[int, discord.Message] = {}
         self.editsnipes: dict[int, tuple[discord.Message, discord.Message]] = {}
         self.ghostpings: dict[int, discord.Message] = {}
+        self.reactionsnipes = {}
+        self.warning_locks = weakref.WeakValueDictionary()
 
     async def cog_load(self):
         await db.conn.executescript("""
         CREATE TABLE IF NOT EXISTS tempbans (guild_id INTEGER, user_id INTEGER, unban_at INTEGER, PRIMARY KEY (guild_id, user_id));
         CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, reason TEXT, created INTEGER);
+        CREATE TABLE IF NOT EXISTS warning_thresholds (guild_id INTEGER, count INTEGER, action TEXT, PRIMARY KEY(guild_id,count));
         CREATE TABLE IF NOT EXISTS autoroles (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
         """)
         await db.conn.commit()
@@ -78,6 +84,15 @@ class Moderation(commands.Cog):
         if not ctx.guild:
             raise commands.NoPrivateMessage()
         return True
+
+    async def record_case(self, ctx, kind, user, reason):
+        getter = getattr(self.bot, 'get_cog', None)
+        cases = getter('CaseBook') if getter else None
+        if cases:
+            try:
+                await cases.record(ctx.guild.id, kind, user.id, ctx.author.id, reason)
+            except Exception:
+                logging.exception('Could not save moderation case')
 
     # ================= TEMPBAN AUTO-UNBAN =================
     @tasks.loop(seconds=30)
@@ -106,6 +121,7 @@ class Moderation(commands.Cog):
             return await ctx.send(view=error(msg))
         sent = await dm(user, f"You have been kicked from **{ctx.guild.name}**.\n**Reason:** {reason}")
         await user.kick(reason=f"{ctx.author} | {reason}")
+        await self.record_case(ctx, 'kick', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been kicked.", reason, sent))
 
     @commands.command(name="ban", extras={"perm": "Ban Members", "usage": "ban <@user> [reason]"})
@@ -118,6 +134,7 @@ class Moderation(commands.Cog):
             return await ctx.send(view=error(msg))
         sent = await dm(user, f"You have been banned from **{ctx.guild.name}**.\n**Reason:** {reason}") if member else None
         await ctx.guild.ban(user, reason=f"{ctx.author} | {reason}", delete_message_days=0)
+        await self.record_case(ctx, 'ban', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been banned.", reason, sent))
 
     @commands.command(name="unban", extras={"perm": "Ban Members", "usage": "unban <user_id> [reason]"})
@@ -130,6 +147,7 @@ class Moderation(commands.Cog):
         except discord.NotFound:
             return await ctx.send(view=error(f"**{user.name}** is not banned."))
         await db.execute("DELETE FROM tempbans WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id)
+        await self.record_case(ctx, 'unban', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been unbanned.", reason))
 
     @commands.command(name="tempban", extras={"perm": "Ban Members", "usage": "tempban <@user> [time]\n[reason]"})
@@ -147,6 +165,7 @@ class Moderation(commands.Cog):
                               f"**Reason:** {reason}\nYou will be automatically unbanned after the duration expires.")
         await ctx.guild.ban(user, reason=f"{ctx.author} | Tempban {label} | {reason}", delete_message_days=0)
         await db.execute("INSERT OR REPLACE INTO tempbans VALUES (?, ?, ?)", ctx.guild.id, user.id, int(time.time() + secs))
+        await self.record_case(ctx, 'tempban', user, f'{label} — {reason}')
         await ctx.send(view=mod_done(f"**{user.name}** has been temporarily banned for **{label}**.", reason, sent))
 
     @commands.command(name="softban", extras={"perm": "Ban Members", "usage": "softban <@user> [reason]"})
@@ -160,6 +179,7 @@ class Moderation(commands.Cog):
                               f"**Reason:** {reason} You may rejoin with a valid invite.")
         await ctx.guild.ban(user, reason=f"{ctx.author} | Softban | {reason}", delete_message_days=7)
         await ctx.guild.unban(user, reason="Softban")
+        await self.record_case(ctx, 'softban', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been softbanned.", reason, sent))
 
     @commands.command(name="mute", aliases=["timeout"], extras={"perm": "Moderate Members", "usage": "mute <@user> [time]\n[reason]"})
@@ -176,6 +196,7 @@ class Moderation(commands.Cog):
             return await ctx.send(view=error("Mute duration can't be longer than **28d**."))
         reason = reason or "No reason provided"
         await user.timeout(datetime.timedelta(seconds=secs), reason=f"{ctx.author} | {reason}")
+        await self.record_case(ctx, 'mute', user, f'{label} — {reason}')
         sent = await dm(user, f"You have been muted in **{ctx.guild.name}** for **{label}**.\n**Reason:** {reason}")
         await ctx.send(view=mod_done(f"**{user.name}** has been muted for **{label}**.", reason, sent))
 
@@ -187,6 +208,7 @@ class Moderation(commands.Cog):
         if not user.is_timed_out():
             return await ctx.send(view=error(f"**{user.name}** is not muted."))
         await user.timeout(None, reason=f"Unmuted by {ctx.author}")
+        await self.record_case(ctx, 'unmute', user, 'Timeout removed')
         sent = await dm(user, f"You have been unmuted in **{ctx.guild.name}**.")
         await ctx.send(view=mod_done(f"**{user.name}** has been unmuted.", None, sent))
 
@@ -197,11 +219,53 @@ class Moderation(commands.Cog):
         """Warn a member."""
         if msg := can_act(ctx, user):
             return await ctx.send(view=error(msg))
-        await db.execute("INSERT INTO warnings (guild_id, user_id, mod_id, reason, created) VALUES (?, ?, ?, ?, ?)",
-                         ctx.guild.id, user.id, ctx.author.id, reason, int(time.time()))
-        count = (await db.fetchone("SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id))[0]
+        lock = self.warning_locks.setdefault((ctx.guild.id, user.id), asyncio.Lock())
+        async with lock:
+            await db.execute("INSERT INTO warnings (guild_id, user_id, mod_id, reason, created) VALUES (?, ?, ?, ?, ?)",
+                             ctx.guild.id, user.id, ctx.author.id, reason, int(time.time()))
+            await self.record_case(ctx, 'warn', user, reason)
+            count = (await db.fetchone("SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id))[0]
+            threshold = await db.fetchone('SELECT action FROM warning_thresholds WHERE guild_id=? AND count=?', ctx.guild.id, count)
+            result = None
+            if threshold:
+                action = threshold[0]
+                try:
+                    if action == 'mute':
+                        await user.timeout(datetime.timedelta(minutes=10), reason=f'Warning threshold {count}')
+                    elif action == 'kick':
+                        await user.kick(reason=f'Warning threshold {count}')
+                    else:
+                        await user.ban(delete_message_seconds=0, reason=f'Warning threshold {count}')
+                except discord.HTTPException:
+                    result = f'Automatic {action} failed.'
+                else:
+                    result = f'Automatic {action} applied.'
+                    await self.record_case(ctx, action, user, f'Warning threshold {count}')
         sent = await dm(user, f"You have received a warning in **{ctx.guild.name}**.\n**Reason:** {reason}\n**Warning #{count}**")
-        await ctx.send(view=mod_done(f"**{user.name}** has been warned. (Warning #{count})", reason, sent))
+        text = f"**{user.name}** has been warned. (Warning #{count})" + (f' {result}' if result else '')
+        await ctx.send(view=mod_done(text, reason, sent))
+
+    @commands.command(name='warnthreshold')
+    @commands.has_guild_permissions(manage_guild=True)
+    async def warnthreshold(self, ctx, count: str, action: str = None):
+        """Set or remove an automatic warning threshold."""
+        if count.lower() == 'remove':
+            if not action or not action.isdigit() or not 1 <= int(action) <= 100:
+                return await ctx.send(view=error('Use `warnthreshold remove <count>`.'))
+            await db.execute('DELETE FROM warning_thresholds WHERE guild_id=? AND count=?', ctx.guild.id, int(action))
+            return await ctx.send(view=success('Warning threshold removed.'))
+        if not count.isdigit() or not 1 <= int(count) <= 100 or not action or action.lower() not in ('mute', 'kick', 'ban'):
+            return await ctx.send(view=error('Use `warnthreshold <1–100> <mute|kick|ban>`.'))
+        await db.execute('INSERT OR REPLACE INTO warning_thresholds VALUES (?, ?, ?)', ctx.guild.id, int(count), action.lower())
+        note = ' (10 minutes)' if action.lower() == 'mute' else ''
+        await ctx.send(view=success(f'At **{count}** warnings: **{action.lower()}**{note}.'))
+
+    @commands.command(name='warnthresholds')
+    async def warnthresholds(self, ctx):
+        """List automatic warning thresholds."""
+        rows = await db.fetchall('SELECT count,action FROM warning_thresholds WHERE guild_id=? ORDER BY count', ctx.guild.id)
+        body = '\n'.join(f'**{count}** → **{action}**' + (' (10 minutes)' if action == 'mute' else '') for count, action in rows)
+        await ctx.send(view=box(ui.TextDisplay('### Warning Thresholds\n' + (body or 'None.'))))
 
     @commands.command(name="warnings", aliases=["warns"], extras={"perm": "Moderate Members", "usage": "warnings <@user>"})
     @commands.has_permissions(moderate_members=True)
@@ -256,7 +320,7 @@ class Moderation(commands.Cog):
             e.set_image(url=m.attachments[0].proxy_url)
         await ctx.send(embed=e)
 
-    @commands.command(name="editsnipe", extras={"perm": "Manage Messages"})
+    @commands.command(name="editsnipe", aliases=["esnipe", "es"], extras={"perm": "Manage Messages"})
     @commands.has_permissions(manage_messages=True)
     async def editsnipe(self, ctx):
         """Show the last edited message in this channel."""
@@ -269,6 +333,34 @@ class Moderation(commands.Cog):
         e.add_field(name="Before", value=before.content[:1024] or "*No text*", inline=False)
         e.add_field(name="After", value=after.content[:1024] or "*No text*", inline=False)
         await ctx.send(embed=e)
+
+    @commands.command(name="reactionsnipe", aliases=["rs"], extras={"perm": "Manage Messages"})
+    @commands.has_permissions(manage_messages=True)
+    async def reactionsnipe(self, ctx):
+        """Show the most recently removed reaction in this channel."""
+        data = self.reactionsnipes.get(ctx.channel.id)
+        if not data:
+            return await ctx.send(view=error("There are no removed reactions to snipe."))
+        emoji, user_id, message_id, timestamp = data
+        await ctx.send(view=box(ui.TextDisplay(f"{emoji} removed by <@{user_id}> · <t:{timestamp}:R>\n-# Message: {message_id}")),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_remove(self, payload):
+        if not payload.guild_id or (self.bot.user and payload.user_id == self.bot.user.id):
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+        member = guild.get_member(payload.user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(payload.user_id)
+            except discord.HTTPException:
+                return
+        if member.bot:
+            return
+        self.reactionsnipes[payload.channel_id] = (str(payload.emoji), payload.user_id, payload.message_id, int(time.time()))
 
     @commands.command(name="ghostping", extras={"perm": "Manage Messages"})
     @commands.has_permissions(manage_messages=True)
@@ -328,7 +420,7 @@ class Moderation(commands.Cog):
         """Hide a channel from @everyone."""
         await self._perm(ctx, channel or ctx.channel, view=False, done="hidden")
 
-    @commands.command(name="unhide", extras={"perm": "Manage Channels", "usage": "unhide [#channel]"})
+    @commands.command(name="unhide", aliases=['reveal'], extras={"perm": "Manage Channels", "usage": "unhide [#channel]"})
     @commands.has_permissions(manage_channels=True)
     @commands.bot_has_permissions(manage_channels=True)
     async def unhide(self, ctx, channel: discord.abc.GuildChannel = None):
@@ -347,7 +439,7 @@ class Moderation(commands.Cog):
         await ctx.send(view=success("Slowmode has been **disabled**." if secs == 0 else f"Slowmode set to **{duration}**."))
 
     # ================= MEMBERS & ROLES =================
-    @commands.command(name="nick", extras={"perm": "Manage Nicknames", "usage": "nick <@user> [nickname]"})
+    @commands.command(name="nick", aliases=["nickname"], extras={"perm": "Manage Nicknames", "usage": "nick <@user> [nickname]"})
     @commands.has_permissions(manage_nicknames=True)
     @commands.bot_has_permissions(manage_nicknames=True)
     async def nick(self, ctx, user: discord.Member, *, nickname: str = None):
@@ -364,7 +456,7 @@ class Moderation(commands.Cog):
             return False
         return True
 
-    @commands.command(name="ar", aliases=["addrole"], extras={"perm": "Manage Roles", "usage": "ar <@user> <@role>"})
+    @commands.command(name="ar", aliases=["addrole", "giverole"], extras={"perm": "Manage Roles", "usage": "ar <@user> <@role>"})
     @commands.has_permissions(manage_roles=True)
     @commands.bot_has_permissions(manage_roles=True)
     async def ar(self, ctx, user: discord.Member, *, role: discord.Role):
@@ -373,7 +465,7 @@ class Moderation(commands.Cog):
             await user.add_roles(role, reason=f"By {ctx.author}")
             await ctx.send(view=success(f"Added {role.mention} to **{user.name}**."))
 
-    @commands.command(name="rr", aliases=["removerole"], extras={"perm": "Manage Roles", "usage": "rr <@user> <@role>"})
+    @commands.command(name="rr", aliases=["removerole", "takerole"], extras={"perm": "Manage Roles", "usage": "rr <@user> <@role>"})
     @commands.has_permissions(manage_roles=True)
     @commands.bot_has_permissions(manage_roles=True)
     async def rr(self, ctx, user: discord.Member, *, role: discord.Role):
@@ -418,7 +510,7 @@ class Moderation(commands.Cog):
             await role.delete(reason=f"By {ctx.author}")
             await ctx.send(view=success(f"Deleted role **{role.name}**."))
 
-    @commands.command(name="roleinfo", extras={"perm": "None", "usage": "roleinfo <@role>"})
+    @commands.command(name="roleinfo", aliases=["ri"], extras={"perm": "None", "usage": "roleinfo <@role>"})
     async def roleinfo(self, ctx, *, role: discord.Role):
         """View information about a role."""
         e = discord.Embed(color=role.colour if role.colour.value else 0xFFFFFF, title=role.name)
@@ -437,16 +529,17 @@ class Moderation(commands.Cog):
     @commands.has_permissions(manage_roles=True)
     @commands.bot_has_permissions(manage_roles=True)
     async def roleicon(self, ctx, role: discord.Role, emoji: discord.PartialEmoji = None):
-        """Set a role icon (needs server boost level 2)."""
-        if "ROLE_ICONS" not in ctx.guild.features:
-            return await ctx.send(view=error("This server needs **Boost Level 2** for role icons."))
+        """Set a role icon when Discord supports it for this server."""
         if ctx.message.attachments:
             data = await ctx.message.attachments[0].read()
         elif emoji and emoji.is_custom_emoji():
             data = await emoji.read()
         else:
             return await show_usage(ctx)
-        await role.edit(display_icon=data, reason=f"By {ctx.author}")
+        try:
+            await role.edit(display_icon=data, reason=f"By {ctx.author}")
+        except discord.HTTPException:
+            return await ctx.send(view=error("Discord did not accept the role icon. Check server support, role permissions and image format."))
         await ctx.send(view=success(f"Updated icon for {role.mention}."))
 
     # ================= LIST =================

@@ -1,42 +1,48 @@
-import time
+import discord
 from discord.ext import commands
 from cogs.help import show_usage
-from utils import db
 from discord import ui
-from utils.ui import success, error, box, link_row, PREMIUM_URL
-from utils.checks import guild_has_premium
+from utils.ui import success, error, box
 from utils import emojis as E
 
 
 class Owner(commands.Cog):
-    """Bot owner only: premium dena/hatana."""
+    """Compatibility commands for the retired Premium system."""
     def __init__(self, bot):
         self.bot = bot
 
     @commands.group(name="premium", invoke_without_command=True, extras={"perm": "None"}, case_insensitive=True)
     async def premium(self, ctx):
-        """Check this server's premium status."""
-        if not await self.bot.is_owner(ctx.author):
-            has = ctx.guild and await guild_has_premium(ctx.guild.id)
-            text = f"{E.PREMIUM} This server has **Premium** active." if has else "This server does not have Premium."
-            return await ctx.send(view=box(ui.TextDisplay(f"### Premium\n{text}"), link_row(("Premium", PREMIUM_URL, E.PREMIUM))))
-        rows = await db.fetchall("SELECT guild_id, expires FROM premium")
-        await ctx.send(view=success("\n".join(f"`{g}` — {'lifetime' if e == 0 else f'<t:{e}:R>'}" for g, e in rows) or "No premium servers."))
+        """Explain that the bot no longer requires Premium."""
+        await self.premium_retired(ctx)
 
-    @premium.command(name="add", extras={"perm": "Bot Owner", "usage": "premium add <guild_id> [days]"})
-    @commands.is_owner()
+    async def premium_retired(self, ctx):
+        await ctx.send(view=box(ui.TextDisplay("### Premium\nBot features no longer require a Premium subscription.")))
+
+    @premium.command(name="add", hidden=True, extras={"usage": "premium add <guild_id> [days]"})
     async def premium_add(self, ctx, guild_id: int, days: int = 0):
-        """days=0 means lifetime"""
-        exp = 0 if days == 0 else int(time.time() + days * 86400)
-        await db.execute("INSERT OR REPLACE INTO premium VALUES (?, ?)", guild_id, exp)
-        await ctx.send(view=success(f"Premium added for `{guild_id}`."))
+        """Explain that server Premium grants are no longer needed."""
+        await self.premium_retired(ctx)
 
-    @premium.command(name="remove", extras={"perm": "Bot Owner", "usage": "premium remove <guild_id>"})
-    @commands.is_owner()
+    @premium.command(name="remove", hidden=True, extras={"usage": "premium remove <guild_id>"})
     async def premium_remove(self, ctx, guild_id: int):
-        """Remove premium from a server."""
-        await db.execute("DELETE FROM premium WHERE guild_id=?", guild_id)
-        await ctx.send(view=success(f"Premium removed for `{guild_id}`."))
+        """Explain that server Premium grants are no longer used."""
+        await self.premium_retired(ctx)
+
+    @premium.command(name="grant", hidden=True, extras={"usage": "premium grant <user> <plan>"})
+    async def premium_grant_user(self, ctx, user: discord.User, plan: str):
+        """Explain that credit plans are no longer needed."""
+        await self.premium_retired(ctx)
+
+    @premium.command(name="revoke", hidden=True, extras={"usage": "premium revoke <user>"})
+    async def premium_revoke_user(self, ctx, user: discord.User):
+        """Explain that credit plans are no longer used."""
+        await self.premium_retired(ctx)
+
+    @premium.command(name="status", extras={"usage": "premium status [user]"})
+    async def premium_user_status(self, ctx, user: discord.User = None):
+        """Explain that credit plans are no longer needed."""
+        await self.premium_retired(ctx)
 
 
 async def setup(bot):

@@ -10,7 +10,6 @@ SUPPORT_URL = (os.getenv("SUPPORT_URL") or "https://discord.com")
 DOCS_URL = (os.getenv("DOCS_URL") or "https://discord.com")
 INVITE_URL = (os.getenv("INVITE_URL") or "https://discord.com")
 VOTE_URL = (os.getenv("VOTE_URL") or "https://top.gg")
-PREMIUM_URL = (os.getenv("PREMIUM_URL") or "https://discord.com")
 
 
 def sep(visible=True):
@@ -36,13 +35,6 @@ def success(text: str) -> ui.LayoutView:
 
 def error(text: str) -> ui.LayoutView:
     return box(ui.TextDisplay(f"{E.CROSS} | {text}"))
-
-
-def premium_required() -> ui.LayoutView:
-    return box(
-        ui.TextDisplay("**Premium Required**\nTo use this command, please support the bot\nby voting on **top.gg** or buy **premium**"),
-        link_row(("Vote Now", VOTE_URL, E.VOTE), ("Premium", PREMIUM_URL, E.PREMIUM)),
-    )
 
 
 def spaced(title: str) -> str:
