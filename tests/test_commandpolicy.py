@@ -6,8 +6,9 @@ from unittest.mock import AsyncMock
 
 from discord.ext import commands
 from cogs.commandpolicy import CommandPolicy
+from cogs.errors import Errors
 from utils import db
-from utils.checks import CommandDisabledHere, IgnoredCommandUser
+from utils.checks import CommandDisabledHere, IgnoredCommandUser, ModerationCommandDisabled
 
 
 class CommandPolicyTests(unittest.IsolatedAsyncioTestCase):
@@ -130,3 +131,38 @@ class ModerationPanelTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=name), self.assertRaises(CommandDisabledHere):
                 self.ctx.command = self.bot.get_command(name)
                 await self.policy.check_command(self.ctx)
+
+    async def test_blocked_moderation_commands_are_silent(self):
+        self.ctx.cog = None
+        for block in ('toggle', 'custom', 'disable'):
+            with self.subTest(block=block):
+                self.policy.moderation_enabled[1] = block != 'toggle'
+                self.policy.moderation_custom[1] = {'purge'} if block == 'custom' else set()
+                self.policy.disabled_commands[1] = {'purge'} if block == 'disable' else set()
+                self.ctx.command = self.bot.get_command('delete_messages')
+                with self.assertRaises(ModerationCommandDisabled) as raised:
+                    await self.policy.check_command(self.ctx)
+                await Errors(self.bot).on_command_error(self.ctx, raised.exception)
+                self.ctx.send.assert_not_awaited()
+        self.policy.disabled_commands[1] = set()
+        self.assertTrue(await self.policy.check_command(self.ctx))
+
+    async def test_other_disabled_commands_keep_their_existing_response(self):
+        @self.bot.command(name='example')
+        async def example(ctx):
+            pass
+        self.policy.disabled_commands[1] = {'example'}
+        self.ctx.command = self.bot.get_command('example')
+        self.ctx.cog = None
+        with self.assertRaises(CommandDisabledHere) as raised:
+            await self.policy.check_command(self.ctx)
+        self.assertNotIsInstance(raised.exception, ModerationCommandDisabled)
+        await Errors(self.bot).on_command_error(self.ctx, raised.exception)
+        self.ctx.send.assert_awaited_once()
+
+        self.policy.moderation_custom[1] = {'example'}
+        self.ctx.send.reset_mock()
+        with self.assertRaises(ModerationCommandDisabled) as raised:
+            await self.policy.check_command(self.ctx)
+        await Errors(self.bot).on_command_error(self.ctx, raised.exception)
+        self.ctx.send.assert_not_awaited()

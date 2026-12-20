@@ -10,6 +10,10 @@ class CommandDisabledHere(commands.CheckFailure):
     pass
 
 
+class ModerationCommandDisabled(CommandDisabledHere):
+    pass
+
+
 class IgnoredCommandUser(commands.CheckFailure):
     pass
 

@@ -7,7 +7,7 @@ from discord.ext import commands
 
 from utils import db
 from utils.banners import banner
-from utils.checks import CommandDisabledHere, IgnoredCommandUser
+from utils.checks import CommandDisabledHere, IgnoredCommandUser, ModerationCommandDisabled
 from utils.components import Owned, TextModal, button, header, panel, row
 from utils.ui import box, error, sep, success
 
@@ -114,8 +114,11 @@ class CommandPolicy(commands.Cog):
             return True
         blocked = self.disabled_commands.get(ctx.guild.id, set())
         custom = self.moderation_custom.get(ctx.guild.id, set())
-        if (command.qualified_name.lower() in blocked | custom or root.qualified_name.lower() in blocked | custom or
-                (not self.moderation_enabled.get(ctx.guild.id, True) and root.name in MODERATION_COMMANDS)):
+        names = {command.qualified_name.lower(), root.qualified_name.lower()}
+        if names & custom or (root.name in MODERATION_COMMANDS and
+                              (names & blocked or not self.moderation_enabled.get(ctx.guild.id, True))):
+            raise ModerationCommandDisabled()
+        if names & blocked:
             raise CommandDisabledHere()
         return True
 
