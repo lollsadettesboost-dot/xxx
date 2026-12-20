@@ -1,7 +1,7 @@
 """Preview or import supported records from the JavaScript bot's JSON export.
 
-The export is never modified. Existing current-bot records are never replaced.
-Unsupported categories are reported and require --allow-partial to apply.
+The export is never modified. Existing records are preserved unless --overwrite
+is explicitly requested. Unsupported categories require --allow-partial.
 """
 import argparse
 import datetime
@@ -81,11 +81,19 @@ def text_value(value, maximum):
     return value
 
 
-def build_plan(data):
+def build_plan(data, *, overwrite=False):
     """Return parameterized insertions and explicit categories requiring review."""
     plan, unsupported = [], Counter()
     def add(category, statement, values):
         plan.append((category, statement, values))
+    def upsert(category, table, columns, values, key):
+        columns = tuple(columns)
+        statement = f"INSERT {'INTO' if overwrite else 'OR IGNORE INTO'} {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})"
+        if overwrite:
+            updates = [name for name in columns if name not in key]
+            statement += (f" ON CONFLICT({','.join(key)}) DO UPDATE SET " +
+                          ','.join(f'{name}=excluded.{name}' for name in updates)) if updates else ' ON CONFLICT DO NOTHING'
+        add(category, statement, values)
     def mapping(value, category):
         if not isinstance(value, dict):
             unsupported[category] += 1
@@ -111,8 +119,8 @@ def build_plan(data):
         except (ValueError, OverflowError):
             reject('economy.invalid')
     for uid, values in accounts.items():
-        add('economy', 'INSERT OR IGNORE INTO economy_accounts (user_id,wallet,daily,weekly,monthly,work,crime) VALUES (?,?,?,?,?,?,?)',
-            (uid, *(values.get(key, 0) for key in ('wallet', 'daily', 'weekly', 'monthly', 'work', 'crime'))))
+        fields = tuple(key for key in ('wallet', 'daily', 'weekly', 'monthly', 'work', 'crime') if key in values)
+        upsert('economy', 'economy_accounts', ('user_id', *fields), (uid, *(values[key] for key in fields)), ('user_id',))
 
     for key, value in mapping(data.get('xp', {}), 'xp.invalid').items():
         try:
@@ -124,8 +132,8 @@ def build_plan(data):
             need = 5 * level**2 + 50 * level + 100
             scaled = xp * need // ((level + 1) * 100)
             total = 5 * level * (level - 1) * (2 * level - 1) // 6 + 25 * level * (level - 1) + 100 * level + scaled
-            add('xp', 'INSERT OR IGNORE INTO levels (guild_id,user_id,level,xp,total) VALUES (?,?,?,?,?)',
-                (guild_id, user_id, level, scaled, total))
+            upsert('xp', 'levels', ('guild_id', 'user_id', 'level', 'xp', 'total'),
+                   (guild_id, user_id, level, scaled, total), ('guild_id', 'user_id'))
         except (ValueError, TypeError, KeyError):
             reject('xp.invalid')
 
@@ -136,7 +144,7 @@ def build_plan(data):
             if type(day) is not int or type(month) is not int:
                 raise ValueError('Invalid birthday.')
             datetime.date(2000, month, day)
-            add('birthdays', 'INSERT OR IGNORE INTO birthdays VALUES (?,?,?)', (uid, day, month))
+            upsert('birthdays', 'birthdays', ('user_id', 'day', 'month'), (uid, day, month), ('user_id',))
             if value.get('announcedYear'):
                 reject('birthdays.announcements')
         except (ValueError, TypeError, KeyError):
@@ -149,8 +157,8 @@ def build_plan(data):
             since = 0 if isinstance(value, str) else value.get('since', 0)
             if type(since) not in (int, float) or not 0 <= since <= MAX_ID:
                 raise ValueError('Invalid AFK time.')
-            add('afk', 'INSERT OR IGNORE INTO afk VALUES (?,?,?,?)',
-                (number(guild), number(user), text_value(reason, 1000), int(since / 1000)))
+            upsert('afk', 'afk', ('guild_id', 'user_id', 'reason', 'since'),
+                   (number(guild), number(user), text_value(reason, 1000), int(since / 1000)), ('guild_id', 'user_id'))
         except (ValueError, TypeError, KeyError):
             reject('afk.invalid')
 
@@ -159,10 +167,13 @@ def build_plan(data):
             uid = number(user)
             if not isinstance(words, list):
                 raise ValueError('Invalid highlights.')
+            if overwrite:
+                words = [text_value(word, 200).strip().casefold() for word in words]
+                add('highlights', 'DELETE FROM highlights WHERE user_id=?', (uid,))
             for word in words:
                 try:
                     word = text_value(word, 200).strip().casefold()
-                    add('highlights', 'INSERT OR IGNORE INTO highlights VALUES (?,?)', (uid, word))
+                    upsert('highlights', 'highlights', ('user_id', 'word'), (uid, word), ('user_id', 'word'))
                 except ValueError:
                     reject('highlights.invalid')
         except ValueError:
@@ -181,19 +192,25 @@ def build_plan(data):
             try:
                 if field == 'autoroles':
                     guild, role = number(key), number(value)
-                    add('autoroles', 'INSERT OR IGNORE INTO autoroles (guild_id,role_id) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM autoroles WHERE guild_id=?)', (guild, role, guild))
+                    if overwrite:
+                        add('autoroles', 'DELETE FROM autoroles WHERE guild_id=?', (guild,))
+                        upsert('autoroles', 'autoroles', ('guild_id', 'role_id'), (guild, role), ('guild_id', 'role_id'))
+                    else:
+                        add('autoroles', 'INSERT OR IGNORE INTO autoroles (guild_id,role_id) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM autoroles WHERE guild_id=?)', (guild, role, guild))
                 elif field == 'birthdayChannel':
-                    add('birthday_channels', 'INSERT OR IGNORE INTO birthday_channels VALUES (?,?)', (number(key), number(value)))
+                    upsert('birthday_channels', 'birthday_channels', ('guild_id', 'channel_id'), (number(key), number(value)), ('guild_id',))
                 elif field == 'userTimezones':
                     from zoneinfo import ZoneInfo
                     zone = text_value(value, 200)
                     ZoneInfo(zone)
-                    add('timezones', 'INSERT OR IGNORE INTO user_tz VALUES (?,?)', (number(key), zone))
+                    upsert('timezones', 'user_tz', ('user_id', 'zone'), (number(key), zone), ('user_id',))
                 elif field == 'levelingEnabled':
                     if type(value) is not bool:
                         raise ValueError('Invalid leveling setting.')
-                    add('leveling', "INSERT OR IGNORE INTO leveling_config (guild_id,enabled,style) VALUES (?,?,'Default')",
-                        (number(key), int(value)))
+                    if overwrite:
+                        add('leveling', "INSERT INTO leveling_config (guild_id,enabled,style) VALUES (?,?,'Default') ON CONFLICT(guild_id) DO UPDATE SET enabled=excluded.enabled", (number(key), int(value)))
+                    else:
+                        add('leveling', "INSERT OR IGNORE INTO leveling_config (guild_id,enabled,style) VALUES (?,?,'Default')", (number(key), int(value)))
                 elif field == 'pingOnJoinConfig':
                     guild = number(key)
                     if not isinstance(value, dict) or type(value.get('enabled', False)) is not bool or not isinstance(value.get('channels', []), list):
@@ -201,18 +218,21 @@ def build_plan(data):
                     channels = list(dict.fromkeys(number(channel) for channel in value.get('channels', [])))
                     if len(channels) > 25:
                         raise ValueError('Too many ping-on-join channels.')
+                    if overwrite:
+                        add('ping_on_join', 'DELETE FROM ping_on_join_channels WHERE guild_id=?', (guild,))
                     for channel in channels:
-                        add('ping_on_join', 'INSERT OR IGNORE INTO ping_on_join_channels (guild_id,channel_id) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM ping_on_join WHERE guild_id=?)',
-                            (guild, channel, guild))
-                    add('ping_on_join', 'INSERT OR IGNORE INTO ping_on_join VALUES (?,?)',
-                        (guild, int(value.get('enabled', False) and bool(channels))))
+                        if overwrite:
+                            upsert('ping_on_join', 'ping_on_join_channels', ('guild_id', 'channel_id'), (guild, channel), ('guild_id', 'channel_id'))
+                        else:
+                            add('ping_on_join', 'INSERT OR IGNORE INTO ping_on_join_channels (guild_id,channel_id) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM ping_on_join WHERE guild_id=?)', (guild, channel, guild))
+                    upsert('ping_on_join', 'ping_on_join', ('guild_id', 'enabled'), (guild, int(value.get('enabled', False) and bool(channels))), ('guild_id',))
                 elif field in ('customCommands', 'aliases'):
                     guild, name = str(key).split('-', 1)
                     guild, name = number(guild), identifier(name)
                     if field == 'customCommands':
-                        add('custom_commands', 'INSERT OR IGNORE INTO custom_responses VALUES (?,?,?)', (guild, name, text_value(value, 3500)))
+                        upsert('custom_commands', 'custom_responses', ('guild_id', 'name', 'response'), (guild, name, text_value(value, 3500)), ('guild_id', 'name'))
                     else:
-                        add('aliases', 'INSERT OR IGNORE INTO custom_aliases VALUES (?,?,?)', (guild, name, identifier(value)))
+                        upsert('aliases', 'custom_aliases', ('guild_id', 'name', 'target'), (guild, name, identifier(value)), ('guild_id', 'name'))
                 elif field == 'autoResponders':
                     guild = number(key)
                     if not isinstance(value, list):
@@ -221,8 +241,8 @@ def build_plan(data):
                         try:
                             trigger = text_value(item['trigger'], 200).strip().lower()
                             response = text_value(item['response'], 1900)
-                            add('responders', 'INSERT OR IGNORE INTO phrase_responders VALUES (?,?,?,?)',
-                                (guild, trigger, response, int(bool(item.get('exact')))))
+                            upsert('responders', 'phrase_responders', ('guild_id', 'trigger', 'response', 'exact'),
+                                   (guild, trigger, response, int(bool(item.get('exact')))), ('guild_id', 'trigger'))
                         except (KeyError, TypeError, ValueError):
                             reject('guild_configs.autoResponders.invalid')
             except (ValueError, TypeError, KeyError, OverflowError):
@@ -236,7 +256,7 @@ def build_plan(data):
 
 def preview(connection, plan):
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required = {statement.split(' INTO ', 1)[1].split(' ', 1)[0].split('(', 1)[0] for _, statement, _ in plan}
+    required = {(statement.split(' INTO ', 1)[1] if ' INTO ' in statement else statement.split(' FROM ', 1)[1]).split(' ', 1)[0].split('(', 1)[0] for _, statement, _ in plan}
     missing = sorted(required - tables)
     if missing:
         raise ValueError('Current database is missing tables; start the bot once before importing: ' + ', '.join(missing))
@@ -277,11 +297,12 @@ def main():
     parser.add_argument('--apply', action='store_true', help='apply supported records')
     parser.add_argument('--bot-stopped', action='store_true', help='confirm every bot instance is stopped')
     parser.add_argument('--allow-partial', action='store_true', help='accept the reported unsupported categories')
+    parser.add_argument('--overwrite', action='store_true', help='replace matching supported records')
     args = parser.parse_args()
     lock = None
     try:
         data = read_export(args.export)
-        plan, unsupported = build_plan(data)
+        plan, unsupported = build_plan(data, overwrite=args.overwrite)
         if args.apply:
             if not args.bot_stopped:
                 raise ValueError('Stop every bot instance and pass --bot-stopped.')

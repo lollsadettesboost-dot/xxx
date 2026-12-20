@@ -50,7 +50,7 @@ class OwnerExtras(commands.Cog):
     @database.command(name='read', aliases=['import'])
     @commands.is_owner()
     async def database_read(self, ctx):
-        """Stage a private bot database ZIP for offline restoration."""
+        """Read a source JSON export or stage a current database ZIP."""
         attachments = ctx.message.attachments
         reference = ctx.message.reference
         if not attachments and reference:
@@ -62,10 +62,10 @@ class OwnerExtras(commands.Cog):
                     original = None
             attachments = getattr(original, 'attachments', [])
         if not attachments:
-            return await ctx.send(view=error('Attach or reply to a ZIP produced by `db export` or `dev backup`.'))
+            return await ctx.send(view=error('Attach or reply to a source JSON/JSON.gz export or a current database ZIP.'))
         attachment = attachments[0]
         if attachment.filename.lower().endswith(('.json', '.json.gz')):
-            return await self.stage_legacy(ctx, attachment)
+            return await self.stage_legacy(ctx, attachment, confirm_restore=True)
         if not attachment.filename.lower().endswith('.zip') or not 0 < attachment.size <= MAX_ARCHIVE:
             return await ctx.send(view=error('Choose a database backup ZIP up to 24 MB.'))
         try:
@@ -101,7 +101,7 @@ class OwnerExtras(commands.Cog):
             return await ctx.send(view=error('Could not validate or privately stage this backup. Its database schema must match the current bot.'))
         await ctx.send(view=success('Backup staged privately. Offline restore instructions were sent by DM.'))
 
-    async def stage_legacy(self, ctx, attachment):
+    async def stage_legacy(self, ctx, attachment, *, confirm_restore=False):
         """Privately stage and inspect a JavaScript bot database export."""
         if not 0 < attachment.size <= MAX_ARCHIVE:
             return await ctx.send(view=error('Choose a JSON export up to 24 MB.'))
@@ -122,19 +122,20 @@ class OwnerExtras(commands.Cog):
                 file.flush()
                 os.fsync(file.fileno())
             def inspect():
-                plan, unsupported = build_plan(read_export(path))
+                plan, unsupported = build_plan(read_export(path), overwrite=confirm_restore)
                 target = current_database()
                 with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
                     supported = preview(connection, plan)
-                return supported, unsupported
-            supported, unsupported = await asyncio.to_thread(inspect)
+                return plan, supported, unsupported
+            plan, supported, unsupported = await asyncio.to_thread(inspect)
             safe = lambda value: discord.utils.escape_mentions(discord.utils.escape_markdown(str(value)))
             ready = ', '.join(f'{safe(name)}: {count}' for name, count in supported.items()) or 'None'
             pending = ', '.join(f'{safe(name)}: {count}' for name, count in unsupported.items()) or 'None'
             command = f'db importlegacy {path}' + (' partial' if unsupported else '')
-            text = (f'### Legacy Import Preview\n**Supported:** {ready[:1100]}\n**Needs review:** {pending[:1500]}\n'
-                    f'Use `{command}` to review and confirm. Existing records are preserved. '
-                    'Partial import leaves unsupported data in the original export.')
+            instructions = ('Use the confirmation button in the original channel to overwrite matching supported data. '
+                            if confirm_restore else f'Use `{command}` to review and confirm. Existing records are preserved. ')
+            text = (f'### Legacy Import Preview\n**Supported operations:** {ready[:1100]}\n**Needs review:** {pending[:1500]}\n'
+                    f'{instructions}Unsupported data remains in the original export.')
             await ctx.author.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
         except asyncio.CancelledError:
             path.unlink(missing_ok=True)
@@ -142,7 +143,43 @@ class OwnerExtras(commands.Cog):
         except (ValueError, OSError, sqlite3.Error, discord.HTTPException):
             path.unlink(missing_ok=True)
             return await ctx.send(view=error('Could not inspect this export or send the private preview.'))
-        await ctx.send(view=success('Legacy export staged; the preview was sent by DM.'))
+        if not confirm_restore:
+            return await ctx.send(view=success('Legacy export staged; the preview was sent by DM.'))
+        if not plan:
+            return await ctx.send(view=error('No supported records were found. Check the private preview.'))
+
+        busy = False
+        async def confirm(interaction):
+            nonlocal busy
+            if busy or getattr(self.bot, 'maintenance_request', None):
+                return await interaction.response.send_message('Maintenance is already scheduled.', ephemeral=True)
+            if not await self.bot.is_owner(interaction.user):
+                return await interaction.response.send_message('Only the bot owner can restore data.', ephemeral=True)
+            busy = True
+            try:
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                try:
+                    snapshot, count = await asyncio.to_thread(backup_zip)
+                    if not count:
+                        raise ValueError('No database found for the safety backup.')
+                    await interaction.user.send(file=discord.File(snapshot, filename=f'pre-restore-{int(time.time())}.zip'))
+                except (ValueError, OSError, sqlite3.Error, discord.HTTPException):
+                    return await interaction.followup.send('Could not send a safety backup by DM. Restore cancelled.', ephemeral=True)
+                await schedule_maintenance(self.bot, interaction, {
+                    'kind': 'legacy', 'backup': str(path), 'partial': bool(unsupported),
+                    'overwrite': True, 'user_id': interaction.user.id,
+                }, deferred=True)
+            finally:
+                if not getattr(self.bot, 'maintenance_request', None):
+                    busy = False
+
+        warning = (f'**{len(unsupported)}** unsupported categories will not be imported; see the private preview. '
+                   if unsupported else '')
+        await ctx.send(view=confirm_view(ctx,
+            f'Restore supported data from this export? Matching current records will be overwritten. {warning}'
+            'A safety backup will be sent by DM first, and the bot will restart.',
+            'Confirm Partial Import' if unsupported else 'Confirm Restore', confirm,
+            on_cancel_text='Restore cancelled.', timeout=300))
 
     @database.command(name='legacy')
     @commands.is_owner()

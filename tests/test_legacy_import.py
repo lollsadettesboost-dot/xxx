@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -13,9 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
+import discord
 from tools import import_legacy
 from cogs.ownerextras import OwnerExtras
 from utils import db
+from utils.maintenance import maintenance_command
 
 
 def legacy_map(entries):
@@ -44,6 +47,11 @@ class LegacyImportTests(unittest.TestCase):
                 CREATE TABLE ping_on_join_channels (guild_id INTEGER, channel_id INTEGER, PRIMARY KEY(guild_id,channel_id));
                 CREATE TABLE afk (guild_id INTEGER, user_id INTEGER, reason TEXT, since INTEGER, PRIMARY KEY(guild_id,user_id));
                 CREATE TABLE highlights (user_id INTEGER, word TEXT, PRIMARY KEY(user_id,word));
+                CREATE TABLE birthday_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
+                CREATE TABLE user_tz (user_id INTEGER PRIMARY KEY, zone TEXT);
+                CREATE TABLE custom_responses (guild_id INTEGER, name TEXT, response TEXT, PRIMARY KEY(guild_id,name));
+                CREATE TABLE custom_aliases (guild_id INTEGER, name TEXT, target TEXT, PRIMARY KEY(guild_id,name));
+                CREATE TABLE phrase_responders (guild_id INTEGER, trigger TEXT, response TEXT, exact INTEGER, PRIMARY KEY(guild_id,trigger));
             ''')
             conn.execute('INSERT INTO economy_accounts(user_id,wallet) VALUES (1,999)')
             conn.execute('INSERT INTO ping_on_join VALUES (100,0)')
@@ -82,6 +90,11 @@ class LegacyImportTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 0)
         self.assertFalse(Path('data/restore-safety').exists())
 
+    def test_compressed_source_export_is_read_without_changes(self):
+        compressed = self.root / 'legacy.json.gz'
+        compressed.write_bytes(gzip.compress(self.export.read_bytes()))
+        self.assertEqual(import_legacy.read_export(compressed), import_legacy.read_export(self.export))
+
     def test_partial_import_preserves_existing_data_and_saves_backup(self):
         self.assertEqual(self.run_import('--apply', '--bot-stopped', '--allow-partial'), 0)
         with closing(sqlite3.connect('data/liability.db')) as conn, conn:
@@ -99,6 +112,69 @@ class LegacyImportTests(unittest.TestCase):
         with closing(sqlite3.connect('data/liability.db')) as conn, conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM levels').fetchone()[0], 1)
 
+    def test_confirmed_overwrite_replaces_matching_data_and_keeps_unrelated_fields(self):
+        with closing(sqlite3.connect('data/liability.db')) as conn, conn:
+            conn.execute('UPDATE economy_accounts SET bank=77,work=321 WHERE user_id=1')
+            conn.execute('INSERT INTO levels VALUES (100,1,5,10,999)')
+            conn.execute('INSERT INTO autoroles VALUES (100,201)')
+            conn.execute("INSERT INTO leveling_config VALUES (100,0,'Fancy')")
+            conn.execute("INSERT INTO highlights VALUES (1,'old')")
+        self.assertEqual(self.run_import('--apply', '--bot-stopped', '--allow-partial', '--overwrite'), 0)
+        with closing(sqlite3.connect('data/liability.db')) as conn, conn:
+            self.assertEqual(conn.execute('SELECT wallet,bank,daily,work FROM economy_accounts WHERE user_id=1').fetchone(), (100, 77, 1, 321))
+            self.assertEqual(conn.execute('SELECT level,xp,total FROM levels WHERE guild_id=100 AND user_id=1').fetchone(), (1, 38, 138))
+            self.assertEqual(conn.execute('SELECT role_id FROM autoroles WHERE guild_id=100').fetchall(), [(200,)])
+            self.assertEqual(conn.execute('SELECT channel_id FROM ping_on_join_channels WHERE guild_id=100').fetchall(), [(202,)])
+            self.assertEqual(conn.execute('SELECT enabled FROM ping_on_join WHERE guild_id=100').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT enabled,style FROM leveling_config WHERE guild_id=100').fetchone(), (1, 'Fancy'))
+            self.assertEqual(conn.execute('SELECT word FROM highlights WHERE user_id=1').fetchall(), [('hello',)])
+        backups = list(Path('data/restore-safety').glob('legacy-import-*.db'))
+        self.assertEqual(len(backups), 1)
+        with closing(sqlite3.connect(backups[0])) as backup:
+            self.assertEqual(backup.execute('SELECT wallet,bank FROM economy_accounts WHERE user_id=1').fetchone(), (999, 77))
+            self.assertEqual(backup.execute('SELECT role_id FROM autoroles WHERE guild_id=100').fetchall(), [(201,)])
+        self.assertEqual(self.export.read_bytes(), self.before)
+
+    def test_overwrite_rejects_invalid_highlight_set_without_deleting_existing_data(self):
+        source = {'highlights': legacy_map([['1', ['valid', 42]]])}
+        self.export.write_text(json.dumps({'data': {key: json.dumps(value) for key, value in source.items()}}))
+        with closing(sqlite3.connect('data/liability.db')) as conn, conn:
+            conn.execute("INSERT INTO highlights VALUES (1,'old')")
+        self.assertEqual(self.run_import('--apply', '--bot-stopped', '--allow-partial', '--overwrite'), 0)
+        with closing(sqlite3.connect('data/liability.db')) as conn:
+            self.assertEqual(conn.execute('SELECT word FROM highlights WHERE user_id=1').fetchall(), [('old',)])
+
+    def test_failed_overwrite_rolls_back_all_changes(self):
+        with closing(sqlite3.connect('data/liability.db')) as conn, conn:
+            conn.execute("CREATE TRIGGER fail_level BEFORE INSERT ON levels BEGIN SELECT RAISE(ABORT, 'failure'); END")
+        self.assertEqual(self.run_import('--apply', '--bot-stopped', '--allow-partial', '--overwrite'), 1)
+        with closing(sqlite3.connect('data/liability.db')) as conn:
+            self.assertEqual(conn.execute('SELECT wallet FROM economy_accounts WHERE user_id=1').fetchone()[0], 999)
+        self.assertEqual(len(list(Path('data/restore-safety').glob('legacy-import-*.db'))), 1)
+
+    def test_overwrite_updates_other_supported_settings(self):
+        with closing(sqlite3.connect('data/liability.db')) as conn, conn:
+            conn.executescript('''
+                INSERT INTO birthday_channels VALUES (100,201);
+                INSERT INTO user_tz VALUES (1,'UTC');
+                INSERT INTO custom_responses VALUES (100,'hi','old');
+                INSERT INTO custom_aliases VALUES (100,'hey','old');
+                INSERT INTO phrase_responders VALUES (100,'hi','old',0);
+            ''')
+        cfg = {'birthdayChannel': legacy_map([['100','202']]),
+               'userTimezones': legacy_map([['1','Europe/Rome']]),
+               'customCommands': legacy_map([['100-hi','new']]),
+               'aliases': legacy_map([['100-hey','ping']]),
+               'autoResponders': legacy_map([['100',[{'trigger':'hi','response':'new','exact':True}]]])}
+        self.export.write_text(json.dumps({'data': {'guild_configs': json.dumps(cfg)}}))
+        self.assertEqual(self.run_import('--apply', '--bot-stopped', '--overwrite'), 0)
+        with closing(sqlite3.connect('data/liability.db')) as conn:
+            self.assertEqual(conn.execute('SELECT channel_id FROM birthday_channels').fetchone()[0], 202)
+            self.assertEqual(conn.execute('SELECT zone FROM user_tz').fetchone()[0], 'Europe/Rome')
+            self.assertEqual(conn.execute('SELECT response FROM custom_responses').fetchone()[0], 'new')
+            self.assertEqual(conn.execute('SELECT target FROM custom_aliases').fetchone()[0], 'ping')
+            self.assertEqual(conn.execute('SELECT response,exact FROM phrase_responders').fetchone(), ('new', 1))
+
 
 class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -110,7 +186,7 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
         payload = json.dumps({'data': {key: json.dumps(value) for key, value in source.items()}}).encode()
         attachment = SimpleNamespace(filename='backup.json', size=len(payload), read=AsyncMock(return_value=payload))
         self.author = SimpleNamespace(id=12, send=AsyncMock())
-        self.ctx = SimpleNamespace(author=self.author, message=SimpleNamespace(attachments=[attachment]), send=AsyncMock())
+        self.ctx = SimpleNamespace(author=self.author, message=SimpleNamespace(attachments=[attachment], reference=None), send=AsyncMock())
         self.cog = OwnerExtras(SimpleNamespace(is_owner=AsyncMock(return_value=True)))
 
     async def asyncTearDown(self):
@@ -138,3 +214,90 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
             await confirm.callback(interaction)
             schedule.assert_awaited_once()
             self.assertTrue(schedule.await_args.args[2]['partial'])
+
+    async def test_db_read_confirms_partial_overwrite_from_attachment(self):
+        with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
+            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        private = str(self.author.send.await_args.kwargs['view'].to_components())
+        self.assertIn('polls', private)
+        self.assertNotIn('private text', private)
+        view = self.ctx.send.await_args.kwargs['view']
+        self.assertEqual(view.timeout, 300)
+        text = str(view.to_components())
+        self.assertIn('overwritten', text)
+        self.assertIn('unsupported', text)
+        confirm = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Confirm Partial Import')
+        intruder = SimpleNamespace(user=SimpleNamespace(id=99), response=SimpleNamespace(send_message=AsyncMock()))
+        with patch('cogs.ownerextras.schedule_maintenance', new=AsyncMock()) as schedule:
+            await confirm.callback(intruder)
+            schedule.assert_not_awaited()
+            interaction = SimpleNamespace(user=self.author, response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                                          followup=SimpleNamespace(send=AsyncMock()))
+            await confirm.callback(interaction)
+            request = schedule.await_args.args[2]
+            self.assertTrue(schedule.await_args.kwargs['deferred'])
+        self.assertTrue(request['partial'])
+        self.assertTrue(request['overwrite'])
+        self.assertEqual(self.author.send.await_count, 2)
+        self.assertTrue(self.author.send.await_args.kwargs['file'].filename.startswith('pre-restore-'))
+        command = maintenance_command(request)
+        self.assertIn('--allow-partial', command)
+        self.assertIn('--overwrite', command)
+
+    async def test_db_read_stops_if_safety_backup_fails(self):
+        with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
+            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        view = self.ctx.send.await_args.kwargs['view']
+        confirm = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Confirm Partial Import')
+        interaction = SimpleNamespace(user=self.author, response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                                      followup=SimpleNamespace(send=AsyncMock()))
+        with patch('cogs.ownerextras.backup_zip', side_effect=OSError('unavailable')), \
+                patch('cogs.ownerextras.schedule_maintenance', new=AsyncMock()) as schedule:
+            await confirm.callback(interaction)
+        schedule.assert_not_awaited()
+        self.assertIn('cancelled', interaction.followup.send.await_args.args[0])
+
+    async def test_db_read_stops_if_backup_cannot_be_sent(self):
+        with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
+            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        confirm = next(item for item in self.ctx.send.await_args.kwargs['view'].walk_children()
+                       if getattr(item, 'label', None) == 'Confirm Partial Import')
+        interaction = SimpleNamespace(user=self.author, response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                                      followup=SimpleNamespace(send=AsyncMock()))
+        self.author.send.side_effect = discord.HTTPException(SimpleNamespace(status=403, reason='Forbidden'), 'DM blocked')
+        with patch('cogs.ownerextras.schedule_maintenance', new=AsyncMock()) as schedule:
+            await confirm.callback(interaction)
+        schedule.assert_not_awaited()
+        self.assertIn('cancelled', interaction.followup.send.await_args.args[0])
+
+    async def test_db_read_inspects_actual_database_schema(self):
+        await db.conn.execute('''CREATE TABLE economy_accounts (user_id INTEGER PRIMARY KEY, wallet INTEGER DEFAULT 0,
+            bank INTEGER DEFAULT 0, daily INTEGER DEFAULT 0, weekly INTEGER DEFAULT 0,
+            monthly INTEGER DEFAULT 0, work INTEGER DEFAULT 0, crime INTEGER DEFAULT 0)''')
+        await db.conn.commit()
+        await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        preview = str(self.author.send.await_args.kwargs['view'].to_components())
+        self.assertIn('economy', preview)
+        self.assertIn('polls', preview)
+        self.assertIn('Confirm Partial Import', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_db_read_accepts_replied_to_export(self):
+        attachment = self.ctx.message.attachments[0]
+        self.ctx.message.attachments = []
+        self.ctx.message.reference = SimpleNamespace(resolved=SimpleNamespace(attachments=[attachment]))
+        with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
+            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        attachment.read.assert_awaited_once()
+        self.assertIn('Confirm Partial Import', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_owner_status_is_checked_again_before_safety_backup(self):
+        with patch('cogs.ownerextras.preview', return_value=Counter({'economy': 1})):
+            await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        self.cog.bot.is_owner.return_value = False
+        confirm = next(item for item in self.ctx.send.await_args.kwargs['view'].walk_children()
+                       if getattr(item, 'label', None) == 'Confirm Partial Import')
+        interaction = SimpleNamespace(user=self.author, response=SimpleNamespace(send_message=AsyncMock()))
+        with patch('cogs.ownerextras.backup_zip') as backup:
+            await confirm.callback(interaction)
+        backup.assert_not_called()
+        self.assertEqual(self.author.send.await_count, 1)
