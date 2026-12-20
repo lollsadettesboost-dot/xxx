@@ -390,7 +390,7 @@ class Tickets(commands.Cog):
                 async def done(mi, vals):
                     qs = [v.strip() for v in vals if v and v.strip()]
                     await db.execute("UPDATE ticket_categories SET questions=? WHERE id=?", json.dumps(qs), cat_id)
-                    await mi.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} | **{len(qs)}** question(s) saved for **{name}**."),
+                    await mi.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} · **{len(qs)}** question(s) saved for **{name}**."),
                                                               row(button("Add Another Category", s.guard(another), discord.ButtonStyle.primary))))
                 await i.response.send_modal(TextModal("Add Questions (up to 5)", [("Question 1 *", None, False, True, "e.g. Describe your issue (add * at end = required)")] +
                                                       [(f"Question {n} (optional)", None, False, False, "Leave blank to skip") for n in range(2, 6)], done))
@@ -472,7 +472,7 @@ class Tickets(commands.Cog):
         if await self._in_ticket(ctx):
             advanced = self.bot.get_cog('TicketPanels')
             message = 'Closing this ticket...' if advanced and await advanced.is_advanced(ctx.channel.id) else 'Closing this ticket in 5 seconds...'
-            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} | {message}"), timeout=None))
+            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} · {message}"), timeout=None))
             await self.close(ctx.channel, ctx.author)
 
     @commands.command(name="tc", extras={"perm": "Support Role / Ticket Owner"})
@@ -705,7 +705,7 @@ class Tickets(commands.Cog):
         elif cid == "tkt:close":
             if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):
                 return await i.response.send_message("You can't close this ticket.", ephemeral=True)
-            await i.response.send_message(view=panel(ui.TextDisplay(f"{E.WARN} | Closing this ticket in 5 seconds..."), timeout=None))
+            await i.response.send_message(view=panel(ui.TextDisplay(f"{E.WARN} · Closing this ticket in 5 seconds..."), timeout=None))
             await self.close(i.channel, i.user)
         elif cid == "tkt:transcript":
             if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):

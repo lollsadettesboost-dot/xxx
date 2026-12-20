@@ -1,0 +1,124 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+from discord.ext import commands
+
+from cogs.errors import Errors
+from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, UsageHelpButton,
+                       category_view, command_categories, command_view, main_panel, show_usage)
+from utils.ui import ACCENT, error, success
+
+
+def contents(view):
+    return str(view.to_components())
+
+
+def children(view, type_):
+    return [item for item in view.walk_children() if isinstance(item, type_)]
+
+
+class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bot = commands.Bot(command_prefix='!', intents=discord.Intents.none(), help_command=None)
+        self.bot._connection.user = SimpleNamespace(display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))
+
+        @commands.group(name='ban', invoke_without_command=True,
+                        extras={'perm': 'Ban Members', 'usage': 'ban <@user> [reason]'})
+        async def ban(ctx, user: str):
+            """Ban a user."""
+
+        @ban.command(name='hard')
+        async def hard(ctx, user: str):
+            """Permanently ban a user."""
+
+        @commands.command(name='unlisted')
+        async def unlisted(ctx):
+            pass
+
+        @commands.command(name='hidden', hidden=True)
+        async def hidden(ctx):
+            pass
+
+        self.bot.add_command(ban)
+        self.bot.add_command(unlisted)
+        self.bot.add_command(hidden)
+        self.ctx = SimpleNamespace(bot=self.bot, prefix='!', clean_prefix='!', command=ban,
+                                   author=SimpleNamespace(id=42, mention='<@42>'), send=AsyncMock())
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    async def test_home_and_categories_list_registered_commands_and_actual_counts(self):
+        panel = main_panel(self.ctx)
+        payload = contents(panel)
+        self.assertIn('liability', payload)
+        self.assertIn('Commands · `3`', payload)
+        self.assertIn('Prefix · `!`', payload)
+        self.assertIn('attachment://banner_liability.png', payload)
+        self.assertEqual(panel.children[0].accent_colour, ACCENT)
+        select = children(panel, CategorySelect)[0]
+        self.assertLessEqual(len(select.options), 25)
+        self.assertEqual(next(x for x in select.options if x.value == 'Moderation').description, '2 commands')
+        self.assertIn('`ban`', contents(category_view(self.ctx, 'Moderation')))
+        self.assertIn('`unlisted`', contents(category_view(self.ctx, 'Utility')))
+        self.assertNotIn('`hidden`', contents(category_view(self.ctx, 'Utility')))
+        self.assertEqual([x.value for x in select.options], [
+            'Home', 'General', 'Information', 'Moderation', 'Server', 'Utility', 'Socials',
+            'Last.fm', 'Security', 'Fun', 'Economy', 'Voice', 'Manipulation', 'Music'])
+        self.assertEqual(sum(len(v) for v in command_categories(self.bot).values()), 2)
+
+    async def test_missing_argument_card_and_private_help_button(self):
+        parameter = self.ctx.command.clean_params['user']
+        self.ctx.cog = None
+        await Errors(self.bot).on_command_error(self.ctx, commands.MissingRequiredArgument(parameter))
+        view = self.ctx.send.await_args.kwargs['view']
+        payload = contents(view)
+        self.assertIn('<@42> · You need to provide `user`', payload)
+        self.assertIn('**Usage** `!ban <@user> [reason]`', payload)
+        self.assertIn('Example:', payload)
+        button = children(view, UsageHelpButton)[0]
+        interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
+        await button.callback(interaction)
+        self.assertTrue(interaction.response.send_message.await_args.kwargs['ephemeral'])
+        self.assertIn('Ban Members', contents(interaction.response.send_message.await_args.kwargs['view']))
+
+    async def test_bad_arguments_and_manual_usage_remain_actionable(self):
+        self.ctx.cog = None
+        await Errors(self.bot).on_command_error(self.ctx, commands.BadArgument('invalid'))
+        self.assertIn('check the arguments', contents(self.ctx.send.await_args.kwargs['view']))
+        await show_usage(self.ctx)
+        self.assertIn('command usage', contents(self.ctx.send.await_args.kwargs['view']))
+
+    async def test_details_navigate_subcommands_and_protect_public_controls(self):
+        view = command_view(self.ctx, self.ctx.command)
+        self.assertIn('Page 1/2', contents(view))
+        self.assertIn('Syntax: !ban <@user> [reason]', contents(view))
+        next_button = children(view, CommandNavButton)[1]
+        interaction = SimpleNamespace(user=SimpleNamespace(id=42), response=SimpleNamespace(edit_message=AsyncMock()))
+        await next_button.callback(interaction)
+        self.assertIn('ban hard', contents(interaction.response.edit_message.await_args.kwargs['view']))
+        other = SimpleNamespace(user=SimpleNamespace(id=99), response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(other))
+        self.assertTrue(other.response.send_message.await_args.kwargs['ephemeral'])
+
+    async def test_category_selection_is_private_and_close_deletes_message(self):
+        select = children(main_panel(self.ctx), CategorySelect)[0]
+        select._values = ['Moderation']
+        interaction = SimpleNamespace(message=SimpleNamespace(flags=SimpleNamespace(ephemeral=False)),
+                                      response=SimpleNamespace(send_message=AsyncMock()))
+        await select.callback(interaction)
+        self.assertTrue(interaction.response.send_message.await_args.kwargs['ephemeral'])
+        self.assertIn('`ban`', contents(interaction.response.send_message.await_args.kwargs['view']))
+        close = children(command_view(self.ctx, self.ctx.command), CommandCloseButton)[0]
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()),
+                                      message=SimpleNamespace(delete=AsyncMock()))
+        await close.callback(interaction)
+        interaction.response.defer.assert_awaited_once()
+        interaction.message.delete.assert_awaited_once()
+
+    async def test_shared_feedback_preserves_custom_emoji_and_message(self):
+        from utils import emojis
+        self.assertIn(f'{emojis.TICK} · Saved', contents(success('Saved')))
+        self.assertIn(f'{emojis.CROSS} · Failed', contents(error('Failed')))

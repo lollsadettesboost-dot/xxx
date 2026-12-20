@@ -66,7 +66,7 @@ class Automation(commands.Cog):
             async def cb(i):
                 await db.execute("INSERT OR REPLACE INTO autoresponders VALUES (?, ?, ?, ?)", i.guild_id, keyword, response, 10 if delete else 0)
                 self.responders.setdefault(i.guild_id, {})[keyword] = (response, 10 if delete else 0)
-                await i.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} | autoresponder `{keyword}` created."), timeout=None))
+                await i.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} · autoresponder `{keyword}` created."), timeout=None))
             return s.guard(cb)
         await ctx.send(view=panel(ui.TextDisplay("Should the bot delete its response\nautomatically after 10 seconds?"),
                                   row(button("Yes", choose(True), discord.ButtonStyle.success), button("No", choose(False), discord.ButtonStyle.danger))))
@@ -80,7 +80,7 @@ class Automation(commands.Cog):
             return await ctx.send(view=error(f"No autoresponder named `{keyword}`."))
         await db.execute("DELETE FROM autoresponders WHERE guild_id=? AND keyword=?", ctx.guild.id, keyword)
         self.responders[ctx.guild.id].pop(keyword, None)
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | autoresponder `{keyword}` removed."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoresponder `{keyword}` removed."), timeout=None))
 
     @autoresponder.command(name="list", extras={"perm": "None"})
     async def ar_list(self, ctx):
@@ -115,7 +115,7 @@ class Automation(commands.Cog):
             return await ctx.send(view=error("You can have up to 50 phrase responders."))
         await db.execute("INSERT OR REPLACE INTO phrase_responders VALUES (?, ?, ?, ?)", ctx.guild.id, trigger, response, int(exact))
         existing[trigger] = (response, exact)
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | Phrase responder `{trigger}` saved."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · Phrase responder `{trigger}` saved."), timeout=None))
 
     @autorespond.command(name="remove", aliases=["delete"], extras={"perm": "Manage Server", "usage": "autorespond remove <trigger>"})
     @commands.has_permissions(manage_guild=True)
@@ -127,7 +127,7 @@ class Automation(commands.Cog):
             return await ctx.send(view=error("No phrase responder with that trigger."))
         await db.execute("DELETE FROM phrase_responders WHERE guild_id=? AND trigger=?", ctx.guild.id, trigger)
         del existing[trigger]
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | Phrase responder `{trigger}` removed."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · Phrase responder `{trigger}` removed."), timeout=None))
 
     @autorespond.command(name="list", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -162,7 +162,7 @@ class Automation(commands.Cog):
                 existing.append((trigger, emoji))
         if full:
             return await ctx.send(view=error("You can have up to 50 reaction triggers."))
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | Reaction trigger `{trigger}` saved."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · Reaction trigger `{trigger}` saved."), timeout=None))
 
     @reactiontrigger.command(name="remove", extras={"perm": "Manage Server", "usage": "reactiontrigger remove <trigger>"})
     @commands.has_permissions(manage_guild=True)
@@ -177,7 +177,7 @@ class Automation(commands.Cog):
                 self.reaction_triggers[ctx.guild.id] = [item for item in existing if item[0] != trigger]
         if not found:
             return await ctx.send(view=error("No reaction trigger with that name."))
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | Reaction trigger `{trigger}` removed."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · Reaction trigger `{trigger}` removed."), timeout=None))
 
     @reactiontrigger.command(name="list", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -204,7 +204,7 @@ class Automation(commands.Cog):
             return await show_usage(ctx)
         await db.execute("INSERT OR REPLACE INTO autoreacts VALUES (?, ?, ?)", ctx.guild.id, keyword, emoji)
         self.reacts.setdefault(ctx.guild.id, {})[keyword] = emoji
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | autoreact `{keyword}` created with {emoji}."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoreact `{keyword}` created with {emoji}."), timeout=None))
 
     @autoreact.command(name="remove", extras={"perm": "Manage Server", "usage": "autoreact remove <keyword>"})
     @commands.has_permissions(manage_guild=True)
@@ -215,7 +215,7 @@ class Automation(commands.Cog):
             return await ctx.send(view=error(f"No autoreact named `{keyword}`."))
         await db.execute("DELETE FROM autoreacts WHERE guild_id=? AND keyword=?", ctx.guild.id, keyword)
         self.reacts[ctx.guild.id].pop(keyword, None)
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | autoreact `{keyword}` removed."), timeout=None))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoreact `{keyword}` removed."), timeout=None))
 
     @autoreact.command(name="list", extras={"perm": "None"})
     async def re_list(self, ctx):
@@ -241,7 +241,7 @@ class Automation(commands.Cog):
                     return await ctx.send(view=error("Couldn't remove the existing sticky message."))
                 await db.execute("DELETE FROM sticky_messages WHERE channel_id=?", channel_id)
                 self.stickies.pop(channel_id, None)
-                return await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} | Sticky message removed."), timeout=None))
+                return await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · Sticky message removed."), timeout=None))
             content = content.strip()
             if not content or len(content) > 1900:
                 return await show_usage(ctx)
