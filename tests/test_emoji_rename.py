@@ -7,6 +7,7 @@ import discord
 from unittest.mock import AsyncMock, patch
 
 from cogs.owner import EmojiRenameError, EmojiTools
+from utils import emojis as E
 
 
 class FakeEmoji:
@@ -97,6 +98,65 @@ class EmojiRenameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('rename rejected', failed[0])
         self.bot.create_application_emoji.assert_not_awaited()
         emoji.delete.assert_not_awaited()
+
+    async def test_startup_recovers_missing_file_without_uploading(self):
+        self.reload_patch.stop()
+        original_tick, original_loading = E.TICK, E.LOADING
+        self.addCleanup(setattr, E, 'TICK', original_tick)
+        self.addCleanup(setattr, E, 'LOADING', original_loading)
+        first = FakeEmoji('hedwig_tick', 123)
+        animated = FakeEmoji('liability_loading', 456, animated=True)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[first, animated])
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'false'}):
+            await self.tools.on_ready()
+        self.assertEqual(self.tools._load(), {'tick': '<:liability_tick:123>',
+                                               'loading': '<a:liability_loading:456>'})
+        self.assertEqual(E.TICK, '<:liability_tick:123>')
+        self.assertEqual(E.LOADING, '<a:liability_loading:456>')
+        self.bot.create_application_emoji.assert_not_awaited()
+        first.delete.assert_not_awaited()
+        animated.delete.assert_not_awaited()
+
+    async def test_recovers_partial_map_without_overwriting_saved_slot(self):
+        first = FakeEmoji('liability_tick', 123)
+        saved = FakeEmoji('other_custom', 456)
+        loading = FakeEmoji('liability_loading', 789, animated=True)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[first, saved, loading])
+        self.tools._save({'tick': str(saved)})
+        await self.tools.on_ready()
+        self.assertEqual(self.tools._load(), {'tick': str(saved), 'loading': str(loading)})
+        self.bot.create_application_emoji.assert_not_awaited()
+
+    async def test_rename_failure_still_restores_existing_reference(self):
+        emoji = FakeEmoji('hedwig_tick', 123)
+        emoji.edit.side_effect = discord.HTTPException(SimpleNamespace(status=400, reason='Bad Request'), 'rejected')
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[emoji])
+        await self.tools.on_ready()
+        self.assertEqual(self.tools._load(), {'tick': '<:hedwig_tick:123>'})
+        self.bot.create_application_emoji.assert_not_awaited()
+        emoji.delete.assert_not_awaited()
+
+    async def test_ambiguous_names_do_not_get_selected_or_uploaded(self):
+        first = FakeEmoji('liability_tick', 123)
+        second = FakeEmoji('liability_tick', 456)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[first, second])
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+        self.assertFalse(os.path.exists('data/emojis.json'))
+        self.bot.create_application_emoji.assert_not_awaited()
+        first.delete.assert_not_awaited()
+        second.delete.assert_not_awaited()
+
+    async def test_invalid_saved_map_is_preserved(self):
+        os.mkdir('data')
+        with open('data/emojis.json', 'w') as file:
+            file.write('{broken')
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[FakeEmoji('hedwig_tick', 123)])
+        await self.tools.on_ready()
+        with open('data/emojis.json') as file:
+            self.assertEqual(file.read(), '{broken')
+        self.bot.fetch_application_emojis.assert_not_awaited()
+        self.bot.create_application_emoji.assert_not_awaited()
 
     async def test_repairs_saved_reference_after_interrupted_rename(self):
         emoji = FakeEmoji('liability_tick', 123)
