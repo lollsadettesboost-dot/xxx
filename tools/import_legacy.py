@@ -165,6 +165,64 @@ def build_plan(data, *, overwrite=False):
     def reject(category):
         unsupported[category] += 1
 
+    legacy_panels = mapping(data.get('legacy_ticket_panels', {}), 'guild_configs._generalCfg.invalid')
+    for guild, config in legacy_panels.items():
+        try:
+            from utils.legacy_ticket import legacy_panel_id
+            guild = number(guild)
+            panels, mod_role = config.get('ticketPanels', []), config.get('modRoleId')
+            if not isinstance(panels, list) or len(panels) > 10000:
+                raise ValueError('Invalid ticket panels.')
+            mod_role = number(mod_role) if mod_role else None
+            try:
+                no_response, inactivity, counter = config.get('noResponseMinutes', 15), config.get('inactivityMinutes', 120), config.get('ticketCounter', 0)
+                if (type(no_response) is not int or not 1 <= no_response <= 10080 or
+                        type(inactivity) is not int or not 1 <= inactivity <= 10080 or
+                        type(counter) is not int or not 0 <= counter < MAX_ID):
+                    raise ValueError('Invalid ticket settings.')
+                log_channel = number(config['logChannelId']) if config.get('logChannelId') else None
+                add('ticket_legacy.settings', 'INSERT INTO ticket_panel_settings (guild_id,no_response,inactivity,counter,log_channel) '
+                    'VALUES (?,?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET counter=MAX(ticket_panel_settings.counter,excluded.counter)',
+                    (guild, no_response, inactivity, counter, log_channel))
+            except (ValueError, TypeError, KeyError, OverflowError):
+                reject('guild_configs._generalCfg.ticketSettings.invalid')
+            for index, panel in enumerate(panels):
+                try:
+                    deleted = panel.get('deleted', False)
+                    if type(deleted) is not bool:
+                        raise ValueError('Invalid ticket panel state.')
+                    if deleted:
+                        continue
+                    name = text_value(panel.get('name') or 'Support', 256)
+                    description = panel.get('description') or ''
+                    emoji, label = panel.get('buttonEmoji') or '', panel.get('buttonLabel') or ''
+                    style = (panel.get('buttonColor') or 'Success').lower()
+                    roles, categories = panel.get('supportRoles') or [], panel.get('categories') or []
+                    if (not isinstance(description, str) or len(description) > 3500 or
+                            not isinstance(emoji, str) or len(emoji) > 200 or
+                            not isinstance(label, str) or len(label) > 80 or style not in ('primary', 'secondary', 'success', 'danger') or
+                            not isinstance(roles, list) or len(roles) > 20 or not isinstance(categories, list) or len(categories) > 25):
+                        raise ValueError('Invalid ticket panel.')
+                    roles = list(dict.fromkeys([*(number(role) for role in roles), *([mod_role] if mod_role else [])]))
+                    parsed = []
+                    for category in categories:
+                        category_name, category_emoji = text_value(category.get('name') or 'Ticket', 80), category.get('emoji') or ''
+                        if not isinstance(category_emoji, str) or len(category_emoji) > 200:
+                            raise ValueError('Invalid ticket category.')
+                        parsed.append({'name': category_name, 'emoji': category_emoji})
+                    value = {'name': name, 'description': description, 'label': label or ('' if emoji else name[:80]),
+                             'emoji': emoji, 'style': style,
+                             'parent': number(panel.get('categoryId') or config.get('categoryId')) if panel.get('categoryId') or config.get('categoryId') else None,
+                             'transcript': number(panel['transcriptChannelId']) if panel.get('transcriptChannelId') else None,
+                             'panel_channel': number(panel['panelChannelId']) if panel.get('panelChannelId') else None,
+                             'categories': parsed, 'roles': roles, 'legacy_index': index}
+                    add('ticket_legacy.panel', 'INSERT OR IGNORE INTO ticket_panels (id,guild_id,data,deleted) VALUES (?,?,?,0)',
+                        (legacy_panel_id(guild, index), guild, json.dumps(value, ensure_ascii=False)))
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    reject('guild_configs._generalCfg.ticketPanels.invalid')
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            reject('guild_configs._generalCfg.ticketPanels.invalid')
+
     for guild, config in mapping(data.get('scraper_cfg', {}), 'scraper_cfg.invalid').items():
         try:
             guild = number(guild)
@@ -439,7 +497,7 @@ def build_plan(data, *, overwrite=False):
              'pingOnJoinConfig', 'levelingEnabled', 'welcomeConfig', 'goodbyeConfig', 'joinToCreate',
              'starboardConfig', 'bumpReminder', 'counters', 'moderationEnabled', 'moderationCustom',
              'disabledCommands', 'ignoreList', 'reactionTriggers', 'antiraidConfig', 'blacklistWords',
-             'confessions', 'fakePerms', 'antinukeConfig', 'filterConfig', 'ketoConfig'}
+             'confessions', 'fakePerms', 'antinukeConfig', 'filterConfig', 'ketoConfig', 'antiMinorsConfig'}
     for field, values in cfg.items():
         if field not in known:
             if values:
@@ -448,7 +506,26 @@ def build_plan(data, *, overwrite=False):
         values = mapping(values, 'guild_configs.' + field + '.invalid')
         for key, value in values.items():
             try:
-                if field == 'ketoConfig':
+                if field == 'antiMinorsConfig':
+                    guild = number(key)
+                    if not isinstance(value, dict):
+                        raise ValueError('Invalid age screening settings.')
+                    channels, media, whitelist = value.get('channels', []), value.get('requireAttach', []), value.get('whitelist', [])
+                    if not all(isinstance(items, list) for items in (channels, media, whitelist)) or whitelist:
+                        raise ValueError('Unsupported age screening settings.')
+                    channel_ids = [number(channel) for channel in channels]
+                    media_ids = [number(channel) for channel in media]
+                    log = number(value['logChannelId']) if value.get('logChannelId') else None
+                    role = number(value['modRoleId']) if value.get('modRoleId') else None
+                    add('age.config', 'INSERT OR IGNORE INTO age_config (guild_id,log_channel_id,role_id) '
+                        'SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM age_channels WHERE guild_id=?) '
+                        'AND NOT EXISTS (SELECT 1 FROM required_media_channels WHERE guild_id=?)',
+                        (guild, log, role, guild, guild))
+                    for channel in channel_ids:
+                        add('age.channels', 'INSERT OR IGNORE INTO age_channels (guild_id,channel_id) VALUES (?,?)', (guild, channel))
+                    for channel in media_ids:
+                        add('age.media', 'INSERT OR IGNORE INTO required_media_channels (channel_id,guild_id) VALUES (?,?)', (channel, guild))
+                elif field == 'ketoConfig':
                     guild = number(key)
                     if not isinstance(value, dict):
                         raise ValueError('Invalid keto settings.')
@@ -720,7 +797,8 @@ def build_plan(data, *, overwrite=False):
 
     for key, value in data.items():
         if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last',
-                       'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor') and value:
+                       'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor',
+                       'legacy_ticket_panels') and value:
             reject(key)
     return plan, unsupported
 
@@ -752,13 +830,17 @@ def preview(connection, plan):
 
 def execute_plan(connection, plan):
     """Apply a validated plan; keep existing notification jobs and targets intact."""
-    applied, conflicts, new_jobs, new_scrapers, new_keto = Counter(), Counter(), set(), set(), set()
+    applied, conflicts, new_jobs, new_scrapers, new_keto, new_age = Counter(), Counter(), set(), set(), set(), set()
     for category, statement, values in plan:
         if category == 'notify.targets' and values[0] not in new_jobs:
             continue
         if category == 'scraper.sources' and values[0] not in new_scrapers:
             continue
         if category == 'keto.channels' and values[0] not in new_keto:
+            continue
+        if category == 'age.channels' and values[0] not in new_age:
+            continue
+        if category == 'age.media' and values[1] not in new_age:
             continue
         cursor = connection.execute(statement, values)
         if cursor.rowcount > 0:
@@ -778,6 +860,11 @@ def execute_plan(connection, plan):
                 new_keto.add(values[0])
             else:
                 conflicts['guild_configs.ketoConfig'] += 1
+        elif category == 'age.config':
+            if cursor.rowcount:
+                new_age.add(values[0])
+            else:
+                conflicts['guild_configs.antiMinorsConfig'] += 1
         elif category == 'scraper.cursor' and cursor.rowcount == 0:
             conflicts['scraper_cursor.existing_or_missing'] += 1
         elif category in ('cases.records', 'warns.records', 'invite_tracker.records') and cursor.rowcount == 0:

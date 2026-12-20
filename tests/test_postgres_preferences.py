@@ -17,6 +17,7 @@ from discord.ext import commands
 
 import test_postgres_restore as pg_fixture
 from utils import db, postgres_preferences, postgres_restore
+from utils.legacy_ticket import legacy_panel_id
 
 
 def source_map(entries):
@@ -327,6 +328,85 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await db.execute('UPDATE keto_settings SET enabled=0 WHERE guild_id=?', 100)
         await self.synchronize()
         self.assertFalse(keto.configs[100]['enabled'])
+
+    async def test_age_settings_restore_after_previous_guild_import_and_refresh_caches(self):
+        saved = {'logChannelId': '201', 'modRoleId': '301',
+                 'channels': {'__type': 'Set', 'values': ['202']},
+                 'requireAttach': {'__type': 'Set', 'values': ['203']},
+                 'whitelist': {'__type': 'Set', 'values': []}}
+        cfg = {'antiMinorsConfig': source_map([['100', saved], ['101', saved],
+                                               ['102', {**saved, 'whitelist': {'__type': 'Set', 'values': ['9']}}]])}
+        await self.write_source({'guild_configs': cfg})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        raw, updated = rows['guild_configs']
+        digest = hashlib.sha256(('1\0' + updated + '\0' + raw).encode()).hexdigest()
+        await db.execute('CREATE TABLE source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        await db.execute('INSERT INTO source_import_revisions VALUES (?,?)', 'guild_configs', digest)
+        await db.execute('INSERT INTO age_config VALUES (?,?,?)', 101, 900, None)
+        await self.synchronize()
+        age = self.bot.get_cog('AgeModeration')
+        rules = self.bot.get_cog('ChannelRules')
+        self.assertEqual(age.configs[100], (201, 301))
+        self.assertIn((100, 202), age.channels)
+        self.assertIn((100, 203), rules.required_media)
+        self.assertEqual(age.configs[101], (900, None))
+        self.assertNotIn((101, 202), age.channels)
+        self.assertNotIn(102, age.configs)
+        author = SimpleNamespace(id=9, bot=False, guild_permissions=discord.Permissions.none())
+        for channel_id in (202, 203):
+            message = SimpleNamespace(guild=SimpleNamespace(id=100), channel=SimpleNamespace(id=channel_id),
+                                      author=author, content='hello', attachments=[], delete=AsyncMock())
+            with patch.object(self.bot, 'get_context', new=AsyncMock(return_value=SimpleNamespace(prefix=None))):
+                await rules.on_message(message)
+            message.delete.assert_awaited_once()
+        await db.execute('DELETE FROM age_channels WHERE guild_id=?', 100)
+        await self.synchronize()
+        self.assertNotIn((100, 202), age.channels)
+
+    async def test_legacy_ticket_panel_restores_and_old_button_routes_to_matching_guild(self):
+        panel = {'name': 'Support', 'description': 'Open a ticket', 'buttonLabel': 'Open', 'buttonColor': 'Success',
+                 'categories': [{'name': 'Help', 'emoji': ''}], 'supportRoles': ['401'],
+                 'categoryId': '201', 'transcriptChannelId': '202', 'panelChannelId': '203'}
+        second = {**panel, 'name': 'General', 'categoryId': None, 'categories': []}
+        cfg = {'_generalCfg': source_map([['100', {'ticketPanels': [panel, second], 'riskyPerms': ['unsupported'],
+                                                  'ticketCounter': 42, 'noResponseMinutes': 30, 'inactivityMinutes': 240}]]),
+               'ticketConfig': source_map([['100', {'modRoleId': '402', 'logChannelId': '202', 'categoryId': '204'}]])}
+        await self.write_source({'guild_configs': cfg})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        raw, updated = rows['guild_configs']
+        digest = hashlib.sha256(('1\0' + updated + '\0' + raw).encode()).hexdigest()
+        await db.execute('CREATE TABLE source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        await db.execute('INSERT INTO source_import_revisions VALUES (?,?)', 'guild_configs', digest)
+        await self.synchronize()
+        panel_id = legacy_panel_id(100, 0)
+        ticket = self.bot.get_cog('TicketPanels')
+        restored = await ticket.panel(100, panel_id)
+        self.assertEqual((restored['name'], restored['parent'], restored['roles']), ('Support', 201, [401, 402]))
+        self.assertEqual(restored['categories'], [{'name': 'Help', 'emoji': ''}])
+        self.assertEqual((await ticket.panel(100, legacy_panel_id(100, 1)))['parent'], 204)
+        self.assertEqual(await db.fetchone('SELECT no_response,inactivity,counter,log_channel FROM ticket_panel_settings WHERE guild_id=?', 100),
+                         (30, 240, 42, 202))
+        interaction = SimpleNamespace(type=discord.InteractionType.component, guild=SimpleNamespace(id=100),
+                                      data={'custom_id': 'ticket_create:100:0:0'},
+                                      response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                                      followup=SimpleNamespace(send=AsyncMock()))
+        with patch.object(ticket, 'open_ticket', new=AsyncMock()) as opened:
+            await ticket.on_interaction(interaction)
+            opened.assert_awaited_once_with(interaction, panel_id, 0)
+            interaction.data['custom_id'] = 'ticket_create:100:1:default'
+            await ticket.on_interaction(interaction)
+            opened.assert_awaited_with(interaction, legacy_panel_id(100, 1), 0)
+            interaction.guild.id = 101
+            await ticket.on_interaction(interaction)
+            self.assertEqual(opened.await_count, 2)
+            interaction.response.send_message.assert_awaited_once()
+        restored['name'] = 'Changed locally'
+        await db.execute('UPDATE ticket_panels SET data=? WHERE id=?', json.dumps(restored), panel_id)
+        await db.execute('UPDATE ticket_panel_settings SET no_response=?,counter=? WHERE guild_id=?', 90, 45, 100)
+        await self.write_source({'guild_configs': cfg})
+        await self.synchronize()
+        self.assertEqual((await ticket.panel(100, panel_id))['name'], 'Changed locally')
+        self.assertEqual(await db.fetchone('SELECT no_response,counter FROM ticket_panel_settings WHERE guild_id=?', 100), (90, 45))
 
 
 if __name__ == '__main__':

@@ -17,6 +17,7 @@ from cogs.tickets import is_support
 from utils import db, transcript
 from utils.components import TextModal, send_confirm
 from utils.ticketlocks import next_ticket_number, ticket_open_lock
+from utils.legacy_ticket import legacy_panel_id
 from utils.ui import ACCENT, box, error, success
 
 STYLES = {'primary': discord.ButtonStyle.primary, 'secondary': discord.ButtonStyle.secondary,
@@ -609,6 +610,28 @@ class TicketPanels(commands.Cog):
         if interaction.type != discord.InteractionType.component or not interaction.guild:
             return
         custom_id = (interaction.data or {}).get('custom_id', '')
+        if custom_id.startswith('ticket_create:'):
+            parts = custom_id.split(':')
+            try:
+                if len(parts) != 4 or any(not part.isdigit() or len(part) > 20 for part in parts[1:3]):
+                    raise ValueError('Invalid panel.')
+                guild_id, legacy_index = int(parts[1]), int(parts[2])
+                index = 0 if parts[3] == 'default' else int(parts[3])
+                if guild_id != interaction.guild.id or legacy_index > 9999 or not 0 <= index <= 24:
+                    raise ValueError('Invalid panel.')
+                panel_id = legacy_panel_id(guild_id, legacy_index)
+                data = await self.panel(guild_id, panel_id)
+                if not data or data.get('legacy_index') != legacy_index:
+                    raise ValueError('Invalid panel.')
+            except (ValueError, TypeError, OverflowError):
+                return await interaction.response.send_message('This panel is unavailable.', ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                await self.open_ticket(interaction, panel_id, index)
+            except Exception:
+                logging.exception('Could not open legacy ticket panel')
+                await interaction.followup.send('Could not open the ticket.', ephemeral=True)
+            return
         if not custom_id.startswith('tp:'):
             return
         parts = custom_id.split(':')
