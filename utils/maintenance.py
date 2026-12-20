@@ -11,6 +11,20 @@ from pathlib import Path
 import discord
 
 from utils.dbrestore import pending_path
+from utils.import_errors import IMPORT_FAILURE_CODES
+
+IMPORT_FAILURE_MESSAGES = {
+    'export_unavailable': 'The staged export is missing or unreadable. Attach the backup to `db read` again.',
+    'invalid_export': 'The staged export is invalid. Use the JSON or JSON.gz backup produced by the old bot.',
+    'unsupported': 'The export has unsupported data. Review the preview and confirm a partial import if appropriate.',
+    'database_busy': 'The database is in use. Stop any other bot instances using it, then try again.',
+    'database_unavailable': 'The bot database could not be opened or identified. Check the Railway storage and bot logs.',
+    'database_schema': 'The bot database schema is incompatible with this import. Update the bot and check its logs.',
+    'safety_backup': 'The safety backup could not be created. Check available storage and permissions.',
+    'write_failed': 'The database rejected the import. Check the bot logs and safety backup before retrying.',
+    'internal': 'The import encountered an unexpected error. Check the bot logs.',
+    'process_unavailable': 'The import process could not be started. Check the bot logs.',
+}
 
 
 def maintenance_command(request):
@@ -36,7 +50,7 @@ def maintenance_command(request):
                 path.suffix.lower() not in ('.json', '.gz') or type(request.get('partial')) is not bool or
                 type(request.get('overwrite', False)) is not bool):
             raise ValueError('Only staged legacy exports can be imported from Discord.')
-        command = [sys.executable, 'tools/import_legacy.py', str(path), '--apply', '--bot-stopped']
+        command = [sys.executable, 'tools/import_legacy.py', str(path), '--apply', '--bot-stopped', '--diagnostic-exit-codes']
         if request['partial']:
             command.append('--allow-partial')
         if request.get('overwrite', False):
@@ -47,19 +61,30 @@ def maintenance_command(request):
 
 def execute_maintenance(request):
     """Called only after the running bot has closed its DB and gateway."""
+    failure = None
     try:
         command = maintenance_command(request)
-        result = subprocess.run(command, check=False)
-        succeeded = result.returncode == 0
+    except FileNotFoundError:
+        failure = 'export_unavailable' if request.get('kind') == 'legacy' else None
+        succeeded = False
     except (OSError, ValueError):
         succeeded = False
+    else:
+        try:
+            result = subprocess.run(command, check=False)
+            succeeded = result.returncode == 0
+            if not succeeded and request.get('kind') == 'legacy':
+                failure = next((name for name, code in IMPORT_FAILURE_CODES.items() if code == result.returncode), None)
+        except OSError:
+            succeeded = False
+            failure = 'process_unavailable' if request.get('kind') == 'legacy' else None
     directory = Path('data')
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f'.maintenance-result-{request["user_id"]}.json'
     fd, tmp = tempfile.mkstemp(prefix='.maintenance-result-', dir=directory)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as output:
-            json.dump({'user_id': request['user_id'], 'kind': request['kind'], 'succeeded': succeeded,
+            json.dump({'user_id': request['user_id'], 'kind': request['kind'], 'succeeded': succeeded, 'failure': failure,
                        'partial': request['kind'] == 'legacy' and request.get('partial', False)}, output)
             output.flush()
             os.fsync(output.fileno())
@@ -108,9 +133,12 @@ async def deliver_results(bot):
             complete = ('Partial import completed. Unsupported categories remain in the original export. A safety backup was saved.'
                         if info['kind'] == 'legacy' and info.get('partial') else
                         f'{action} completed. A safety backup was saved.')
-            text = (complete if info['succeeded'] else
-                    f'{action} failed or was blocked. Check the bot logs; another bot instance may still be running.' +
-                    (' The server may be partially restored.' if info['kind'] == 'server' else ''))
+            if info['succeeded']:
+                text = complete
+            elif info['kind'] == 'legacy':
+                text = 'Import failed. ' + IMPORT_FAILURE_MESSAGES.get(info.get('failure'), 'Check the bot logs for the cause.')
+            else:
+                text = 'Restore failed. Check the bot logs.' + (' The server may be partially restored.' if info['kind'] == 'server' else '')
             await user.send(text, allowed_mentions=discord.AllowedMentions.none())
             path.unlink()
         except (OSError, ValueError, KeyError, TypeError, discord.HTTPException, asyncio.TimeoutError):

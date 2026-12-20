@@ -20,7 +20,7 @@ from utils.dbrestore import MAX_ARCHIVE, current_database, extract_checked, pend
 from utils.maintenance import schedule_maintenance
 from utils.ticketlocks import ticket_counter_lock
 from utils.ui import box, error, success
-from tools.import_legacy import build_plan, preview, read_export
+from tools.import_legacy import LegacySchemaError, build_plan, preview, read_export
 
 
 class OwnerExtras(commands.Cog):
@@ -140,6 +140,9 @@ class OwnerExtras(commands.Cog):
         except asyncio.CancelledError:
             path.unlink(missing_ok=True)
             raise
+        except LegacySchemaError:
+            path.unlink(missing_ok=True)
+            return await ctx.send(view=error('The current bot database is missing tables or columns needed for this import. Check the bot version and logs.'))
         except (ValueError, OSError, sqlite3.Error, discord.HTTPException):
             path.unlink(missing_ok=True)
             return await ctx.send(view=error('Could not inspect this export or send the private preview.'))

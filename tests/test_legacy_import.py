@@ -281,6 +281,14 @@ class LegacyImportPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('polls', preview)
         self.assertIn('Confirm Partial Import', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
+    async def test_db_read_rejects_incompatible_columns_before_confirmation(self):
+        await db.conn.execute('CREATE TABLE economy_accounts (user_id INTEGER PRIMARY KEY)')
+        await db.conn.commit()
+        await OwnerExtras.database_read.callback(self.cog, self.ctx)
+        self.assertIn('missing tables or columns', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        self.author.send.assert_not_awaited()
+        self.assertFalse(list(Path('data/legacy-pending').glob('*.json')))
+
     async def test_db_read_accepts_replied_to_export(self):
         attachment = self.ctx.message.attachments[0]
         self.ctx.message.attachments = []
