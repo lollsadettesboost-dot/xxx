@@ -217,7 +217,10 @@ def build_plan(data, *, overwrite=False):
 
     cfg = mapping(data.get('guild_configs', {}), 'guild_configs.invalid')
     known = {'autoroles', 'birthdayChannel', 'userTimezones', 'customCommands', 'aliases', 'autoResponders',
-             'pingOnJoinConfig', 'levelingEnabled'}
+             'pingOnJoinConfig', 'levelingEnabled', 'welcomeConfig', 'goodbyeConfig', 'joinToCreate',
+             'starboardConfig', 'bumpReminder', 'counters', 'moderationEnabled', 'moderationCustom',
+             'disabledCommands', 'ignoreList', 'reactionTriggers', 'antiraidConfig', 'blacklistWords',
+             'confessions', 'fakePerms', 'antinukeConfig', 'filterConfig'}
     for field, values in cfg.items():
         if field not in known:
             if values:
@@ -273,19 +276,218 @@ def build_plan(data, *, overwrite=False):
                     guild = number(key)
                     if not isinstance(value, list):
                         raise ValueError('Invalid responders.')
+                    entries = []
                     for item in value:
                         try:
                             trigger = text_value(item['trigger'], 200).strip().lower()
                             response = text_value(item['response'], 1900)
-                            upsert('responders', 'phrase_responders', ('guild_id', 'trigger', 'response', 'exact'),
-                                   (guild, trigger, response, int(bool(item.get('exact')))), ('guild_id', 'trigger'))
+                            exact = item.get('exact', False)
+                            if type(exact) is not bool:
+                                raise ValueError('Invalid responder matching mode.')
+                            entries.append((trigger, response, int(exact)))
                         except (KeyError, TypeError, ValueError):
-                            reject('guild_configs.autoResponders.invalid')
+                            raise ValueError('Invalid responder.') from None
+                    if overwrite:
+                        add('responders', 'DELETE FROM phrase_responders WHERE guild_id=?', (guild,))
+                    for trigger, response, exact in entries:
+                        upsert('responders', 'phrase_responders', ('guild_id', 'trigger', 'response', 'exact'),
+                               (guild, trigger, response, exact), ('guild_id', 'trigger'))
+                elif field in ('welcomeConfig', 'goodbyeConfig'):
+                    # The source also stores a separate logging channel under log-<guild>.
+                    if str(key).startswith('log-'):
+                        reject('guild_configs.welcomeConfig.logging')
+                        continue
+                    kind = 'greet' if field == 'welcomeConfig' else 'farewell'
+                    message = text_value(value['message'], 3500)
+                    message = message.replace('{user}', '{user.mention}' if kind == 'greet' else '{user.name}')
+                    message = message.replace('{server}', '{guild.name}').replace('{count}', '{guild.count}')
+                    upsert('greetings', 'greetings', ('guild_id', 'kind', 'channel_id', 'data', 'delete_after'),
+                           (number(key), kind, number(value['channelId']), json.dumps({'style': 'normal', 'message': message}), 0),
+                           ('guild_id', 'kind'))
+                elif field == 'joinToCreate':
+                    guild, creator = number(key), number(value['triggerVcId'])
+                    category = number(value['categoryId']) if value.get('categoryId') else None
+                    statement = ('INSERT OR IGNORE INTO vm_config (guild_id,category_id,creator_id,interface_id,shortcut) '
+                                 'VALUES (?,?,?,NULL,1)')
+                    if overwrite:
+                        statement = ('INSERT INTO vm_config (guild_id,category_id,creator_id,interface_id,shortcut) '
+                                     'VALUES (?,?,?,NULL,1) ON CONFLICT(guild_id) DO UPDATE SET '
+                                     'category_id=excluded.category_id,creator_id=excluded.creator_id WHERE shortcut=1')
+                    add('join_to_create', statement, (guild, category, creator))
+                elif field == 'starboardConfig':
+                    threshold = value.get('threshold', 3)
+                    if type(threshold) is not int or not 1 <= threshold <= 100:
+                        raise ValueError('Invalid threshold.')
+                    upsert('starboard', 'starboard_config', ('guild_id', 'channel_id', 'threshold'),
+                           (number(key), number(value['channelId']), threshold), ('guild_id',))
+                elif field == 'bumpReminder':
+                    last = value.get('lastBump', 0)
+                    reminded = value.get('reminded', False)
+                    if type(last) not in (int, float) or not 0 <= last <= MAX_ID or type(reminded) is not bool:
+                        raise ValueError('Invalid reminder.')
+                    due = int(last / 1000) + 7200 if last else None
+                    upsert('bump', 'bump_reminders', ('guild_id', 'channel_id', 'due', 'sent'),
+                           (number(key), number(value['channelId']), due, int(reminded)), ('guild_id',))
+                elif field == 'counters':
+                    guild, name = str(key).split('-', 1)
+                    kind, count = value['type'], value['count']
+                    if kind not in ('members', 'bots', 'all', 'custom') or type(count) is not int or not 0 <= count <= MAX_ID:
+                        raise ValueError('Invalid counter.')
+                    upsert('counters', 'channel_counters', ('guild_id', 'name', 'channel_id', 'kind', 'value'),
+                           (number(guild), text_value(name, 80), number(value['channelId']), kind, count), ('guild_id', 'name'))
+                elif field == 'moderationEnabled':
+                    if type(value) is not bool:
+                        raise ValueError('Invalid moderation setting.')
+                    upsert('command_policy', 'moderation_policy', ('guild_id', 'enabled'),
+                           (number(key), int(value)), ('guild_id',))
+                elif field in ('moderationCustom', 'disabledCommands', 'ignoreList'):
+                    guild = number(key)
+                    if not isinstance(value, list):
+                        raise ValueError('Invalid command policy.')
+                    table, column = {'moderationCustom': ('moderation_policy_commands', 'command'),
+                                     'disabledCommands': ('disabled_commands', 'command'),
+                                     'ignoreList': ('ignored_command_users', 'user_id')}[field]
+                    entries = [number(entry) if field == 'ignoreList' else identifier(entry) for entry in value]
+                    if overwrite:
+                        add('command_policy', f'DELETE FROM {table} WHERE guild_id=?', (guild,))
+                    for entry in entries:
+                        upsert('command_policy', table, ('guild_id', column), (guild, entry), ('guild_id', column))
+                elif field == 'reactionTriggers':
+                    guild = number(key)
+                    if not isinstance(value, list):
+                        raise ValueError('Invalid reaction triggers.')
+                    entries = [(text_value(item['trigger'], 200).strip().lower(), text_value(item['emoji'], 200)) for item in value]
+                    if overwrite:
+                        add('reaction_triggers', 'DELETE FROM reaction_triggers WHERE guild_id=?', (guild,))
+                    for trigger, emoji in entries:
+                        upsert('reaction_triggers', 'reaction_triggers', ('guild_id', 'trigger', 'emoji'),
+                               (guild, trigger, emoji), ('guild_id', 'trigger', 'emoji'))
+                elif field == 'antiraidConfig':
+                    enabled, action = value.get('enabled', False), value.get('action', 'kick')
+                    threshold, window = value.get('joinThreshold', 10), value.get('joinWindow', 10000)
+                    if (type(enabled) is not bool or action not in ('kick', 'ban', 'mute') or
+                            type(threshold) is not int or not 1 <= threshold <= 1000 or
+                            type(window) is not int or window % 1000 or not 1000 <= window <= 86400000):
+                        raise ValueError('Invalid anti-raid settings.')
+                    upsert('antiraid', 'anti_raid', ('guild_id', 'enabled', 'action', 'threshold', 'window'),
+                           (number(key), int(enabled), action, threshold, window // 1000), ('guild_id',))
+                elif field == 'antinukeConfig':
+                    guild = number(key)
+                    enabled, punishment = value.get('enabled', False), value.get('punishment', 'ban')
+                    threshold, recovery = value.get('threshold', 3), value.get('recovery', True)
+                    whitelist, owners, modules = value.get('whitelist', []), value.get('extraOwners', []), value.get('modules', {})
+                    names = ('ban', 'kick', 'channelDelete', 'channelCreate', 'roleDelete', 'roleCreate', 'webhook',
+                             'dangerousRole', 'botAdd', 'prune', 'everyoneMention', 'guildUpdate', 'integrationUpdate')
+                    if (type(enabled) is not bool or punishment not in ('ban', 'kick', 'strip') or
+                            type(threshold) is not int or not 1 <= threshold <= 1000000 or type(recovery) is not bool or
+                            not isinstance(whitelist, list) or not isinstance(owners, list) or not isinstance(modules, dict) or
+                            any(name not in names or type(state) is not bool for name, state in modules.items())):
+                        raise ValueError('Invalid AntiNuke settings.')
+                    whitelist, owners = [number(user) for user in whitelist], [number(user) for user in owners]
+                    upsert('antinuke', 'antinuke', ('guild_id', 'enabled', 'punishment'), (guild, int(enabled), punishment), ('guild_id',))
+                    upsert('antinuke', 'antinuke_source_options', ('guild_id', 'threshold', 'recovery'),
+                           (guild, threshold, int(recovery)), ('guild_id',))
+                    upsert('antinuke', 'antinuke_runtime_threshold', ('guild_id', 'count'), (guild, threshold), ('guild_id',))
+                    for table, users in (('whitelist', whitelist), ('extraowners', owners)):
+                        if overwrite:
+                            add('antinuke', f'DELETE FROM {table} WHERE guild_id=?', (guild,))
+                        for user in users:
+                            upsert('antinuke', table, ('guild_id', 'user_id'), (guild, user), ('guild_id', 'user_id'))
+                    for name in names:
+                        state = int(modules.get(name, True))
+                        for table in ('antinuke_source_modules', 'antinuke_runtime_modules'):
+                            upsert('antinuke', table, ('guild_id', 'name', 'enabled'), (guild, name, state), ('guild_id', 'name'))
+                elif field == 'filterConfig':
+                    from cogs.sourcefilter import default_config
+                    guild = number(key)
+                    result = default_config()
+                    flags = {'enabled': 'enabled', 'links': 'links', 'invites': 'invites', 'caps': 'caps',
+                             'spam': 'spam', 'mentions': 'mentions', 'emojiSpam': 'emojispam', 'nsfwLinks': 'nsfwlinks'}
+                    for source, target in flags.items():
+                        flag = value.get(source, False)
+                        if type(flag) is not bool:
+                            raise ValueError('Invalid filter flag.')
+                        result[target] = flag
+                    for source, target, default in (('maxMentions', 'max_mentions', 5), ('maxEmojis', 'max_emojis', 7)):
+                        limit = value.get(source, default)
+                        if type(limit) is not int or not 1 <= limit <= 1000:
+                            raise ValueError('Invalid filter limit.')
+                        result[target] = limit
+                    words, domains = value.get('words', []), value.get('nsfwDomains', result['domains'])
+                    if not isinstance(words, list) or not isinstance(domains, list):
+                        raise ValueError('Invalid filter lists.')
+                    result['words'] = [text_value(word, 200).strip().lower() for word in words]
+                    result['domains'] = [text_value(domain, 255).strip().lower() for domain in domains]
+                    punishments = value.get('punishments', {})
+                    rule_names = {'words': 'words', 'links': 'links', 'invites': 'invites', 'caps': 'caps',
+                                  'spam': 'spam', 'mentions': 'mentions', 'emojiSpam': 'emojispam', 'nsfwLinks': 'nsfwlinks'}
+                    if not isinstance(punishments, dict):
+                        raise ValueError('Invalid filter punishments.')
+                    for rule, punishment in punishments.items():
+                        if rule not in rule_names or not isinstance(punishment, dict) or punishment.get('type') != 'mute':
+                            raise ValueError('Invalid filter punishment.')
+                        minutes = punishment.get('minutes')
+                        if type(minutes) is not int or not 1 <= minutes <= 40320:
+                            raise ValueError('Invalid filter duration.')
+                        result['punishments'][rule_names[rule]] = minutes
+                    all_exemptions, all_general = cfg.get('automodExempt', {}), cfg.get('_generalCfg', {})
+                    if not isinstance(all_exemptions, dict) or not isinstance(all_general, dict):
+                        raise ValueError('Invalid filter exemptions.')
+                    exemptions = all_exemptions.get(str(key), {})
+                    general = all_general.get(str(key), {})
+                    if not isinstance(exemptions, dict) or not isinstance(general, dict):
+                        raise ValueError('Invalid filter exemptions.')
+                    security = general.get('securityWhitelist', {})
+                    if not isinstance(security, dict):
+                        raise ValueError('Invalid filter exemptions.')
+                    roles, channels, security_channels = exemptions.get('roles', []), exemptions.get('channels', []), security.get('channels', [])
+                    if not all(isinstance(items, list) for items in (roles, channels, security_channels)):
+                        raise ValueError('Invalid filter exemptions.')
+                    result['roles'] = list(dict.fromkeys(number(role) for role in roles))
+                    result['channels'] = list(dict.fromkeys(number(channel) for channel in channels + security_channels))
+                    upsert('source_filter', 'source_filters', ('guild_id', 'config'), (guild, json.dumps(result)), ('guild_id',))
+                elif field == 'blacklistWords':
+                    guild = number(key)
+                    if not isinstance(value, list):
+                        raise ValueError('Invalid blacklist.')
+                    words = [text_value(word, 200).strip().casefold() for word in value]
+                    if overwrite:
+                        add('blacklist', 'DELETE FROM banned_words WHERE guild_id=?', (guild,))
+                    for word in words:
+                        upsert('blacklist', 'banned_words', ('guild_id', 'word'), (guild, word), ('guild_id', 'word'))
+                elif field == 'confessions':
+                    upsert('confessions', 'confession_settings', ('guild_id', 'channel_id'),
+                           (number(key), number(value)), ('guild_id',))
+                elif field == 'fakePerms':
+                    guild, role = str(key).split('-', 1)
+                    guild, role = number(guild), number(role)
+                    if not isinstance(value, list):
+                        raise ValueError('Invalid permission labels.')
+                    labels = [text_value(label, 100).strip() for label in value]
+                    if overwrite:
+                        add('fake_permissions', 'DELETE FROM fake_permission_labels WHERE guild_id=? AND role_id=?', (guild, role))
+                    for label in labels:
+                        upsert('fake_permissions', 'fake_permission_labels', ('guild_id', 'role_id', 'label'),
+                               (guild, role, label), ('guild_id', 'role_id', 'label'))
             except (ValueError, TypeError, KeyError, OverflowError):
                 reject('guild_configs.' + field + '.invalid')
 
+    for guild, channel in mapping(data.get('music_247', {}), 'music_247.invalid').items():
+        try:
+            upsert('music_247', 'music_settings', ('guild_id', 'stay', 'stay_channel'),
+                   (number(guild), 1, number(channel)), ('guild_id',))
+        except (ValueError, TypeError):
+            reject('music_247.invalid')
+
+    for guild, channel in mapping(data.get('bot_vc_last', {}), 'bot_vc_last.invalid').items():
+        try:
+            upsert('voice_last', 'voice_last_channels', ('guild_id', 'channel_id'),
+                   (number(guild), number(channel)), ('guild_id',))
+        except (ValueError, TypeError):
+            reject('bot_vc_last.invalid')
+
     for key, value in data.items():
-        if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs') and value:
+        if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last') and value:
             reject(key)
     return plan, unsupported
 

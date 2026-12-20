@@ -103,13 +103,17 @@ class OwnerExtras(commands.Cog):
             except (psycopg.Error, OSError) as exc:
                 logging.error('PostgreSQL restore failed: %s', type(exc).__name__)
                 return await interaction.followup.send('PostgreSQL restore failed. Check the connection, permissions and bot logs.', ephemeral=True)
-            await interaction.followup.send(f'Restored **{count}** PostgreSQL keys. A safety backup was sent by DM. '
-                                            'The current bot continues to use SQLite.', ephemeral=True)
+            self.bot.restart_requested = True
+            try:
+                await interaction.followup.send(f'Restored **{count}** PostgreSQL keys. A safety backup was sent by DM. '
+                                                'The bot will restart and apply supported settings; check logs for unsupported data.', ephemeral=True)
+            finally:
+                await self.bot.close()
 
         await ctx.send(view=confirm_view(ctx,
             f'Restore **{len(entries)}** keys to the PostgreSQL `bot_kv` table? Matching keys will be overwritten. '
             'A safety backup will be sent by DM first. Stop other bots writing to this database while restoring. '
-            'This bot uses SQLite; its active data will not change.',
+            'The bot will restart and apply supported settings to SQLite. Unsupported source data stays in PostgreSQL.',
             'Confirm Restore', confirm, on_cancel_text='Restore cancelled.', timeout=300))
 
     async def database_attachment(self, ctx):

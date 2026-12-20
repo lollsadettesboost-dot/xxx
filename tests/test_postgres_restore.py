@@ -68,7 +68,7 @@ class PostgresReadCommandTests(unittest.IsolatedAsyncioTestCase):
         self.author = SimpleNamespace(id=123, send=AsyncMock())
         self.ctx = SimpleNamespace(author=self.author, message=SimpleNamespace(attachments=[self.attachment], reference=None),
                                    send=AsyncMock())
-        self.bot = SimpleNamespace(is_owner=AsyncMock(return_value=True))
+        self.bot = SimpleNamespace(is_owner=AsyncMock(return_value=True), close=AsyncMock())
         self.cog = OwnerExtras(self.bot)
         self.url = 'postgresql://user:secret@localhost/db'
 
@@ -101,6 +101,8 @@ class PostgresReadCommandTests(unittest.IsolatedAsyncioTestCase):
             restore.assert_awaited_once()
             self.assertEqual(restore.await_args.args[:2], (self.url, self.data))
             self.assertIn('Restored **2**', owner.followup.send.await_args.args[0])
+            self.assertTrue(self.bot.restart_requested)
+            self.bot.close.assert_awaited_once()
             again = self.interaction()
             await button.callback(again)
             self.assertIn('already used', again.response.send_message.await_args.args[0])
@@ -275,7 +277,7 @@ class PostgreSQLIntegrationTests(unittest.IsolatedAsyncioTestCase):
         attachment = SimpleNamespace(filename='source.json', size=len(payload), read=AsyncMock(return_value=payload))
         author = SimpleNamespace(id=12, send=AsyncMock())
         ctx = SimpleNamespace(author=author, message=SimpleNamespace(attachments=[attachment], reference=None), send=AsyncMock())
-        cog = OwnerExtras(SimpleNamespace(is_owner=AsyncMock(return_value=True)))
+        cog = OwnerExtras(SimpleNamespace(is_owner=AsyncMock(return_value=True), close=AsyncMock()))
         with patch.dict(os.environ, {'DATABASE_URL': self.url}):
             await OwnerExtras.database_read.callback(cog, ctx)
         button = next(item for item in ctx.send.await_args.kwargs['view'].walk_children()
