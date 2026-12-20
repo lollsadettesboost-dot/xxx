@@ -320,7 +320,7 @@ class Community(commands.Cog):
                 return await i.response.send_modal(ReviewModal(self))
             except Exception as ex:
                 import logging
-                logging.getLogger("hedwig.feedback").exception("review modal failed")
+                logging.getLogger("liability.feedback").exception("review modal failed")
                 if not i.response.is_done():
                     return await i.response.send_message(f"Could not open the review form: `{ex}`", ephemeral=True)
                 return

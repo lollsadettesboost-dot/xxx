@@ -36,7 +36,7 @@ CATS = {
         ("dev py <code>", "Run Python"), ("dev pyi <expr>", "Inspect expression"),
         ("dev sh <cmd>", "Shell, 30s limit"), ("dev run <cmd>", "Host command, 5 min (pip works)")]),
     "db": ("Database", "Query the databases", [
-        ("dev sql <query>", "SQL on hedwig.db"), ("dev dbinfo", "List DB files")]),
+        ("dev sql <query>", "SQL on the bot database"), ("dev dbinfo", "List DB files")]),
     "guild": ("Guild Tools", "Servers the bot is in", [
         ("dev guilds", "All servers"), ("dev guildinfo <id>", "Server info"), ("dev leaveserver <id>", "Leave"),
         ("dev generate invite <id> [hours]", "Create invite"), ("dev announce <msg>", "DM all server owners"),

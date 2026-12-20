@@ -71,7 +71,7 @@ def _mem_mib():
 
 
 class AboutView(Owned):
-    """about: About / Instances / Credits pages (original Hedwig jaisa)."""
+    """About, Instances and Credits pages."""
     def __init__(self, cog, ctx):
         super().__init__(ctx)
         self.cog, self.bot = cog, ctx.bot
@@ -90,7 +90,7 @@ class AboutView(Owned):
             await i.response.edit_message(view=self.build(sel.values[0]))
         sel.callback = self.guard(pick)
 
-        parts = [banner("hedwig")]
+        parts = [banner("liability")]
         if page == "about":
             parts.append(ui.Section(ui.TextDisplay(
                 f"• **Latency** `{round(bot.latency * 1000)}ms`\n• **Uptime:** `{up}` (<t:{int(self.cog.started)}:R>)\n"

@@ -78,6 +78,7 @@ from discord.ext import commands  # noqa: E402
 from utils import db  # noqa: E402
 from utils import banners  # noqa: E402
 from utils.mobile_presence import enable_mobile_presence  # noqa: E402
+from utils.branding import update_identity  # noqa: E402
 banners.install()  # setup panel banners ko apne aap attach karta hai
 
 DEFAULT_PREFIX = os.getenv("DEFAULT_PREFIX") or ","
@@ -93,7 +94,7 @@ async def get_prefix(bot, message):
     return commands.when_mentioned_or(*prefixes)(bot, message)
 
 
-class Hedwig(commands.Bot):
+class Liability(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -128,8 +129,9 @@ class Hedwig(commands.Bot):
             await conn.close()
 
     async def on_ready(self):
-        print(f"Logged in as {self.user} ({self.user.id}) | {len(self.guilds)} servers")
+        print(f"Bot connected ({self.user.id}) | {len(self.guilds)} servers")
         await self.change_presence(status=discord.Status.online, activity=None)
+        await update_identity(self)
 
 
 def setup_logging():
@@ -144,7 +146,7 @@ def setup_logging():
 
 if __name__ == "__main__":
     setup_logging()
-    bot = Hedwig()
+    bot = Liability()
     try:
         bot.run(TOKEN, log_handler=None)  # il logging e' gia' configurato sopra
     except discord.LoginFailure:

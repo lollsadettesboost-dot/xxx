@@ -18,7 +18,7 @@ def row(*items):
 
 
 def header(guild: discord.Guild, text: str) -> ui.Section | ui.TextDisplay:
-    """Upar server ka naam + icon (video mein 'Hedwig Clone Server' wala header)."""
+    """Header with the server name and icon."""
     if guild.icon:
         return ui.Section(ui.TextDisplay(f"**{guild.name}**\n{text}"), accessory=ui.Thumbnail(media=guild.icon.url))
     return ui.TextDisplay(f"**{guild.name}**\n{text}")
@@ -86,7 +86,7 @@ class _ConfirmView(ui.View):
 
 
 async def send_confirm(ctx, question: str, confirm_label: str, on_confirm, cancel_text="Reset cancelled."):
-    """Hedwig jaisa confirm: white-stripe quote embed + 2 grey buttons (Confirm / Cancel).
+    """Confirm view: white-stripe quote embed + 2 grey buttons (Confirm / Cancel).
     Confirm par on_confirm(interaction) chalta hai, Cancel par message hat ke cancel_text aata hai."""
     s = Owned(ctx)
     v = _ConfirmView()
