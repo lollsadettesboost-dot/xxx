@@ -1,12 +1,16 @@
+import io
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import discord
+from PIL import Image
 from unittest.mock import AsyncMock, patch
 
 from cogs.owner import EmojiRenameError, EmojiTools
+from utils import emojis as E
 
 
 class FakeEmoji:
@@ -97,6 +101,177 @@ class EmojiRenameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('rename rejected', failed[0])
         self.bot.create_application_emoji.assert_not_awaited()
         emoji.delete.assert_not_awaited()
+
+    async def test_startup_recovers_missing_file_without_uploading(self):
+        self.reload_patch.stop()
+        original_tick, original_loading = E.TICK, E.LOADING
+        self.addCleanup(setattr, E, 'TICK', original_tick)
+        self.addCleanup(setattr, E, 'LOADING', original_loading)
+        first = FakeEmoji('hedwig_tick', 123)
+        animated = FakeEmoji('liability_loading', 456, animated=True)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[first, animated])
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'false'}):
+            await self.tools.on_ready()
+        self.assertEqual(self.tools._load(), {'tick': '<:liability_tick:123>',
+                                               'loading': '<a:liability_loading:456>'})
+        self.assertEqual(E.TICK, '<:liability_tick:123>')
+        self.assertEqual(E.LOADING, '<a:liability_loading:456>')
+        self.bot.create_application_emoji.assert_not_awaited()
+        first.delete.assert_not_awaited()
+        animated.delete.assert_not_awaited()
+
+    async def test_recovers_partial_map_without_overwriting_saved_slot(self):
+        first = FakeEmoji('liability_tick', 123)
+        saved = FakeEmoji('other_custom', 456)
+        loading = FakeEmoji('liability_loading', 789, animated=True)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[first, saved, loading])
+        self.tools._save({'tick': str(saved)})
+        await self.tools.on_ready()
+        self.assertEqual(self.tools._load(), {'tick': str(saved), 'loading': str(loading)})
+        self.bot.create_application_emoji.assert_not_awaited()
+
+    async def test_rename_failure_still_restores_existing_reference(self):
+        emoji = FakeEmoji('hedwig_tick', 123)
+        emoji.edit.side_effect = discord.HTTPException(SimpleNamespace(status=400, reason='Bad Request'), 'rejected')
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[emoji])
+        await self.tools.on_ready()
+        self.assertEqual(self.tools._load(), {'tick': '<:hedwig_tick:123>'})
+        self.bot.create_application_emoji.assert_not_awaited()
+        emoji.delete.assert_not_awaited()
+
+    async def test_ambiguous_names_do_not_get_selected_or_uploaded(self):
+        first = FakeEmoji('liability_tick', 123)
+        second = FakeEmoji('liability_tick', 456)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[first, second])
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+        self.assertFalse(os.path.exists('data/emojis.json'))
+        self.bot.create_application_emoji.assert_not_awaited()
+        first.delete.assert_not_awaited()
+        second.delete.assert_not_awaited()
+
+    async def test_invalid_saved_map_is_preserved(self):
+        os.mkdir('data')
+        with open('data/emojis.json', 'w') as file:
+            file.write('{broken')
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[FakeEmoji('hedwig_tick', 123)])
+        await self.tools.on_ready()
+        with open('data/emojis.json') as file:
+            self.assertEqual(file.read(), '{broken')
+        self.bot.fetch_application_emojis.assert_not_awaited()
+        self.bot.create_application_emoji.assert_not_awaited()
+
+    @staticmethod
+    def image_bytes(color):
+        image = Image.new('RGBA', (128, 128), color)
+        buffer = io.BytesIO()
+        image.save(buffer, format='PNG')
+        return buffer.getvalue()
+
+    async def test_help_image_matches_after_resizing(self):
+        source = (Path(__file__).resolve().parent.parent / 'emoji_images/help.png').read_bytes()
+        with Image.open(io.BytesIO(source)) as image:
+            image = image.convert('RGBA').resize((128, 128), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, format='PNG')
+        self.assertTrue(self.tools._same_image(source, buffer.getvalue()))
+
+    async def test_help_image_is_replaced_once_and_reference_updated(self):
+        os.mkdir('emoji_images')
+        requested = self.image_bytes('blue')
+        with open('emoji_images/help.png', 'wb') as file:
+            file.write(requested)
+        old = FakeEmoji('liability_help', 123)
+        old.read = AsyncMock(return_value=self.image_bytes('red'))
+        new = FakeEmoji('temporary', 456)
+        self.bot.create_application_emoji = AsyncMock(return_value=new)
+        self.tools._save({'help': str(old), 'tick': '<:liability_tick:999>'})
+        await self.tools._refresh_help({'liability_help': old})
+        self.assertEqual(self.tools._load(), {'help': '<:liability_help:456>',
+                                               'tick': '<:liability_tick:999>'})
+        old.delete.assert_awaited_once()
+        new.edit.assert_awaited_once_with(name='liability_help')
+        self.bot.create_application_emoji.assert_awaited_once()
+        await self.tools._refresh_help({'liability_help': new})
+        self.bot.create_application_emoji.assert_awaited_once()
+
+    async def test_first_start_uploads_help_only_once(self):
+        os.mkdir('emoji_images')
+        with open('emoji_images/help.png', 'wb') as file:
+            file.write(self.image_bytes('blue'))
+        live = []
+        async def create(*, name, image):
+            new = FakeEmoji(name, 456)
+            live.append(new)
+            return new
+        self.bot.fetch_application_emojis = AsyncMock(side_effect=lambda: list(live))
+        self.bot.create_application_emoji = AsyncMock(side_effect=create)
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+        self.assertEqual(self.tools._load()['help'], '<:liability_help:456>')
+        self.bot.create_application_emoji.assert_awaited_once()
+
+    async def test_help_image_upload_failure_keeps_old_emoji(self):
+        os.mkdir('emoji_images')
+        with open('emoji_images/help.png', 'wb') as file:
+            file.write(self.image_bytes('blue'))
+        old = FakeEmoji('liability_help', 123)
+        old.read = AsyncMock(return_value=self.image_bytes('red'))
+        self.tools._save({'help': str(old)})
+        self.bot.create_application_emoji.side_effect = discord.HTTPException(
+            SimpleNamespace(status=400, reason='Bad Request'), 'upload rejected')
+        with self.assertRaises(discord.HTTPException):
+            await self.tools._refresh_help({'liability_help': old})
+        old.delete.assert_not_awaited()
+        self.assertEqual(self.tools._load()['help'], str(old))
+
+    async def test_matching_existing_image_is_reused_without_state_file(self):
+        os.mkdir('emoji_images')
+        requested = self.image_bytes('blue')
+        with open('emoji_images/help.png', 'wb') as file:
+            file.write(requested)
+        old = FakeEmoji('liability_help', 123)
+        old.read = AsyncMock(return_value=requested)
+        await self.tools._refresh_help({'liability_help': old})
+        self.assertEqual(self.tools._load()['help'], str(old))
+        old.delete.assert_not_awaited()
+        self.bot.create_application_emoji.assert_not_awaited()
+
+    async def test_later_manual_help_update_is_preserved_on_restart(self):
+        os.mkdir('emoji_images')
+        with open('emoji_images/help.png', 'wb') as file:
+            file.write(self.image_bytes('blue'))
+        old = FakeEmoji('liability_help', 123)
+        new = FakeEmoji('liability_help', 456)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[old])
+        self.bot.create_application_emoji = AsyncMock(return_value=new)
+        attachment = SimpleNamespace(read=AsyncMock(return_value=self.image_bytes('green')))
+        ctx = SimpleNamespace(message=SimpleNamespace(attachments=[attachment]), send=AsyncMock())
+        await EmojiTools.emojis_add.callback(self.tools, ctx, 'help')
+        await self.tools._refresh_help({'liability_help': new})
+        self.assertEqual(self.tools._load()['help'], '<:liability_help:456>')
+        self.bot.create_application_emoji.assert_awaited_once()
+        new.delete.assert_not_awaited()
+
+    async def test_failed_help_rename_can_resume_with_temporary_emoji(self):
+        os.mkdir('emoji_images')
+        requested = self.image_bytes('blue')
+        with open('emoji_images/help.png', 'wb') as file:
+            file.write(requested)
+        old = FakeEmoji('liability_help', 123)
+        old.read = AsyncMock(return_value=self.image_bytes('red'))
+        new = FakeEmoji('temporary', 456)
+        new.read = AsyncMock(return_value=requested)
+        new.edit.side_effect = discord.HTTPException(SimpleNamespace(status=400, reason='Bad Request'), 'rename rejected')
+        self.bot.create_application_emoji = AsyncMock(return_value=new)
+        with self.assertRaises(discord.HTTPException):
+            await self.tools._refresh_help({'liability_help': old})
+        self.assertEqual(self.tools._load()['help'], '<:temporary:456>')
+        name = self.bot.create_application_emoji.await_args.kwargs['name']
+        new.edit.side_effect = new._edit
+        await self.tools._refresh_help({name: new})
+        self.assertEqual(self.tools._load()['help'], '<:liability_help:456>')
+        self.bot.create_application_emoji.assert_awaited_once()
 
     async def test_repairs_saved_reference_after_interrupted_rename(self):
         emoji = FakeEmoji('liability_tick', 123)

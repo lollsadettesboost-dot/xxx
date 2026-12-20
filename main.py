@@ -61,7 +61,7 @@ def default_invite_url(token: str):
     try:
         part = token.split(".")[0]
         client_id = int(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)).decode())
-        return f"https://discord.com/oauth2/authorize?client_id={client_id}&permissions=8&scope=bot+applications.commands"
+        return f"https://discord.com/oauth2/authorize?client_id={client_id}&permissions=8&scope=bot"
     except Exception:
         return None
 
@@ -77,6 +77,7 @@ import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 from utils import db  # noqa: E402
 from utils import banners  # noqa: E402
+from utils.mobile_presence import enable_mobile_presence  # noqa: E402
 banners.install()  # setup panel banners ko apne aap attach karta hai
 
 DEFAULT_PREFIX = os.getenv("DEFAULT_PREFIX") or ","
@@ -105,7 +106,10 @@ class Hedwig(commands.Bot):
             case_insensitive=True,
             strip_after_prefix=True,  # ", help" bhi chalega
             owner_ids=owners or None,
+            status=discord.Status.online,
+            activity=None,
         )
+        enable_mobile_presence(self)
 
     async def setup_hook(self):
         await db.init()
@@ -113,8 +117,9 @@ class Hedwig(commands.Bot):
             if file.endswith(".py") and not file.startswith("_"):
                 await self.load_extension(f"cogs.{file[:-3]}")
                 print(f"[cog] loaded {file}")
-        synced = await self.tree.sync()
-        print(f"[slash] synced {len(synced)} commands")
+        self.tree.clear_commands(guild=None)
+        await self.tree.sync()
+        print("[slash] removed global application commands")
 
     async def close(self):
         await super().close()
@@ -124,7 +129,7 @@ class Hedwig(commands.Bot):
 
     async def on_ready(self):
         print(f"Logged in as {self.user} ({self.user.id}) | {len(self.guilds)} servers")
-        await self.change_presence(activity=discord.CustomActivity(name=f"keeping watch over {len(self.guilds):,} servers"))
+        await self.change_presence(status=discord.Status.online, activity=None)
 
 
 def setup_logging():

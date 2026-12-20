@@ -90,7 +90,7 @@ class Help(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.hybrid_command(name="help", description="Explore everything I can do")
+    @commands.command(name="help", description="Explore everything I can do")
     async def help(self, ctx: commands.Context, *, command: str | None = None):
         """Shows the help panel or details about a command."""
         if not command:

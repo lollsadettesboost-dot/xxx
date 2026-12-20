@@ -1,0 +1,83 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import discord
+from discord.ext import commands
+from discord.gateway import DiscordWebSocket
+
+from cogs.help import Help
+from cogs.devpanel import DevPanel
+from cogs.utility import Utility
+from utils import emojis
+from utils.mobile_presence import enable_mobile_presence
+
+
+class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mobile_gateway_changes_only_identify_for_this_bot(self):
+        send = AsyncMock()
+        with patch.object(DiscordWebSocket, 'send_as_json', send):
+            bot = SimpleNamespace(_connection=SimpleNamespace())
+            enable_mobile_presence(bot)
+            enable_mobile_presence(bot)
+            ws = SimpleNamespace(IDENTIFY=2, _connection=bot._connection)
+            original = {'op': 2, 'd': {'properties': {'browser': 'discord.py', 'device': 'discord.py', 'os': 'linux'}}}
+            await DiscordWebSocket.send_as_json(ws, original)
+            actual = send.await_args.args[1]
+            self.assertEqual(actual['d']['properties']['browser'], 'Discord Android')
+            self.assertEqual(actual['d']['properties']['device'], 'Discord Android')
+            self.assertEqual(original['d']['properties']['browser'], 'discord.py')
+            other = SimpleNamespace(IDENTIFY=2, _connection=SimpleNamespace())
+            await DiscordWebSocket.send_as_json(other, original)
+            self.assertEqual(send.await_args.args[1], original)
+            heartbeat = {'op': 1, 'd': 1}
+            await DiscordWebSocket.send_as_json(ws, heartbeat)
+            self.assertEqual(send.await_args.args[1], heartbeat)
+
+    async def test_help_is_prefix_command_only(self):
+        self.assertIsInstance(Help.help, commands.Command)
+        self.assertNotIsInstance(Help.help, commands.HybridCommand)
+
+    async def test_prefix_conversion_preserves_other_names(self):
+        self.assertEqual(emojis.replace_legacy_prefix('Hedwig_help'), 'liability_help')
+        self.assertEqual(emojis.replace_legacy_prefix('other'), 'other')
+
+    async def test_imported_application_emoji_uses_new_prefix(self):
+        bot = SimpleNamespace(fetch_application_emojis=AsyncMock(return_value=[]),
+                              create_application_emoji=AsyncMock())
+        status = SimpleNamespace(edit=AsyncMock())
+        ctx = SimpleNamespace(send=AsyncMock(return_value=status))
+        read = AsyncMock(return_value=b'image')
+        with patch('cogs.devpanel.card', return_value=None), patch('cogs.devpanel.asyncio.sleep', new_callable=AsyncMock):
+            await DevPanel(bot).upload(ctx, [('Hedwig_help', read)])
+        bot.create_application_emoji.assert_awaited_once_with(name='liability_help', image=b'image')
+
+    async def test_invite_fallback_does_not_request_slash_commands(self):
+        user = SimpleNamespace(id=123, name='bot', display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))
+        ctx = SimpleNamespace(send=AsyncMock())
+        with patch('cogs.utility.INVITE_URL', 'https://discord.com'):
+            await Utility.invite.callback(Utility(SimpleNamespace(user=user)), ctx)
+        url = ctx.send.await_args.kwargs['view'].children[0].url
+        self.assertIn('scope=bot', url)
+        self.assertNotIn('applications.commands', url)
+
+    async def test_startup_clears_global_commands_and_sets_empty_presence(self):
+        with patch.dict(os.environ, {'TOKEN': 'dummy'}, clear=False):
+            import main
+            self.assertNotIn('applications.commands', main.default_invite_url('MTIz.invalid.token'))
+            bot = main.Hedwig()
+            @discord.app_commands.command(name='temporary', description='A registered slash command')
+            async def temporary(interaction: discord.Interaction):
+                pass
+            bot.tree.add_command(temporary)
+            self.assertEqual(len(bot.tree.get_commands()), 1)
+            bot.tree.sync = AsyncMock(return_value=[])
+            with patch.object(main.db, 'init', AsyncMock()), patch.object(main.os, 'listdir', return_value=[]):
+                await bot.setup_hook()
+            bot.tree.sync.assert_awaited_once()
+            self.assertEqual(bot.tree.get_commands(), [])
+            fake = SimpleNamespace(user=SimpleNamespace(id=42), guilds=[], change_presence=AsyncMock())
+            await main.Hedwig.on_ready(fake)
+            fake.change_presence.assert_awaited_once_with(status=discord.Status.online, activity=None)
+            await bot.close()

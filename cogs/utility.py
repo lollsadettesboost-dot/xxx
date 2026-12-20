@@ -380,7 +380,7 @@ class Utility(commands.Cog):
         name = self.bot.user.name
         invite = INVITE_URL
         if invite.rstrip("/") == "https://discord.com":  # .env mein INVITE_URL na ho to bot ID se link banao
-            invite = f"https://discord.com/oauth2/authorize?client_id={self.bot.user.id}&permissions=8&scope=bot+applications.commands"
+            invite = f"https://discord.com/oauth2/authorize?client_id={self.bot.user.id}&permissions=8&scope=bot"
         e = discord.Embed(color=WHITE, description=f"- Invite **{name}** to your server\n- Join our [Support server]({SUPPORT_URL})")
         e.set_author(name=f"Invite {name}", icon_url=self.bot.user.display_avatar.url)
         v = ui.View(timeout=None)
