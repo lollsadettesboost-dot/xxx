@@ -408,6 +408,109 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await ticket.panel(100, panel_id))['name'], 'Changed locally')
         self.assertEqual(await db.fetchone('SELECT no_response,counter FROM ticket_panel_settings WHERE guild_id=?', 100), (90, 45))
 
+    async def test_security_import_preserves_exemptions_and_newer_configuration(self):
+        secure = {'riskyRoles': {'roles': ['401'], 'action': 'ban'}, 'riskyPerms': ['Manage Roles'],
+                  'securityWhitelist': {'users': ['501'], 'roles': ['502'], 'channels': []},
+                  'actionLimits': {'ban': {'count': 2, 'seconds': 20}}, 'actionPunishments': {'ban': 'kick'}}
+        cfg = {'_generalCfg': source_map([['100', secure], ['101', secure]])}
+        await self.write_source({'guild_configs': cfg})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        raw, updated = rows['guild_configs']
+        digest = hashlib.sha256(('1\0' + updated + '\0' + raw).encode()).hexdigest()
+        await db.execute('CREATE TABLE source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        await db.execute('INSERT INTO source_import_revisions VALUES (?,?)', 'guild_configs', digest)
+        await db.execute('INSERT INTO risk_config (guild_id,action,permissions) VALUES (?,?,?)', 101, 'strip', '[]')
+        await db.execute('INSERT INTO security_action_settings VALUES (?,?,?,?,?)', 101, 'ban', 8, 90, 'strip')
+        await self.synchronize()
+        risk = self.bot.get_cog('RiskSecurity')
+        self.assertEqual(await risk.config(100), ('ban', {'manage_roles'}))
+        self.assertEqual(await db.fetchall('SELECT role_id FROM risk_roles WHERE guild_id=?', 100), [(401,)])
+        self.assertEqual(set(await db.fetchall('SELECT target_id,kind FROM risk_exemptions WHERE guild_id=?', 100)), {(501, 'user'), (502, 'role')})
+        self.assertEqual(await db.fetchone('SELECT count,seconds,punishment FROM security_action_settings WHERE guild_id=? AND action=?', 100, 'ban'),
+                         (2, 20, 'kick'))
+        self.assertEqual(await risk.config(101), ('strip', set()))
+        self.assertEqual(await db.fetchall('SELECT role_id FROM risk_roles WHERE guild_id=?', 101), [])
+        self.assertEqual(await db.fetchone('SELECT count,seconds,punishment FROM security_action_settings WHERE guild_id=? AND action=?', 101, 'ban'),
+                         (8, 90, 'strip'))
+        self.assertTrue(await risk.exempt(SimpleNamespace(id=501, guild=SimpleNamespace(id=100)), []))
+        self.assertTrue(await risk.exempt(SimpleNamespace(id=600, guild=SimpleNamespace(id=100)), [SimpleNamespace(id=502)]))
+        await db.execute('UPDATE risk_config SET action=? WHERE guild_id=?', 'kick', 100)
+        await self.write_source({'guild_configs': cfg})
+        await self.synchronize()
+        self.assertEqual((await risk.config(100))[0], 'kick')
+
+    async def test_economy_cooldowns_restore_after_existing_revision_without_overwriting(self):
+        data = source_map([['rob-100', 1767225600000], ['bankrupt-100', 1767225600000], ['rob-101', 1767225600000]])
+        await self.write_source({'economy': data})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        raw, updated = rows['economy']
+        digest = hashlib.sha256(('1\0' + updated + '\0' + raw).encode()).hexdigest()
+        await db.execute('CREATE TABLE source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        await db.execute('INSERT INTO source_import_revisions VALUES (?,?)', 'economy', digest)
+        await db.execute('INSERT INTO economy_cooldowns VALUES (?,?,?)', 101, 'rob', 42)
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT used_at FROM economy_cooldowns WHERE user_id=? AND kind=?', 100, 'rob'), (1767225600,))
+        self.assertEqual(await db.fetchone('SELECT used_at FROM economy_cooldowns WHERE user_id=? AND kind=?', 100, 'bankrupt'), (1767225600,))
+        self.assertEqual(await db.fetchone('SELECT used_at FROM economy_cooldowns WHERE user_id=? AND kind=?', 101, 'rob'), (42,))
+        await db.execute('UPDATE economy_cooldowns SET used_at=? WHERE user_id=? AND kind=?', 84, 100, 'rob')
+        await self.write_source({'economy': data})
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT used_at FROM economy_cooldowns WHERE user_id=? AND kind=?', 100, 'rob'), (84,))
+
+    async def test_timezone_aliases_restore_and_work_in_commands(self):
+        cfg = {'userTimezones': source_map([['100', 'europe/rome'], ['101', '+0530'],
+                                            ['102', 'private-invalid-zone'], ['103', 'utc']])}
+        await self.write_source({'guild_configs': cfg})
+        rows, _ = await postgres_preferences.fetch_source(self.url)
+        raw, updated = rows['guild_configs']
+        digest = hashlib.sha256(('1\0' + updated + '\0' + raw).encode()).hexdigest()
+        await db.execute('CREATE TABLE source_import_revisions (key TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        await db.execute('INSERT INTO source_import_revisions VALUES (?,?)', 'guild_configs', digest)
+        await db.execute('INSERT INTO user_tz VALUES (?,?)', 100, 'Asia/Tokyo')
+        with self.assertLogs(level='WARNING') as logs:
+            await self.synchronize()
+        self.assertNotIn('private-invalid-zone', ' '.join(logs.output))
+        self.assertIn('guild_configs.userTimezones.invalid_zone', ' '.join(logs.output))
+        self.assertEqual(await db.fetchone('SELECT zone FROM user_tz WHERE user_id=?', 100), ('Asia/Tokyo',))
+        self.assertEqual(await db.fetchone('SELECT zone FROM user_tz WHERE user_id=?', 101), ('+05:30',))
+        self.assertEqual(await db.fetchone('SELECT zone FROM user_tz WHERE user_id=?', 103), ('UTC',))
+        self.assertIsNone(await db.fetchone('SELECT zone FROM user_tz WHERE user_id=?', 102))
+        ctx = SimpleNamespace(author=SimpleNamespace(id=101), send=AsyncMock())
+        misc = self.bot.get_cog('Misc')
+        await misc.timezone.callback(misc, ctx, target=None)
+        self.assertIn('UTC+0530', str(ctx.send.await_args.kwargs['view'].to_components()))
+        ctx.guild = SimpleNamespace(chunked=True, members=[SimpleNamespace(id=101, display_name='Member')])
+        shortcut = self.bot.get_cog('SourceShortcuts')
+        await shortcut.tzlist.callback(shortcut, ctx)
+        self.assertIn('UTC+05:30', str(ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_legacy_custom_messages_restore_without_enabling_perks(self):
+        guild = {'customMessages': {'boost': 'old boost', 'unboost': 'goodbye {user}', 'ping': '{user}'}}
+        bot = {'customMessages': {'boost': 'new boost {user}'}, 'perksSystemConfig': {'sourceGuildId': '100'}}
+        await self.write_source({'guild_configs': guild, 'bot_config': bot})
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT enabled,boost_message,unboost_message,ping_message FROM perks_settings WHERE id=1'),
+                         (0, 'new boost {user}', 'goodbye {user}', '{user}'))
+        await db.execute('UPDATE perks_settings SET boost_message=? WHERE id=1', 'local message')
+        await self.write_source({'bot_config': bot})
+        await self.synchronize()
+        self.assertEqual(await db.fetchone('SELECT enabled,boost_message FROM perks_settings WHERE id=1'), (0, 'local message'))
+
+    async def test_warning_diagnostics_do_not_expose_private_values(self):
+        records = [42, {'date': '2026-01-01', 'mod': 'moderator'},
+                   {'reason': 'private text', 'date': 'invalid-private-date', 'mod': 'moderator'},
+                   {'reason': 'private text', 'date': '2026-01-01', 'mod': None},
+                   {'reason': 'valid', 'date': '2026-01-01', 'mod': 'moderator'}]
+        await self.write_source({'warns': source_map([['100-7', records]])})
+        with self.assertLogs(level='WARNING') as logs:
+            await self.synchronize()
+        output = ' '.join(logs.output)
+        for category in ('invalid_shape', 'invalid_reason', 'invalid_date', 'invalid_moderator'):
+            self.assertIn('warns.records.' + category, output)
+        self.assertNotIn('private text', output)
+        self.assertNotIn('invalid-private-date', output)
+        self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?', 100, 7), (1,))
+
 
 if __name__ == '__main__':
     unittest.main()
