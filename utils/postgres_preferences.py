@@ -10,7 +10,7 @@ from contextlib import closing
 import psycopg
 from psycopg import sql
 
-from tools.import_legacy import MAX_EXPORT, build_plan, execute_plan, object_hook, preview, safety_backup
+from tools.import_legacy import MAX_EXPORT, build_plan, execute_plan, number, object_hook, preview, safety_backup, text_value, timestamp
 from utils import db, postgres_restore
 
 SOURCE_KEYS = frozenset(('guild_configs', 'music_247', 'bot_vc_last', 'economy', 'xp', 'birthdays', 'afk', 'highlights',
@@ -258,6 +258,43 @@ async def refresh_caches(bot):
             cog.moderation_custom.setdefault(guild, set()).add(name)
 
 
+async def refresh_invite_times(bot, rows, unsupported):
+    """Use source timestamps only when their saved attribution still matches."""
+    cog = bot.get_cog('Tracking')
+    if not cog or 'invite_tracker' not in rows:
+        return
+    try:
+        source = json.loads(rows['invite_tracker'][0], object_hook=object_hook)
+        if not isinstance(source, dict):
+            return
+    except (ValueError, TypeError, RecursionError):
+        return
+    actual = {(guild, user): (inviter, code) for guild, user, inviter, code in
+              await db.fetchall('SELECT guild_id,user_id,inviter_id,code FROM invited_by')}
+    cached, skipped = {}, False
+    for guild, members in source.items():
+        try:
+            guild = number(guild)
+            if not isinstance(members, dict):
+                raise ValueError('Invalid invite data.')
+        except (ValueError, TypeError):
+            skipped = True
+            continue
+        for user, entry in members.items():
+            try:
+                user, inviter = number(user), number(entry['inviterId'])
+                code, joined = text_value(entry['code'], 200), timestamp(entry['joinedAt'])
+                if actual.get((guild, user)) != (inviter, code):
+                    skipped = True
+                    continue
+                cached[guild, user] = (inviter, code, joined)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+                skipped = True
+    cog.source_invite_times = cached
+    if not skipped:
+        unsupported.pop('invite_tracker.joined_at', None)
+
+
 async def synchronize(bot):
     """Import before gateway ready; leave existing settings intact on failure."""
     import os
@@ -276,6 +313,7 @@ async def synchronize(bot):
         # Another instance may have applied the same revision while these cogs
         # were loading. Do not connect with stale caches after it commits.
         await refresh_caches(bot)
+        await refresh_invite_times(bot, rows, unsupported)
     if counts:
         logging.info('[db read] Applied %d supported source operations before connecting.', sum(counts.values()))
     if unsupported or other:

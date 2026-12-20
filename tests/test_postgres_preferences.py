@@ -279,6 +279,35 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.synchronize()
         self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM notify_targets WHERE job_id=?', 'fresh'), (1,))
 
+    async def test_invite_timestamp_rehydrates_and_respects_newer_attribution(self):
+        entry = {'inviterId': '50', 'code': 'source-code', 'joinedAt': 1767225600000}
+        await self.write_source({'invite_tracker': source_map([['100', source_map([['8', entry]])]])})
+        with patch('utils.postgres_preferences.logging.warning') as warning:
+            await self.synchronize()
+        warning.assert_not_called()
+        tracker = self.bot.get_cog('Tracking')
+        self.assertEqual(tracker.source_invite_times[100, 8], (50, 'source-code', 1767225600))
+        member = SimpleNamespace(id=8, display_name='Member', joined_at=None)
+        ctx = SimpleNamespace(guild=SimpleNamespace(id=100), author=member, send=AsyncMock())
+        await tracker.inviter.callback(tracker, ctx)
+        self.assertIn('<t:1767225600:R>', str(ctx.send.await_args.kwargs['view'].to_components()))
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'test')
+        rejoined = SimpleNamespace(id=8, guild=SimpleNamespace(id=100, invites=AsyncMock(side_effect=forbidden)))
+        await tracker.on_member_join(rejoined)
+        self.assertNotIn((100, 8), tracker.source_invite_times)
+        await self.synchronize()
+        member.joined_at = datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc)
+        await tracker.inviter.callback(tracker, ctx)
+        self.assertIn('<t:1798761600:R>', str(ctx.send.await_args.kwargs['view'].to_components()))
+        member.joined_at = None
+        await db.execute('UPDATE invited_by SET code=? WHERE guild_id=? AND user_id=?', 'newer-code', 100, 8)
+        await tracker.inviter.callback(tracker, ctx)
+        self.assertNotIn('Joined:', str(ctx.send.await_args.kwargs['view'].to_components()))
+        with patch('utils.postgres_preferences.logging.warning') as warning:
+            await self.synchronize()
+        self.assertNotIn((100, 8), tracker.source_invite_times)
+        self.assertTrue(any('invite_tracker.joined_at' in str(call) for call in warning.call_args_list))
+
     async def test_scraper_configuration_and_cursor_restore_without_overwriting_local_edits(self):
         await db.execute('INSERT INTO video_scrapers (guild_id,target_id,prefix) VALUES (?,?,?)', 101, 210, 'newer')
         await db.execute('INSERT INTO video_scraper_sources (guild_id,channel_id,operator_id,label) VALUES (?,?,?,?)',
