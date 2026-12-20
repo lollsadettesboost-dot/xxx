@@ -23,7 +23,7 @@ class BoosterRoleTests(unittest.IsolatedAsyncioTestCase):
             roles[4] = self.role
             return self.role
         self.guild = SimpleNamespace(id=1, create_role=AsyncMock(side_effect=create), get_role=lambda rid: roles.get(rid))
-        self.author = SimpleNamespace(id=2, name='Member', premium_since=object(), add_roles=AsyncMock())
+        self.author = SimpleNamespace(id=2, name='Member', premium_since=None, add_roles=AsyncMock())
         self.ctx = SimpleNamespace(guild=self.guild, author=self.author, send=AsyncMock())
 
     async def asyncTearDown(self):

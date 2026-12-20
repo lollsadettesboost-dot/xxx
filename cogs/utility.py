@@ -15,7 +15,7 @@ from discord.ext import commands
 from cogs.help import show_usage
 from utils import db
 from utils import emojis as E
-from utils.ui import success, error, box, sep, link_row, SUPPORT_URL, INVITE_URL, VOTE_URL, PREMIUM_URL, WHITE, ACCENT
+from utils.ui import success, error, box, sep, link_row, SUPPORT_URL, INVITE_URL, VOTE_URL, WHITE, ACCENT
 from utils.components import TextModal, panel, Owned
 from utils.banners import banner
 

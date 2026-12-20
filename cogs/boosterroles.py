@@ -1,4 +1,4 @@
-"""Personal server roles for members who boost the server."""
+"""Personal server roles without a paid boost requirement."""
 import asyncio
 
 import discord
@@ -23,36 +23,34 @@ class BoosterRoles(commands.Cog):
     @commands.group(name='boosterrole', invoke_without_command=True, case_insensitive=True)
     @commands.guild_only()
     async def boosterrole(self, ctx):
-        """Manage your personal booster role."""
+        """Manage your personal role."""
         await ctx.send(view=error('Use `boosterrole create`, `color`, `rename`, `icon` or `delete`.'))
 
     @boosterrole.command(name='create')
     @commands.bot_has_guild_permissions(manage_roles=True)
     async def booster_create(self, ctx):
-        if not ctx.author.premium_since:
-            return await ctx.send(view=error('You must boost this server to create a role.'))
         async with self.lock:
             if await self.role_for(ctx):
-                return await ctx.send(view=error('You already have a booster role.'))
+                return await ctx.send(view=error('You already have a personal role.'))
             role = await ctx.guild.create_role(name=f"{ctx.author.name}'s Role"[:100], colour=discord.Colour(0xFF73FA),
-                                               permissions=discord.Permissions.none(), mentionable=False, reason='Personal booster role')
+                                               permissions=discord.Permissions.none(), mentionable=False, reason='Personal role')
             try:
-                await ctx.author.add_roles(role, reason='Personal booster role')
+                await ctx.author.add_roles(role, reason='Personal role')
                 await db.execute('INSERT OR REPLACE INTO booster_roles VALUES (?, ?, ?)', ctx.guild.id, ctx.author.id, role.id)
             except Exception:
                 try:
-                    await role.delete(reason='Could not finish assigning booster role')
+                    await role.delete(reason='Could not finish assigning personal role')
                 except discord.HTTPException:
                     pass
                 raise
-        await ctx.send(view=success(f'Created booster role **{discord.utils.escape_markdown(role.name)}**.'))
+        await ctx.send(view=success(f'Created personal role **{discord.utils.escape_markdown(role.name)}**.'))
 
     async def edit(self, ctx, **changes):
         role = await self.role_for(ctx)
         if not role or role.managed or role >= ctx.guild.me.top_role:
-            return await ctx.send(view=error('Your booster role is missing or cannot be managed.'))
-        await role.edit(reason=f'Booster role updated by {ctx.author}', **changes)
-        await ctx.send(view=success('Booster role updated.'))
+            return await ctx.send(view=error('Your personal role is missing or cannot be managed.'))
+        await role.edit(reason=f'Personal role updated by {ctx.author}', **changes)
+        await ctx.send(view=success('Personal role updated.'))
 
     @boosterrole.command(name='color', aliases=['colour'])
     @commands.bot_has_guild_permissions(manage_roles=True)
@@ -78,10 +76,10 @@ class BoosterRoles(commands.Cog):
             role = await self.role_for(ctx)
             if role:
                 if role.managed or role >= ctx.guild.me.top_role:
-                    return await ctx.send(view=error('I cannot manage that booster role.'))
-                await role.delete(reason=f'Booster role deleted by {ctx.author}')
+                    return await ctx.send(view=error('I cannot manage that personal role.'))
+                await role.delete(reason=f'Personal role deleted by {ctx.author}')
             await db.execute('DELETE FROM booster_roles WHERE guild_id=? AND user_id=?', ctx.guild.id, ctx.author.id)
-        await ctx.send(view=success('Booster role deleted.'))
+        await ctx.send(view=success('Personal role deleted.'))
 
 
 async def setup(bot):

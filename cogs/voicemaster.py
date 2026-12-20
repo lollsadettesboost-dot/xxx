@@ -7,7 +7,6 @@ from discord.ext import commands
 from utils import db
 from utils import emojis as E
 from utils.ui import sep, error, ACCENT, not_configured_view, qembed
-from utils.checks import premium
 from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view
 
 NOT_SET = "### Not Configured\nVoice manager isn't set up in this server.\n-# Run `voicemaster setup` first."
@@ -68,7 +67,6 @@ class VoiceMaster(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(manage_guild=True, manage_channels=True)
     @commands.bot_has_permissions(manage_channels=True, move_members=True)
-    @premium("VOICEMASTER_PREMIUM")
     async def jointocreate(self, ctx, destination: str):
         """Use an existing voice channel as the VoiceMaster creator, or turn it off."""
         existing = await self.cfg(ctx.guild.id)
@@ -100,7 +98,6 @@ class VoiceMaster(commands.Cog):
     @voicemaster.command(name="setup", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @commands.bot_has_permissions(manage_channels=True, move_members=True)
-    @premium("VOICEMASTER_PREMIUM")
     async def vm_setup(self, ctx):
         """Create the Join to Create system."""
         if await self.cfg(ctx.guild.id):
@@ -115,7 +112,6 @@ class VoiceMaster(commands.Cog):
 
     @voicemaster.command(name="config", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
-    @premium("VOICEMASTER_PREMIUM")
     async def vm_config(self, ctx):
         """Change the default channel name and user limit."""
         c = await self.cfg(ctx.guild.id)
@@ -135,7 +131,6 @@ class VoiceMaster(commands.Cog):
 
     @voicemaster.command(name="reset", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
-    @premium("VOICEMASTER_PREMIUM")
     async def vm_reset(self, ctx):
         """Remove the VoiceMaster system and its channels."""
         c = await self.cfg(ctx.guild.id)

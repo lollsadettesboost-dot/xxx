@@ -4,7 +4,6 @@ from discord.ext import commands, tasks
 from utils import db
 from utils import emojis as E
 from utils.ui import qembed, sep, error, ACCENT
-from utils.checks import premium
 from utils.components import finish, button, row, panel, header, Owned
 
 
@@ -45,7 +44,6 @@ class LiveLeaderboard(commands.Cog):
 
     @liveleaderboard.command(name="setup", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
-    @premium("LIVELB_PREMIUM")
     async def llb_setup(self, ctx):
         """Post a live chat leaderboard in a channel."""
         s = Owned(ctx)
@@ -78,7 +76,6 @@ class LiveLeaderboard(commands.Cog):
 
     @liveleaderboard.command(name="reset", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
-    @premium("LIVELB_PREMIUM")
     async def llb_reset(self, ctx):
         """Stop the live leaderboard."""
         await db.execute("DELETE FROM live_lb WHERE guild_id=?", ctx.guild.id)

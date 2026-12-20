@@ -529,16 +529,17 @@ class Moderation(commands.Cog):
     @commands.has_permissions(manage_roles=True)
     @commands.bot_has_permissions(manage_roles=True)
     async def roleicon(self, ctx, role: discord.Role, emoji: discord.PartialEmoji = None):
-        """Set a role icon (needs server boost level 2)."""
-        if "ROLE_ICONS" not in ctx.guild.features:
-            return await ctx.send(view=error("This server needs **Boost Level 2** for role icons."))
+        """Set a role icon when Discord supports it for this server."""
         if ctx.message.attachments:
             data = await ctx.message.attachments[0].read()
         elif emoji and emoji.is_custom_emoji():
             data = await emoji.read()
         else:
             return await show_usage(ctx)
-        await role.edit(display_icon=data, reason=f"By {ctx.author}")
+        try:
+            await role.edit(display_icon=data, reason=f"By {ctx.author}")
+        except discord.HTTPException:
+            return await ctx.send(view=error("Discord did not accept the role icon. Check server support, role permissions and image format."))
         await ctx.send(view=success(f"Updated icon for {role.mention}."))
 
     # ================= LIST =================

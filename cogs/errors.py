@@ -2,9 +2,9 @@ import logging
 import math
 import discord
 from discord.ext import commands
-from utils.checks import PremiumRequired, NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser
+from utils.checks import NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser
 from discord import ui
-from utils.ui import premium_required, error, box
+from utils.ui import error, box
 from utils import emojis as E
 from cogs.help import command_embed
 
@@ -25,8 +25,6 @@ class Errors(commands.Cog):
                 return  # non-developers ko chup-chaap ignore
             if isinstance(err, commands.DisabledCommand):
                 return await ctx.send(view=error("ENABLE_DEV_EXEC is off in .env"))
-        if isinstance(err, PremiumRequired):
-            return await ctx.send(view=premium_required())
         if isinstance(err, NotAntinukeAdmin):
             return await ctx.send(view=error(str(err)))
         if isinstance(err, CommandDisabledHere):

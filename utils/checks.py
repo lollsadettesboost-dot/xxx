@@ -1,11 +1,5 @@
-import os
-import time
 from discord.ext import commands
 from utils import db
-
-
-class PremiumRequired(commands.CheckFailure):
-    pass
 
 
 class NotAntinukeAdmin(commands.CheckFailure):
@@ -18,21 +12,6 @@ class CommandDisabledHere(commands.CheckFailure):
 
 class IgnoredCommandUser(commands.CheckFailure):
     pass
-
-
-async def guild_has_premium(guild_id: int) -> bool:
-    row = await db.fetchone("SELECT expires FROM premium WHERE guild_id=?", guild_id)
-    return bool(row) and (row[0] == 0 or row[0] > time.time())
-
-
-def premium(flag_env: str | None = None):
-    async def predicate(ctx):
-        if flag_env and os.getenv(flag_env, "true").lower() != "true":
-            return True
-        if ctx.guild and await guild_has_premium(ctx.guild.id):
-            return True
-        raise PremiumRequired()
-    return commands.check(predicate)
 
 
 async def is_extraowner(guild_id, user_id) -> bool:

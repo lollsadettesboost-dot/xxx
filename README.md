@@ -58,7 +58,13 @@ Da sapere:
 - Greet/Farewell: Normal Message + Variables, Embed Editor (Title, Description, Author, Footer, Color, Thumbnail, Image, Message Content, Link Buttons), container builder + accent color, {user} variable
 - Autopost/Selfrole/Staff: spaced heading + quote, Staff "|" questions modal, Staff Applications Saved card, `staff apply` private channel Q&A
 - Feedback: "Submit a Review" button, modal (rating, review, screenshot), review embed with stars
-- Voicemaster: red "Not Configured" card, Premium Required text, leveling setup instant, new rank card
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c7a669dfc5c9e8649a19979a54af0109577da90926b9cffaec71b7451282ae33 -->
+
+- Voicemaster: red "Not Configured" card; bot features do not require a Premium subscription.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - music.py, events.py (30 members rule), emojis.py: tumhari v3 wali
 
 ## Phase 8: Music (Lavalink), Misc, LastFm — sab 357 commands complete
@@ -117,7 +123,13 @@ kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, c
 - Server join par welcome message (bot add karne wale ko DM)
 - Help panel (Components V2) — saari 23 categories dropdown mein, `help <command>` detail embed
 - Security: antinuke (enable/disable/config/status/reset), whitelist, extraowner + live protection
-- Premium system: `premium add <guild_id> [days]` (sirf bot owner), "Premium Required" message
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0676346b12565d930994e7505c46933829f58e3023c5c04af9b12c8ebb6715cd -->
+
+- Bot commands no longer require a Premium subscription; Discord and server permissions still apply.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Emojis
 `utils/emojis.py` mein apne custom emoji IDs daalo.

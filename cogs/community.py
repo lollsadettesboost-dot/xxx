@@ -9,7 +9,6 @@ from utils import emojis as E
 from utils.ui import qembed, sep, error, success, ACCENT, WHITE, spaced
 from utils.banners import banner
 from utils.components import finish, button, row, panel, header, Owned, TextModal, confirm_view, send_confirm
-from utils.checks import premium
 
 
 # ============================================================ STAFF
@@ -168,7 +167,6 @@ class Community(commands.Cog):
         await ctx.send(embed=qembed("Staff configuration has been reset.", ctx.guild))
 
     @staff.command(name="apply", extras={"perm": "None"})
-    @premium("STAFF_APPLY_PREMIUM")
     async def staff_apply(self, ctx):
         """Apply for staff."""
         c = await staff_cfg(ctx.guild.id)

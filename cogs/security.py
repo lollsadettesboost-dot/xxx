@@ -7,7 +7,7 @@ from discord import ui
 from discord.ext import commands
 from utils import db
 from utils import emojis as E
-from utils.checks import premium, owner_or_extraowner, server_owner, is_extraowner
+from utils.checks import owner_or_extraowner, server_owner, is_extraowner
 from utils.ui import success, error, sep, box
 from utils.restoreguard import referenced_files, referenced_tables
 
@@ -96,7 +96,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name="enable", aliases=['on'], extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
-    @premium("ANTINUKE_PREMIUM")
     async def an_enable(self, ctx):
         """Enable antinuke protection for this server."""
         await db.execute("INSERT INTO antinuke (guild_id, enabled) VALUES (?, 1) "
@@ -107,7 +106,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name="disable", aliases=['off'], extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
-    @premium("ANTINUKE_PREMIUM")
     async def an_disable(self, ctx):
         """Disable antinuke protection."""
         if not await antinuke_row(ctx.guild.id):
@@ -117,7 +115,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name="config", extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
-    @premium("ANTINUKE_PREMIUM")
     async def an_config(self, ctx):
         """Configure the antinuke punishment."""
         row = await antinuke_row(ctx.guild.id)
@@ -132,7 +129,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name='punishment')
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def an_punishment(self, ctx, punishment: str):
         """Set the existing AntiNuke punishment."""
         punishment = punishment.lower()
@@ -145,7 +141,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name='threshold')
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def an_threshold(self, ctx, count: int):
         """Store the source threshold without delaying existing protection."""
         if not 1 <= count <= 1000000:
@@ -156,7 +151,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name='module')
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def an_module(self, ctx, name: str, state: str):
         """Save a source module preference without disabling existing protection."""
         name = next((module for module in SOURCE_MODULES if module.casefold() == name.casefold()), None)
@@ -173,7 +167,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name='modules')
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def an_modules(self, ctx):
         rows = await db.fetchall('SELECT name,enabled FROM antinuke_source_modules WHERE guild_id=?', ctx.guild.id)
         preferences = dict(rows)
@@ -182,7 +175,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name='recovery')
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def an_recovery(self, ctx, state: str):
         """Enable or disable recovery after unauthorized changes."""
         state = state.lower()
@@ -233,7 +225,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name="status", extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
-    @premium("ANTINUKE_PREMIUM")
     async def an_status(self, ctx):
         """View antinuke status."""
         row = await antinuke_row(ctx.guild.id)
@@ -248,7 +239,6 @@ class Security(commands.Cog):
 
     @antinuke.command(name="reset", extras={"perm": "Server Owner / Extra Owner"})
     @owner_or_extraowner()
-    @premium("ANTINUKE_PREMIUM")
     async def an_reset(self, ctx):
         """Reset all antinuke settings."""
         for t in ("antinuke", "whitelist", "antinuke_source_options", "antinuke_source_modules"):

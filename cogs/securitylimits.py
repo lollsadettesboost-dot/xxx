@@ -4,7 +4,7 @@ from discord import ui
 from discord.ext import commands
 
 from utils import db
-from utils.checks import owner_or_extraowner, premium
+from utils.checks import owner_or_extraowner
 from utils.ui import box, error, success
 
 ACTIONS = ('ban', 'kick', 'role_delete', 'role_create', 'channel_delete', 'channel_create',
@@ -21,7 +21,6 @@ class SecurityLimits(commands.Cog):
     @commands.command(name='setlimit')
     @commands.guild_only()
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def setlimit(self, ctx, action: str, count: int, seconds: int = 10):
         """Store an informational per-action limit."""
         action = action.lower()
@@ -35,7 +34,6 @@ class SecurityLimits(commands.Cog):
     @commands.command(name='setpunishment')
     @commands.guild_only()
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def setpunishment(self, ctx, action: str, punishment: str):
         """Store an informational punishment for one action or all actions."""
         action, punishment = action.lower(), punishment.lower()
@@ -51,7 +49,6 @@ class SecurityLimits(commands.Cog):
     @commands.command(name='antilimit')
     @commands.guild_only()
     @owner_or_extraowner()
-    @premium('ANTINUKE_PREMIUM')
     async def antilimit(self, ctx):
         """Show stored per-action settings."""
         rows = await db.fetchall('SELECT action,count,seconds,punishment FROM security_action_settings WHERE guild_id=? ORDER BY action', ctx.guild.id)
