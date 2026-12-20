@@ -9,7 +9,6 @@ import time
 import weakref
 from contextlib import asynccontextmanager
 
-import aiosqlite
 import discord
 from discord import ui
 from discord.ext import commands, tasks
@@ -232,7 +231,7 @@ class TicketPanels(commands.Cog):
         if 'log_channel' not in settings_columns:
             await db.conn.execute('ALTER TABLE ticket_panel_settings ADD COLUMN log_channel INTEGER')
         await db.conn.commit()
-        self.conn = await aiosqlite.connect(db.DB_PATH)
+        self.conn = await db.open_connection()
         rows = await db.fetchall('SELECT channel_id,closed FROM ticket_panel_tickets')
         self.known_channels = {channel_id for channel_id, _ in rows}
         self.active_channels = {channel_id for channel_id, closed in rows if not closed}
@@ -255,11 +254,10 @@ class TicketPanels(commands.Cog):
             await self.conn.execute('BEGIN IMMEDIATE')
             try:
                 yield
+                await self.conn.commit()
             except BaseException:
                 await self.conn.rollback()
                 raise
-            else:
-                await self.conn.commit()
 
     def lock_for(self, channel_id):
         return self.ticket_locks.setdefault(channel_id, asyncio.Lock())

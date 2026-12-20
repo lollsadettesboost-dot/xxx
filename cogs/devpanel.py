@@ -490,6 +490,7 @@ class DevPanel(commands.Cog):
     async def dev_sql(self, ctx, *, query: str):
         try:
             async with aiosqlite.connect(db.DB_PATH) as c:
+                await db.configure_connection(c)
                 async with c.execute(self.clean(query)) as cur:
                     if cur.description:
                         rows = [[d[0] for d in cur.description]] + list(await cur.fetchmany(20))

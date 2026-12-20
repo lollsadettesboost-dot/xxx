@@ -63,6 +63,26 @@ class DatabaseRestoreTests(unittest.IsolatedAsyncioTestCase):
             extract_checked(self.archive, current_database())
         self.assertEqual(await db.get_prefix(42), 'current')
 
+    async def test_active_wal_reader_blocks_restore_without_losing_changes(self):
+        await db.conn.close()
+        db.conn = None
+        db.release_use_lock()
+        with closing(sqlite3.connect('data/liability.db', isolation_level=None)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT prefix FROM guilds WHERE guild_id=42').fetchone()
+            with closing(sqlite3.connect('data/liability.db')) as writer:
+                writer.execute("UPDATE guilds SET prefix='newest' WHERE guild_id=42")
+                writer.commit()
+            lock = db.acquire_use_lock(exclusive=True)
+            try:
+                with self.assertRaisesRegex(ValueError, 'journal files'):
+                    restore_database(self.archive, current_database(), lock)
+            finally:
+                os.close(lock)
+            with closing(sqlite3.connect('data/liability.db')) as check:
+                self.assertEqual(check.execute('SELECT prefix FROM guilds WHERE guild_id=42').fetchone(), ('newest',))
+            reader.execute('ROLLBACK')
+
     async def test_owner_can_stage_an_export_and_receives_private_instructions(self):
         payload = self.archive.read_bytes()
         attachment = SimpleNamespace(filename='backup.zip', size=len(payload), read=AsyncMock(return_value=payload))

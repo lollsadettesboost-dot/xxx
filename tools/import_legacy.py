@@ -567,6 +567,8 @@ def main():
         target = current_database()
         uri = target.resolve().as_uri() + ('?mode=rw' if args.apply else '?mode=ro')
         with closing(sqlite3.connect(uri, uri=True)) as connection:
+            if args.apply:
+                connection.execute('PRAGMA synchronous=FULL')
             phase = 'preview'
             counts = preview(connection, plan)
             print('Supported planned records:', dict(counts))

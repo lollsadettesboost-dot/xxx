@@ -2,12 +2,13 @@
 import time
 import asyncio
 import datetime
+import logging
 from collections import defaultdict
 import discord
 from discord import ui
 from discord.ext import commands, tasks
 from utils import db
-from utils.ui import sep, ACCENT
+from utils.ui import sep
 from utils.components import Owned
 from utils import statscard
 from utils.rankcard import _avatar
@@ -65,6 +66,8 @@ class ServerStats(commands.Cog, name="Server Stats"):
         self.bot = bot
         self.buf = defaultdict(int)
         self.vc = {}
+        self.conn = None
+        self.flush_lock = asyncio.Lock()
 
     async def cog_load(self):
         await db.conn.executescript("""
@@ -73,10 +76,16 @@ class ServerStats(commands.Cog, name="Server Stats"):
         CREATE TABLE IF NOT EXISTS st_voice (guild_id INTEGER, day TEXT, user_id INTEGER, secs INTEGER DEFAULT 0, PRIMARY KEY (guild_id, day, user_id));
         """)
         await db.conn.commit()
+        self.conn = await db.open_connection()
         self.flush.start()
 
     async def cog_unload(self):
+        task = self.flush.get_task()
         self.flush.cancel()
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+        if self.conn:
+            await self.conn.close()
 
     async def cog_check(self, ctx):
         if not ctx.guild:
@@ -85,12 +94,35 @@ class ServerStats(commands.Cog, name="Server Stats"):
 
     @tasks.loop(seconds=30)
     async def flush(self):
-        if not self.buf:
-            return
-        items, self.buf = self.buf, defaultdict(int)
-        for (g, d, u, c), n in items.items():
-            await db.conn.execute("INSERT INTO st_msg VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, day, user_id, channel_id) DO UPDATE SET n=n+?", (g, d, u, c, n, n))
-        await db.conn.commit()
+        async with self.flush_lock:
+            if not self.buf:
+                return
+            items, self.buf = self.buf, defaultdict(int)
+            committed = False
+            commit_task = None
+            try:
+                await self.conn.execute('BEGIN IMMEDIATE')
+                await self.conn.executemany(
+                    'INSERT INTO st_msg VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, day, user_id, channel_id) DO UPDATE SET n=n+?',
+                    [(g, d, u, c, n, n) for (g, d, u, c), n in items.items()])
+                commit_task = asyncio.create_task(self.conn.commit())
+                await asyncio.shield(commit_task)
+                committed = True
+            except BaseException as exc:
+                if commit_task and isinstance(exc, asyncio.CancelledError):
+                    try:
+                        await commit_task
+                        committed = True
+                    except Exception:
+                        pass
+                if not committed:
+                    await self.conn.rollback()
+                    for key, count in items.items():
+                        self.buf[key] += count
+                if db.is_busy_error(exc):
+                    logging.warning('Statistics database busy; buffered counts will be retried.')
+                    return
+                raise
 
     # ---- collectors
     @commands.Cog.listener()

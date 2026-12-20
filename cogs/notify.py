@@ -4,12 +4,12 @@ import datetime
 import logging
 import re
 import secrets
+import sqlite3
 import weakref
 from contextlib import asynccontextmanager
 from zoneinfo import ZoneInfo
 
 import aiohttp
-import aiosqlite
 import discord
 from discord import ui
 from discord.ext import commands, tasks
@@ -120,7 +120,7 @@ class Notify(commands.Cog):
         self.job_locks = weakref.WeakValueDictionary()
 
     async def cog_load(self):
-        self.conn = await aiosqlite.connect(db.DB_PATH)
+        self.conn = await db.open_connection()
         await self.conn.executescript('''
         CREATE TABLE IF NOT EXISTS notify_jobs (id TEXT PRIMARY KEY, message TEXT NOT NULL,
             hour INTEGER NOT NULL, minute INTEGER NOT NULL, end_at INTEGER, active INTEGER NOT NULL DEFAULT 0,
@@ -160,11 +160,10 @@ class Notify(commands.Cog):
             await self.conn.execute('BEGIN IMMEDIATE')
             try:
                 yield
+                await self.conn.commit()
             except BaseException:
                 await self.conn.rollback()
                 raise
-            else:
-                await self.conn.commit()
 
     async def job(self, job_id):
         async with self.db_lock:
@@ -230,9 +229,15 @@ class Notify(commands.Cog):
     @tasks.loop(seconds=30)
     async def notify_loop(self):
         now = datetime.datetime.now(datetime.timezone.utc)
-        async with self.db_lock:
-            async with self.conn.execute('SELECT id FROM notify_jobs WHERE active=1') as cursor:
-                jobs = await cursor.fetchall()
+        try:
+            async with self.db_lock:
+                async with self.conn.execute('SELECT id FROM notify_jobs WHERE active=1') as cursor:
+                    jobs = await cursor.fetchall()
+        except sqlite3.OperationalError as exc:
+            if not db.is_busy_error(exc):
+                raise
+            logging.warning('Notification database busy; scheduled jobs will be checked again.')
+            return
         for (job_id,) in jobs:
             try:
                 await self.fire(job_id, 'scheduled', now)

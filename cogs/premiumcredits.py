@@ -2,7 +2,6 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-import aiosqlite
 import discord
 from discord import ui
 from discord.ext import commands
@@ -19,7 +18,7 @@ class PremiumCredits(commands.Cog):
         self.lock = asyncio.Lock()
 
     async def cog_load(self):
-        self.conn = await aiosqlite.connect(db.DB_PATH)
+        self.conn = await db.open_connection()
         await self.conn.execute('PRAGMA foreign_keys=ON')
         await self.conn.executescript('''
         CREATE TABLE IF NOT EXISTS premium_credit_plans (user_id INTEGER PRIMARY KEY, plan TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -38,11 +37,10 @@ class PremiumCredits(commands.Cog):
             await self.conn.execute('BEGIN IMMEDIATE')
             try:
                 yield
+                await self.conn.commit()
             except BaseException:
                 await self.conn.rollback()
                 raise
-            else:
-                await self.conn.commit()
 
     @commands.command(name='boost')
     @commands.guild_only()

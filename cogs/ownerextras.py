@@ -330,6 +330,7 @@ class OwnerExtras(commands.Cog):
             return await ctx.send(view=error('Choose a number from 0 to 9,999,999.'))
         async with ticket_counter_lock(self.bot, ctx.guild.id):
             async with aiosqlite.connect(db.DB_PATH) as conn:
+                await db.configure_connection(conn)
                 await conn.execute('BEGIN IMMEDIATE')
                 try:
                     async with conn.execute('SELECT counter FROM ticket_config WHERE guild_id=?', (ctx.guild.id,)) as cur:
