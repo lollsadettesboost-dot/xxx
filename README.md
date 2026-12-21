@@ -126,7 +126,13 @@ Da sapere:
 ## Phase 5: Tickets, Staff, Suggestions, Feedback, Automation
 
 <!-- /coderabbit-ai-generated:v1 -->
-- ticket setup (Container builder / Embed, panel type, log channel, ticket category), panelsend, claim, close, rename, transfer, adduser, removeuser, transcript (HTML file DM + log), reset
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6a2d76b51c3e1e367ad86f49ed4c54cee44887c7ece0dcc5a66e79cc5e030b8b -->
+
+- Ticket: configura il canale dei transcript con `ticket log` o nel pannello. Il bot pubblica il file HTML nel canale configurato dopo la chiusura. Lo staff può riprovare con `ticket transcript`. Se il transcript non è stato archiviato, il canale del ticket viene conservato.
+
+<!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:044bcfaabcff54f11f82b4cb85e29668476593296977b1d5ea6d93632107fcac -->

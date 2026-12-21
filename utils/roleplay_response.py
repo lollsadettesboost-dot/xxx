@@ -31,11 +31,11 @@ async def response_view(ctx, name, target, text, image_url=None):
                     (guild.id, name, author.id, target.id)) as cursor:
                 count = (await cursor.fetchone())[0]
         text = f'{text.rstrip("!")} for the **{ordinal(count)}** time'
-    children = [ui.TextDisplay(text)]
+    children = [ui.TextDisplay(f'-# {text}' if back else text)]
     if image_url:
         children.append(ui.MediaGallery(discord.MediaGalleryItem(media=image_url)))
     if back:
         children.extend((ui.Separator(), ui.ActionRow(ui.Button(
-            label=f'{name.title()} back', emoji='💘', style=discord.ButtonStyle.secondary,
+            label=f'{name.title()} back', emoji='🤍', style=discord.ButtonStyle.secondary,
             custom_id=f'rpback:{guild.id}:{name}:{author.id}:{target.id}'))))
     return neutral_box(*children)
