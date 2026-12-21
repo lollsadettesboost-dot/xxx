@@ -7,11 +7,12 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from contextlib import asynccontextmanager
 
 import discord
-from cogs.ticketpanels import TicketPanels, initial_panel
+from discord.ext import commands
+from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel
 from cogs.tickets import Tickets, is_support
 from cogs.ownerextras import OwnerExtras
 from utils import db
@@ -74,6 +75,92 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
                          200, 1, 2, 1, 6, 'Support', '[]', transcript_id, opened, opened)
         self.cog.known_channels.add(200)
         self.cog.active_channels.add(200)
+
+    async def add_imported_panel(self, panel_id=-4200000000000000000, guild_id=1):
+        data = initial_panel()
+        data.update(name='Imported', legacy_index=0)
+        await db.execute('INSERT INTO ticket_panels (id,guild_id,data) VALUES (?,?,?)', panel_id, guild_id, json.dumps(data))
+        return data
+
+    async def test_unsigned_imported_panel_id_sends_with_the_original_button_id(self):
+        panel_id = -4200000000000000000
+        await self.add_imported_panel(panel_id)
+        self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, send_messages=True)
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        await TicketPanels.send_panel.callback(self.cog, ctx, -panel_id)
+        view = self.channel.send.await_args.kwargs['view']
+        self.assertIn(f'tp:open:{panel_id}:0', str(view.to_components()))
+        self.assertIsNone(await db.fetchone('SELECT id FROM ticket_panels WHERE id=?', -panel_id))
+        interaction = SimpleNamespace(type=discord.InteractionType.component, guild=self.guild, guild_id=1,
+                                      data={'custom_id': f'tp:open:{panel_id}:0'},
+                                      response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        with patch.object(self.cog, 'open_ticket', AsyncMock()) as opened:
+            await self.cog.on_interaction(interaction)
+        opened.assert_awaited_once_with(interaction, panel_id, 0)
+
+    async def test_unsigned_imported_id_manages_and_deletes_the_stored_panel(self):
+        panel_id = -4200000000000000000
+        await self.add_imported_panel(panel_id)
+        self.owner.guild_permissions.administrator = True
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        await TicketPanels.manage.callback(self.cog, ctx, -panel_id)
+        wizard = ctx.send.await_args.kwargs['view']
+        self.assertIsInstance(wizard, PanelWizard)
+        self.assertEqual(wizard.panel_id, panel_id)
+        wizard.data['name'] = 'Updated'
+        saved = SimpleNamespace(user=self.owner, guild=self.guild, guild_id=1,
+                                response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()))
+        await wizard.save(saved)
+        self.assertEqual((await self.cog.panel(1, panel_id))['name'], 'Updated')
+        self.assertIn(str(-panel_id), str(saved.response.edit_message.await_args.kwargs['view'].to_components()))
+        await TicketPanels.delete_panel.callback(self.cog, ctx, -panel_id)
+        view = ctx.send.await_args.kwargs['view']
+        confirm = next(item for item in view.children if getattr(item, 'label', None) == 'Delete Panel')
+        interaction = SimpleNamespace(user=self.owner, response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()))
+        await confirm.callback(interaction)
+        self.assertIsNone(await self.cog.panel(1, panel_id))
+
+    async def test_unsigned_alias_is_guild_scoped_and_does_not_shadow_real_positive_id(self):
+        panel_id = -4200000000000000000
+        await self.add_imported_panel(panel_id, guild_id=2)
+        self.assertIsNone(await self.cog.resolve_panel(1, -panel_id))
+        await self.add_imported_panel(panel_id - 1, guild_id=1)
+        self.assertIsNone(await self.cog.resolve_panel(1, 2**63))
+        legacy_id = panel_id - 1
+        data = initial_panel()
+        data['name'] = 'Existing positive ID'
+        await db.execute('INSERT INTO ticket_panels (id,guild_id,data) VALUES (?,?,?)', -legacy_id, 1, json.dumps(data))
+        resolved = await self.cog.resolve_panel(1, -legacy_id)
+        self.assertEqual((resolved[0], resolved[1]['name']), (-legacy_id, 'Existing positive ID'))
+        ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
+        await self.cog.show_panels(ctx)
+        output = str(ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn(f'`{legacy_id}`', output)
+        self.assertIn(f'`{-legacy_id}`', output)
+
+    async def test_list_shows_unsigned_imported_id_without_collision(self):
+        panel_id = -4200000000000000000
+        await self.add_imported_panel(panel_id)
+        ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
+        await self.cog.show_panels(ctx)
+        output = str(ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn(f'`{-panel_id}`', output)
+        self.assertNotIn(f'`{panel_id}`', output)
+
+    async def test_send_accepts_announcement_channel_mention(self):
+        panel_id = -4200000000000000000
+        await self.add_imported_panel(panel_id)
+        channel_id = 123456789012345678
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id, channel.type, channel.mention = channel_id, discord.ChannelType.news, f'<#{channel_id}>'
+        channel.permissions_for.return_value = SimpleNamespace(view_channel=True, send_messages=True)
+        channel.send = AsyncMock()
+        self.channels[channel_id] = channel
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, bot=self.bot, send=AsyncMock())
+        converted = await commands.TextChannelConverter().convert(ctx, f'<#{channel_id}>')
+        await TicketPanels.send_panel.callback(self.cog, ctx, -panel_id, converted)
+        channel.send.assert_awaited_once()
+        self.assertIn(f'tp:open:{panel_id}:0', str(channel.send.await_args.kwargs['view'].to_components()))
 
     async def test_ticket_reopen_requires_staff_and_uses_advanced_restore(self):
         await self.add_open_ticket()
