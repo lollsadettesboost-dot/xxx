@@ -15,7 +15,7 @@ RECOVERY = {'disable', 'enable', 'disabled', 'ignore', 'unignore', 'ignorelist',
 MODERATION_COMMANDS = set('''
     ar rr afk ban bans botclear case cases clearhistory clearnotes clearreactions clearwarn
     decancer deleteallinvites deleteinvite dehoist deletecase denyperm editcase fn history hide
-    hideall hider kick lock lockall massnick massrole modnick mute mutehistory nick note notes nuke purge
+    hideall hider kick lock lockall massnick massrole modhistory modstats modnick mute mutehistory nick note notes nuke purge
     removeafk resetallnicks resetnick role roleaddall rolecolor rolecreate roledelete rolehoist
     roleicon rolemention rolepos roleremoveall selfpurge slowmode slowmodeall slowmodechannel
     softban staffstrip strip tempban temprole unban unhide unhideall unhider unlock unlockall unreact

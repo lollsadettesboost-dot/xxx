@@ -149,6 +149,9 @@ def capture_timeline(events):
             commands_by_id[event['message_id']] = last_command
         elif kind == 'mark':
             last_marker = {'sequence': event['sequence'], 'label': data.get('label', '')}
+        elif kind == 'evidence':
+            result.append({'sequence': event['sequence'], 'type': kind, 'message_id': event['message_id'],
+                           'association': 'owner_provided', 'description': data.get('description', '')})
         elif kind == 'create':
             reference = data.get('reference_message_id')
             linked = commands_by_id.get(str(reference)) if reference else None
@@ -290,6 +293,7 @@ class Capture(commands.Cog):
         await ctx.send(view=success(f'`{prefix}capture start <bot ID> [target prefix]` · `{prefix}capture mark <command>`\n'
                                     f'`{prefix}capture status` · `{prefix}capture list` · `{prefix}capture stop` · '
                                     f'`{prefix}capture resume [ID]` · `{prefix}capture snapshot <message ID>` · '
+                                    f'`{prefix}capture note <description>` · '
                                     f'`{prefix}capture export [ID]` · `{prefix}capture delete [ID]`'))
 
     @capture.command(name='start')
@@ -332,6 +336,29 @@ class Capture(commands.Cog):
         if not await self.append(record[0], 'mark', None, {'label': label}):
             return await ctx.send(view=error('Capture stopped or its size limit was reached.'))
         await ctx.send(view=success('Capture marker saved.'))
+
+    @capture.command(name='note')
+    async def note(self, ctx, *, description: str):
+        """Attach a screenshot and description of an interaction visible to you."""
+        description = description.strip()
+        attachments = list(getattr(ctx.message, 'attachments', []))
+        if not description or len(description) > 1500:
+            return await ctx.send(view=error('Enter a description between 1 and 1500 characters.'))
+        if len(attachments) > 10:
+            return await ctx.send(view=error('Attach no more than 10 files.'))
+        if not self.has_access(ctx.channel, ctx.author) or not self.has_access(ctx.channel, ctx.guild.me):
+            return await ctx.send(view=error('Both you and I need permission to view this channel and its history.'))
+        if self.raw_mode:
+            await self.raw_queue.join()
+        record = await self.session(ctx)
+        if not record or not record[2]:
+            return await ctx.send(view=error('Start or resume a capture in this channel first.'))
+        data = {'description': description, 'attachments': [item.to_dict() for item in attachments],
+                '_capture': {'source': 'owner_provided', 'received_at_ms': time.time_ns() // 1_000_000}}
+        if not await self.append(record[0], 'evidence', ctx.message.id, data):
+            return await ctx.send(view=error('Capture stopped or its size limit was reached.'))
+        await self.queue_media(record[0], data)
+        await ctx.send(view=success('Note saved. Attached files will be included when available.'))
 
     @capture.command(name='status')
     async def status(self, ctx, session_id: int = None):
@@ -546,7 +573,7 @@ class Capture(commands.Cog):
                  'event_count', 'media_bytes', 'dropped_media')
         manifest = dict(zip(names, info))
         manifest.update(version=1, capture_details_version=2, session_id=ident,
-                        scope='target bot public messages and the capture owner’s matching commands in this channel',
+                        scope='target bot public messages, owner commands and owner-provided evidence in this channel',
                         issues=[{'kind': kind, 'timestamp': timestamp} for kind, timestamp in issues],
                         missing_assets=len(failures),
                         limitations=['Button and menu interactions and private responses to other users are not visible to this bot.',
@@ -556,6 +583,7 @@ class Capture(commands.Cog):
                                      'Only Discord CDN media is downloaded, within size limits.',
                                      'Empty messages may be normal or may indicate unavailable message content.',
                                      'REST snapshots record the current state, not earlier message states.',
+                                     'Evidence notes and attachments are supplied by the owner; their contents are not verified.',
                                      'Embedded referenced messages from other participants are excluded.'])
         records = [{'sequence': eid, 'type': kind, 'message_id': str(mid) if mid else None,
                     'timestamp': timestamp, 'data': json.loads(payload)}
@@ -586,7 +614,7 @@ class Capture(commands.Cog):
                                                          for url, reason in failures], ensure_ascii=False, indent=2))
             emojis = {}
             for event in records:
-                if event['type'] not in ('command', 'create', 'update', 'reaction_add', 'reaction_remove'):
+                if event['type'] not in ('command', 'create', 'update', 'reaction_add', 'reaction_remove', 'evidence'):
                     continue
                 for emoji_id, value in emoji_references(event['data']).items():
                     entry = emojis.setdefault(emoji_id, {'names': set(), 'animated': False, 'sequences': []})
@@ -677,7 +705,7 @@ class Capture(commands.Cog):
     async def backfill_media(self, ident):
         """Find assets in existing events, including sessions recorded by earlier versions."""
         rows = await db.fetchall('SELECT payload FROM capture_events WHERE session_id=? '
-                                 "AND kind IN ('command','create','update','reaction_add','reaction_remove') ORDER BY id", ident)
+                                 "AND kind IN ('command','create','update','reaction_add','reaction_remove','evidence') ORDER BY id", ident)
         urls = set()
         for (payload,) in rows:
             urls.update(cdn_urls(json.loads(payload)))

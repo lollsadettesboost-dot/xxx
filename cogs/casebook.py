@@ -6,6 +6,7 @@ import discord
 from discord import ui
 from discord.ext import commands
 from utils import db
+from utils import emojis as E
 from utils.ui import box, error, success, warning_moderator
 
 
@@ -53,14 +54,21 @@ class CaseBook(commands.Cog):
         await ctx.send(view=box(ui.TextDisplay(f'### Cases for {discord.utils.escape_markdown(user.display_name)}\n' + ('\n'.join(lines) or 'None.'))),
                        allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name='history', aliases=['modhistory'])
+    @commands.command(name='history', extras={'usage': 'history <user>', 'example': 'history @user', 'capture_usage': True})
     @commands.guild_only()
     @commands.has_guild_permissions(moderate_members=True)
-    async def history(self, ctx, user: discord.User = None):
-        """Show recorded warnings and the current ban, when accessible."""
-        user = user or ctx.author
+    async def history(self, ctx, user: discord.User):
+        """Show recorded cases, warnings and the current ban, when accessible."""
         warnings = await db.fetchall('SELECT reason, mod_id, created FROM warnings WHERE guild_id=? AND user_id=? ORDER BY created DESC,id DESC LIMIT 15', ctx.guild.id, user.id)
-        lines = [f'**Warning:** {reason[:120]} — {warning_moderator(moderator)} (<t:{created}:d>)' for reason, moderator, created in warnings]
+        cases = await db.fetchall('SELECT number,kind,moderator_id,reason,created FROM moderation_cases '
+                                   'WHERE guild_id=? AND user_id=? ORDER BY number DESC LIMIT 20', ctx.guild.id, user.id)
+        lines = [f'**Case #{number} · {discord.utils.escape_markdown(kind)}:** '
+                 f'{discord.utils.escape_mentions(reason[:120])} — {warning_moderator(moderator)} (<t:{created}:d>)'
+                 for number, kind, moderator, reason, created in cases]
+        if warnings:
+            lines.append('**Warnings** (may also appear as cases)')
+            lines.extend(f'**Warning:** {discord.utils.escape_mentions(reason[:120])} — '
+                         f'{warning_moderator(moderator)} (<t:{created}:d>)' for reason, moderator, created in warnings)
         if ctx.guild.me.guild_permissions.ban_members:
             try:
                 ban = await ctx.guild.fetch_ban(user)
@@ -69,7 +77,27 @@ class CaseBook(commands.Cog):
                 pass
             except discord.Forbidden:
                 lines.append('Could not check the current ban.')
-        await ctx.send(view=box(ui.TextDisplay(f'### History for {discord.utils.escape_markdown(user.display_name)}\n' + ('\n'.join(lines) or 'No warnings recorded.'))),
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(user.display_name))
+        if not lines:
+            return await ctx.send(view=box(ui.TextDisplay(f'{E.UI_WARNING} <@{ctx.author.id}> · **{name}** has no moderation history.')),
+                                  allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=box(ui.TextDisplay(f'### History for {name}\n' + '\n'.join(lines)[:3500])),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name='modhistory', extras={'usage': 'modhistory <moderator>', 'example': 'modhistory @user', 'capture_usage': True})
+    @commands.guild_only()
+    @commands.has_guild_permissions(moderate_members=True)
+    async def modhistory(self, ctx, moderator: discord.User):
+        """List recorded cases handled by a moderator in this server."""
+        rows = await db.fetchall('SELECT number,kind,user_id,reason,created FROM moderation_cases '
+                                 'WHERE guild_id=? AND moderator_id=? ORDER BY number DESC LIMIT 20',
+                                 ctx.guild.id, moderator.id)
+        lines = [f'`{number}` {discord.utils.escape_markdown(kind)} · <@{user}>\n'
+                 f'-# <t:{created}:R> · {discord.utils.escape_mentions(reason[:100])}'
+                 for number, kind, user, reason, created in rows]
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(moderator.display_name))
+        await ctx.send(view=box(ui.TextDisplay(f'### Moderation history for {name}\n' +
+                                              ('\n'.join(lines) or 'Nothing recorded yet.'))),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='mutehistory')

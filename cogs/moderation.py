@@ -253,7 +253,7 @@ class Moderation(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ================= BASIC MODERATION =================
-    @commands.command(name="kick", extras={"perm": "Kick Members", "usage": "kick <@user> [reason]"})
+    @commands.command(name="kick", extras={"perm": "Kick Members", "usage": "kick <member> [reason]", "example": "kick @user some text", "capture_usage": True, "missing_names": {"user": "member"}})
     @commands.has_permissions(kick_members=True)
     @commands.bot_has_permissions(kick_members=True)
     async def kick(self, ctx, user: discord.Member, *, reason: str = "No reason provided"):
@@ -357,7 +357,7 @@ class Moderation(commands.Cog):
         await self.record_case(ctx, 'tempban', user, f'{label} — {reason}')
         await ctx.send(view=mod_done(f"**{user.name}** has been temporarily banned for **{label}**.", reason, sent))
 
-    @commands.command(name="softban", extras={"perm": "Ban Members", "usage": "softban <@user> [reason]"})
+    @commands.command(name="softban", extras={"perm": "Ban Members", "usage": "softban <user> [reason]", "example": "softban @user some text", "capture_usage": True})
     @commands.has_permissions(ban_members=True)
     @commands.bot_has_permissions(ban_members=True)
     async def softban(self, ctx, user: discord.Member, *, reason: str = "No reason provided"):
@@ -462,14 +462,18 @@ class Moderation(commands.Cog):
         body = '\n'.join(f'**{count}** → **{action}**' + (' (10 minutes)' if action == 'mute' else '') for count, action in rows)
         await ctx.send(view=box(ui.TextDisplay('### Warning Thresholds\n' + (body or 'None.'))))
 
-    @commands.command(name="warnings", aliases=["warns"], extras={"perm": "Moderate Members", "usage": "warnings <@user>"})
+    @commands.command(name="warnings", aliases=["warns"], extras={"perm": "Moderate Members", "usage": "warnings [@user]"})
     @commands.has_permissions(moderate_members=True)
-    async def warnings(self, ctx, user: discord.Member):
+    async def warnings(self, ctx, user: discord.Member = None):
         """View a member's warnings."""
+        user = user or ctx.author
         rows = await db.fetchall("SELECT id, mod_id, reason, created FROM warnings WHERE guild_id=? AND user_id=? ORDER BY created,id",
                                  ctx.guild.id, user.id)
         if not rows:
-            return await ctx.send(view=error(f"**{user.name}** has no warnings."))
+            name = discord.utils.escape_mentions(discord.utils.escape_markdown(user.display_name))
+            username = discord.utils.escape_mentions(discord.utils.escape_markdown(user.name))
+            return await ctx.send(view=box(ui.TextDisplay(f'{E.UI_WARNING} <@{ctx.author.id}> · **{name} (@{username})** has no warnings.')),
+                                  allowed_mentions=discord.AllowedMentions.none())
         body = "\n".join(f"**#{i}** • {r[2]}\n-# by {warning_moderator(r[1])} • <t:{r[3]}:R>" for i, r in enumerate(rows[-15:], 1))
         await ctx.send(view=box(ui.TextDisplay(f"### Warnings for {user.name}\nTotal: **{len(rows)}**\n\n{body}")),
                        allowed_mentions=discord.AllowedMentions.none())
@@ -668,8 +672,10 @@ class Moderation(commands.Cog):
     @commands.command(name="slowmode", extras={"perm": "Manage Channels", "usage": "slowmode [time|off]"})
     @commands.has_permissions(manage_channels=True)
     @commands.bot_has_permissions(manage_channels=True)
-    async def slowmode(self, ctx, duration: str = "off"):
+    async def slowmode(self, ctx, duration: str = None):
         """Set slowmode for this channel (e.g. 10s, 1m, off)."""
+        if duration is None:
+            return await ctx.send(view=error('Please specify a duration for the slowmode.'))
         secs = 0 if duration.lower() in ("off", "0") else timeparse.parse(duration if not duration.isdigit() else duration + "s")
         if secs is None or secs > 21600:
             return await show_usage(ctx)
