@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
-from cogs.videoscraper import VideoScraper, VideoScraperPanel, video_urls
+from cogs.videoscraper import VideoScraper, VideoScraperPanel, parse_interval, video_urls
 from utils import db
 
 
@@ -20,6 +20,16 @@ class VideoUrlTests(unittest.TestCase):
         m = message(1, ['https://cdn.example/video.mp4'])
         m.content = 'https://cdn.example/video.mp4 https://[bad/video.mp4 https://example.com/photo.png'
         self.assertEqual(video_urls(m), ['https://cdn.example/video.mp4'])
+
+    def test_original_video_url_redirect_parameter(self):
+        m = message(1)
+        m.content = 'https://api.fxtwitter.com/2/go?video_url=https%3A%2F%2Fcdn.example%2Fvideo.mp4'
+        self.assertEqual(video_urls(m), ['https://cdn.example/video.mp4'])
+
+    def test_source_duration_formats_and_bare_seconds(self):
+        self.assertEqual([parse_interval(x) for x in ('30m', '1h', '1d', '60', '10s', '2H')],
+                         [1800, 3600, 86400, 60, 10, 7200])
+        self.assertIsNone(parse_interval('1 week'))
 
 
 class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
@@ -126,7 +136,7 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         self.actor.guild_permissions = discord.Permissions(administrator=True)
         ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
         view = await VideoScraperPanel(ctx, self.cog).view()
-        self.assertIn('Old source (`12`, verify)', str(view.to_components()))
+        self.assertIn('Old source `12` (verify)', str(view.to_components()))
         with patch('cogs.videoscraper.fetch_public', AsyncMock()) as fetch:
             self.assertEqual(await self.cog.run_scraper(1, force=True), (0, 1))
             fetch.assert_not_awaited()
@@ -156,15 +166,97 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         self.actor.guild_permissions = discord.Permissions(administrator=True)
         ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
         view = await VideoScraperPanel(ctx, self.cog).view()
-        enable = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Enable')
+        enable = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Start Scraper')
         response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
         interaction = SimpleNamespace(user=self.actor, guild_id=1, response=response,
                                       followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(edit=AsyncMock()))
-        await enable.callback(interaction)
+        with patch.object(self.cog, 'run_scraper', AsyncMock(return_value=(1, 0))) as run:
+            await enable.callback(interaction)
+            run.assert_awaited_once_with(1)
         self.assertEqual((await self.cog.config(1))[0], 1)
+        self.assertGreater((await self.cog.config(1))[-1], 0)
         response.defer.assert_awaited_once()
         interaction.message.edit.assert_awaited_once()
         other = SimpleNamespace(id=9, guild_permissions=discord.Permissions(administrator=True))
         interaction.user = other
         await enable.callback(interaction)
         response.send_message.assert_awaited_once()
+
+    async def test_schedule_modal_accepts_source_duration_and_refreshes_original_panel(self):
+        self.guild.name, self.guild.icon = 'Server', None
+        self.actor.guild_permissions = discord.Permissions(administrator=True)
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
+        panel = VideoScraperPanel(ctx, self.cog)
+        panel.message = SimpleNamespace(edit=AsyncMock())
+        view = await panel.view()
+        schedule = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Schedule')
+        interaction = SimpleNamespace(user=self.actor, guild_id=1,
+                                      response=SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock()))
+        await schedule.callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        for field, value in zip(modal.inputs, ('5', '1h', 'no')):
+            field._value = value
+        submit = SimpleNamespace(user=self.actor, guild_id=1, message=None,
+                                 response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                                 followup=SimpleNamespace(send=AsyncMock()))
+        await modal.on_submit(submit)
+        self.assertEqual((await self.cog.config(1))[2:5], (5, 3600, 0))
+        panel.message.edit.assert_awaited_once()
+        self.assertIn('5 videos every 1h', str(panel.message.edit.await_args.kwargs['view'].to_components()))
+
+    async def test_source_picker_removes_selected_source_and_checks_owner(self):
+        self.guild.name, self.guild.icon = 'Server', None
+        self.actor.guild_permissions = discord.Permissions(administrator=True)
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
+        panel = VideoScraperPanel(ctx, self.cog)
+        panel.message = SimpleNamespace(edit=AsyncMock())
+        view = await panel.view()
+        remove = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Remove Source')
+        interaction = SimpleNamespace(user=self.actor, guild_id=1,
+                                      response=SimpleNamespace(send_message=AsyncMock()))
+        await remove.callback(interaction)
+        picker = next(item for item in interaction.response.send_message.await_args.kwargs['view'].walk_children()
+                      if isinstance(item, discord.ui.Select))
+        picker._values = ['12']
+        denied = SimpleNamespace(user=SimpleNamespace(id=9, guild_permissions=discord.Permissions(administrator=True)),
+                                 guild_id=1, response=SimpleNamespace(send_message=AsyncMock()))
+        await picker.callback(denied)
+        self.assertIsNotNone(await db.fetchone('SELECT channel_id FROM video_scraper_sources WHERE guild_id=?', 1))
+        allowed = SimpleNamespace(user=self.actor, guild_id=1, message=None,
+                                  response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                                  followup=SimpleNamespace(send=AsyncMock()))
+        await picker.callback(allowed)
+        self.assertIsNone(await db.fetchone('SELECT channel_id FROM video_scraper_sources WHERE guild_id=?', 1))
+        panel.message.edit.assert_awaited_once()
+
+    async def test_config_embed_opens_editor_and_saves_title(self):
+        self.guild.name, self.guild.icon = 'Server', None
+        self.actor.guild_permissions = discord.Permissions(administrator=True)
+        original = SimpleNamespace(edit=AsyncMock())
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock(return_value=original))
+        await VideoScraper.embed.callback(self.cog, ctx)
+        view = ctx.send.await_args.kwargs['view']
+        self.assertIn('Video Embed Style', str(view.to_components()))
+        title = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Title')
+        interaction = SimpleNamespace(user=self.actor, guild_id=1,
+                                      response=SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock()))
+        await title.callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        modal.inputs[0]._value = 'New title'
+        submit = SimpleNamespace(user=self.actor, guild_id=1, message=None,
+                                 response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                                 followup=SimpleNamespace(send=AsyncMock()))
+        await modal.on_submit(submit)
+        self.assertEqual((await self.cog.config(1))[6], 'New title')
+        self.assertIn('New title', str(original.edit.await_args.kwargs['view'].to_components()))
+
+    async def test_source_resolution_falls_back_to_discord_and_still_checks_access(self):
+        self.cog.bot.get_channel = lambda _: None
+        self.cog.bot.fetch_channel = AsyncMock(return_value=self.source)
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
+        await VideoScraper.add.callback(self.cog, ctx, 12, label='clips')
+        self.cog.bot.fetch_channel.assert_awaited_once_with(12)
+        self.assertEqual(await db.fetchone('SELECT label FROM video_scraper_sources WHERE guild_id=?', 1), ('clips',))
+        self.allowed = False
+        await VideoScraper.add.callback(self.cog, ctx, 12, label='changed')
+        self.assertEqual(await db.fetchone('SELECT label FROM video_scraper_sources WHERE guild_id=?', 1), ('clips',))

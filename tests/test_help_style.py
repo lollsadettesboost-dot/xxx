@@ -58,7 +58,10 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Commands · `3`', payload)
         self.assertIn('Prefix · `!`', payload)
         self.assertIn('attachment://banner_help.png', payload)
-        self.assertIn('Developed by l', payload)
+        self.assertIn('Developed by [l](https://discord.gg/sensual)', payload)
+        self.assertIn('[Support](https://discord.gg/sensual)', payload)
+        self.assertNotIn('[Website]', payload)
+        self.assertIn('> -# Commands · `3`', payload)
         self.assertIn('Experience the ultimate Discord bot', payload)
         self.assertEqual(len(children(panel, SearchButton)), 0)
         self.assertEqual(panel.children[0].accent_colour, ACCENT)
@@ -78,6 +81,11 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         interaction = SimpleNamespace(response=SimpleNamespace(send_modal=AsyncMock()))
         await button.callback(interaction)
         self.assertIsInstance(interaction.response.send_modal.await_args.args[0], CommandSearch)
+
+    async def test_help_invite_uses_the_configured_bot_url(self):
+        with patch('cogs.help.INVITE_URL', 'https://discord.com/oauth2/authorize?client_id=123&scope=bot'):
+            self.assertIn('[Invite](https://discord.com/oauth2/authorize?client_id=123&scope=bot)',
+                          contents(main_panel(self.ctx)))
 
     async def test_missing_argument_card_and_private_help_button(self):
         parameter = self.ctx.command.clean_params['user']
