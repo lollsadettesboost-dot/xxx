@@ -1,6 +1,7 @@
 import json
 import asyncio
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 import discord
 from discord import ui
 from discord.ext import commands
@@ -13,6 +14,33 @@ from utils import transcript
 from utils.ticketlocks import next_ticket_number, ticket_open_lock
 
 PLACEHOLDER = "— Ticket category buttons / select menu will appear here —"
+
+
+def component_url(value):
+    try:
+        parts = urlsplit(value)
+        return parts.scheme in ('http', 'https') and bool(parts.hostname) and not parts.username and not parts.password
+    except ValueError:
+        return False
+
+
+def component_lines(kind, value):
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    limit = 10 if kind == 'gallery' else 5
+    if not 1 <= len(lines) <= limit:
+        raise ValueError(f'Enter between 1 and {limit} items.')
+    if kind == 'gallery':
+        if any(not component_url(url) for url in lines):
+            raise ValueError('Enter one valid HTTP or HTTPS URL per line.')
+        return {'type': 'gallery', 'urls': lines}
+    items = []
+    for line in lines:
+        label, delimiter, url = line.partition('|')
+        label, url = label.strip(), url.strip()
+        if not delimiter or not label or len(label) > 80 or not component_url(url):
+            raise ValueError('Use one valid Label | URL per line; labels must be at most 80 characters.')
+        items.append((label, url))
+    return {'type': 'links', 'items': items}
 
 
 async def cfg(gid):
@@ -32,7 +60,8 @@ def blocks_to_items(blocks, selector=None):
         elif t == "thumb":
             out.append(ui.Section(ui.TextDisplay(b["content"]), accessory=ui.Thumbnail(media=b["url"])))
         elif t == "sep":
-            out.append(sep())
+            spacing = discord.SeparatorSpacing.large if b.get('spacing') == 'large' else discord.SeparatorSpacing.small
+            out.append(ui.Separator(visible=b.get('visible', True), spacing=spacing))
         elif t == "image":
             out.append(ui.MediaGallery(discord.MediaGalleryItem(media=b["url"])))
         elif t == "gallery":
@@ -98,6 +127,35 @@ class TicketSetup(Owned):
         self.panel_channel = ex.get("panel_channel")
         self.support = None
         self.sel = 0
+        self.message = None
+
+    async def allowed(self, interaction):
+        if (interaction.user.id != self.author_id or interaction.guild_id != self.ctx.guild.id or
+                not interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message('This setup belongs to its server manager.', ephemeral=True)
+            return False
+        return True
+
+    def guard(self, callback):
+        async def checked(interaction):
+            if await self.allowed(interaction):
+                await callback(interaction)
+        return checked
+
+    def guard_modal(self, callback):
+        async def checked(interaction, values):
+            if await self.allowed(interaction):
+                await callback(interaction, values)
+        return checked
+
+    async def update_modal(self, interaction, view):
+        if interaction.message:
+            await interaction.response.edit_message(view=view)
+        elif self.message:
+            await interaction.response.defer()
+            await self.message.edit(view=view)
+        else:
+            await interaction.response.send_message('Setup expired. Run `ticket setup` again.', ephemeral=True)
 
     def start(self):
         async def go_container(i):
@@ -108,11 +166,14 @@ class TicketSetup(Owned):
             self.style = "embed"
 
             async def done(mi, vals):
-                self.embed = {"title": vals[0], "description": vals[1], "color": vals[2] or "FFFFFF"}
-                await mi.response.edit_message(view=self.configure())
+                colour = vals[2].strip().lstrip('#') or 'FFFFFF'
+                if len(colour) != 6 or any(c not in '0123456789abcdefABCDEF' for c in colour):
+                    return await mi.response.send_message('Enter a six-digit hexadecimal colour.', ephemeral=True)
+                self.embed = {"title": vals[0], "description": vals[1], "color": colour}
+                await self.update_modal(mi, self.configure())
             e = self.embed
             await i.response.send_modal(TextModal("Ticket Panel Embed", [("Title", e.get("title"), False, False), ("Description", e.get("description"), True, True),
-                                                                          ("Colour (hex)", e.get("color"), False, False)], done))
+                                                                          ("Colour (hex)", e.get("color"), False, False)], self.guard_modal(done)))
 
         return panel(
             banner("ticket"), ui.TextDisplay("> Choose how your ticket panel will look in the support channel."), sep(),
@@ -153,43 +214,73 @@ class TicketSetup(Owned):
                 if k == "text":
                     blk = {"type": "text", "content": vals[0]}
                 elif k == "thumb":
-                    blk = {"type": "thumb", "content": vals[0], "url": vals[1]}
+                    blk = {"type": "thumb", "content": vals[0], "url": vals[1].strip()}
                 elif k == "gallery":
-                    blk = {"type": "gallery", "urls": [u.strip() for u in vals[0].splitlines() if u.strip().startswith("http")][:10]}
+                    try:
+                        blk = component_lines(k, vals[0])
+                    except ValueError as exc:
+                        return await mi.response.send_message(str(exc), ephemeral=True)
                 else:
-                    items = []
-                    for line in vals[0].splitlines():
-                        if "|" in line and line.split("|", 1)[1].strip().startswith("http"):
-                            items.append((line.split("|", 1)[0].strip(), line.split("|", 1)[1].strip()))
-                    blk = {"type": "links", "items": items[:5]}
-                if (k in ("gallery", "links") and not (blk.get("urls") or blk.get("items"))) or (k == "thumb" and not vals[1].startswith("http")):
-                    return await mi.response.send_message("That input wasn't valid (URLs must start with http).", ephemeral=True)
+                    try:
+                        blk = component_lines(k, vals[0])
+                    except ValueError as exc:
+                        return await mi.response.send_message(str(exc), ephemeral=True)
+                if k == "thumb" and not component_url(vals[1].strip()):
+                    return await mi.response.send_message("Enter a valid thumbnail URL.", ephemeral=True)
                 self.blocks.append(blk)
                 self.sel = len(self.blocks) - 1
-                await mi.response.edit_message(view=self.builder())
+                await self.update_modal(mi, self.builder())
             fields = {"text": [("Content (markdown supported)", None, True, True)],
                       "thumb": [("Text content", None, True, True), ("Thumbnail image URL", None, False, True)],
                       "gallery": [("Image/video URLs (one per line, max 10)", None, True, True)],
                       "links": [("Buttons — one per line: Label | URL (max 5)", None, True, True)]}[k]
-            await i.response.send_modal(TextModal(f"Add {names[k]}"[:45], fields, done))
+            await i.response.send_modal(TextModal(f"Add {names[k]}"[:45], fields, self.guard_modal(done)))
         add.callback = self.guard(add_cb)
 
         async def edit(i):
             b = self.blocks[self.sel]
-            if b["type"] not in ("text", "image", "thumb"):
-                return await i.response.send_message("Remove this block and add it again to change it.", ephemeral=True)
-
             async def done(mi, vals):
-                if b["type"] == "image":
-                    b["url"] = vals[0]
+                if not any(block is b for block in self.blocks):
+                    return await mi.response.send_message('This block no longer exists.', ephemeral=True)
+                if b['type'] == 'selector':
+                    kind = vals[0].strip().lower()
+                    if kind not in ('buttons', 'select'):
+                        return await mi.response.send_message('Choose buttons or select.', ephemeral=True)
+                    self.kind = kind
+                elif b['type'] == 'sep':
+                    visible, spacing = (value.strip().lower() for value in vals)
+                    if visible not in ('yes', 'no') or spacing not in ('small', 'large'):
+                        return await mi.response.send_message('Choose yes or no and small or large.', ephemeral=True)
+                    b.update(visible=visible == 'yes', spacing=spacing)
+                elif b['type'] in ('gallery', 'links'):
+                    try:
+                        b.update(component_lines(b['type'], vals[0]))
+                    except ValueError as exc:
+                        return await mi.response.send_message(str(exc), ephemeral=True)
+                elif b["type"] == "image":
+                    if not component_url(vals[0].strip()):
+                        return await mi.response.send_message('Enter a valid image URL.', ephemeral=True)
+                    b["url"] = vals[0].strip()
                 else:
+                    if b['type'] == 'thumb' and not component_url(vals[1].strip()):
+                        return await mi.response.send_message('Enter a valid thumbnail URL.', ephemeral=True)
                     b["content"] = vals[0]
                     if b["type"] == "thumb":
-                        b["url"] = vals[1]
-                await mi.response.edit_message(view=self.builder())
-            fields = [("Image URL", b.get("url"), False, True)] if b["type"] == "image" else [("Content (markdown supported)", b["content"], True, True)] + \
+                        b["url"] = vals[1].strip()
+                await self.update_modal(mi, self.builder())
+            if b['type'] == 'selector':
+                fields = [('Panel type: buttons or select', self.kind, False, True)]
+            elif b['type'] == 'sep':
+                fields = [('Visible divider: yes or no', 'yes' if b.get('visible', True) else 'no', False, True),
+                          ('Spacing: small or large', b.get('spacing', 'small'), False, True)]
+            elif b['type'] == 'gallery':
+                fields = [('Image/video URLs (one per line)', '\n'.join(b['urls']), True, True)]
+            elif b['type'] == 'links':
+                fields = [('Buttons — one per line: Label | URL', '\n'.join(f'{label} | {url}' for label, url in b['items']), True, True)]
+            else:
+                fields = [("Image URL", b.get("url"), False, True)] if b["type"] == "image" else [("Content (markdown supported)", b["content"], True, True)] + \
                      ([("Thumbnail image URL", b.get("url"), False, True)] if b["type"] == "thumb" else [])
-            await i.response.send_modal(TextModal("Edit Block", fields, done))
+            await i.response.send_modal(TextModal("Edit Block", fields, self.guard_modal(done)))
 
         def mover(d):
             async def cb(i):
@@ -208,15 +299,18 @@ class TicketSetup(Owned):
 
         async def accent(i):
             async def done(mi, vals):
-                self.accent = vals[0].lstrip("#") or None
-                await mi.response.edit_message(view=self.builder())
-            await i.response.send_modal(TextModal("Accent Color", [("Hex colour (blank = none)", self.accent, False, False)], done))
+                value = vals[0].strip().lstrip('#')
+                if value and (len(value) != 6 or any(c not in '0123456789abcdefABCDEF' for c in value)):
+                    return await mi.response.send_message('Enter a six-digit hexadecimal colour.', ephemeral=True)
+                self.accent = value or None
+                await self.update_modal(mi, self.builder())
+            await i.response.send_modal(TextModal("Accent Color", [("Hex colour (blank = none)", self.accent, False, False)], self.guard_modal(done)))
 
         async def nxt(i):
             await i.response.edit_message(view=self.configure())
 
         return panel(
-            ui.TextDisplay(f"### Ticket Panel — Container Builder\nAccent Color: {('#' + self.accent) if self.accent else 'none'}\nBlocks: {len(self.blocks)}"),
+            ui.TextDisplay(f"### Ticket Panel — Container Builder\nAccent Color: {('#' + self.accent) if self.accent else 'none'}\nPanel type: {self.kind}\nBlocks: {len(self.blocks)}"),
             sep(), *self.preview(), sep(), row(pick),
             row(button("Edit", self.guard(edit)), button("Move Up", mover(-1)), button("Move Down", mover(1)),
                 button("Remove", self.guard(remove), discord.ButtonStyle.danger)),
@@ -231,6 +325,9 @@ class TicketSetup(Owned):
         role = ui.RoleSelect(placeholder="Support role (optional)...", default_values=[discord.Object(id=self.support)] if self.support else [])
         log = ui.ChannelSelect(placeholder="Log channel (optional)...", channel_types=[discord.ChannelType.text],
                                default_values=[discord.Object(id=self.log)] if self.log else [])
+        kind = ui.Select(placeholder='Ticket opener style...', options=[
+            discord.SelectOption(label='Buttons', value='buttons', default=self.kind == 'buttons'),
+            discord.SelectOption(label='Select menu', value='select', default=self.kind == 'select')])
 
         def setter(attr, sel):
             async def cb(i):
@@ -240,14 +337,19 @@ class TicketSetup(Owned):
         panel_ch.callback, parent.callback = setter("panel_channel", panel_ch), setter("parent", parent)
         role.callback, log.callback = setter("support", role), setter("log", log)
 
+        async def set_kind(i):
+            self.kind = kind.values[0]
+            await i.response.edit_message(view=self.configure())
+        kind.callback = self.guard(set_kind)
+
         async def back(i):
             await i.response.edit_message(view=self.builder() if self.style == "container" else self.start())
         txt = lambda v, k: (f"<#{v}>" if k == "c" else f"<@&{v}>") if v else "Not selected"
         return panel(
             ui.TextDisplay("## Ticket Setup — Configure"), sep(),
             ui.TextDisplay(f"Panel channel: {txt(self.panel_channel, 'c')}\nTicket category: {txt(self.parent, 'c')}\n"
-                           f"Support role: {txt(self.support, 'r')}\nLog channel: {txt(self.log, 'c')}"),
-            row(panel_ch), row(parent), row(role), row(log),
+                           f"Support role: {txt(self.support, 'r')}\nLog channel: {txt(self.log, 'c')}\nPanel type: {self.kind}"),
+            row(panel_ch), row(parent), row(role), row(log), row(kind),
             row(button("Back", self.guard(back)), button("Save & Finish", self.guard(self.save), discord.ButtonStyle.success),
                 button("Cancel", self.guard(self.cancel), discord.ButtonStyle.danger)))
 
@@ -370,7 +472,71 @@ class Tickets(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def t_setup(self, ctx):
         """Design the ticket panel and configure tickets."""
-        await ctx.send(view=TicketSetup(ctx, await cfg(ctx.guild.id)).start())
+        setup = TicketSetup(ctx, await cfg(ctx.guild.id))
+        setup.message = await ctx.send(view=setup.start())
+
+    @ticket.command(name='form', extras={'perm': 'Manage Server', 'usage': 'ticket form <category name or id>'})
+    @commands.has_permissions(manage_guild=True)
+    async def t_form(self, ctx, *, category: str):
+        """Edit the questions asked when a ticket category is opened."""
+        entries = await categories(ctx.guild.id)
+        value = category.strip()
+        explicit_id = value.lower().startswith('id:')
+        candidate = value[3:] if explicit_id else value
+        matches = [entry for entry in entries if entry['name'].casefold() == value.casefold()]
+        if not matches and candidate.isascii() and candidate.isdigit():
+            matches = [entry for entry in entries if str(entry['id']) == candidate]
+        if len(matches) != 1:
+            return await ctx.send(view=error('Category not found or ambiguous. Use an ID from `category list`.'))
+        selected = matches[0]
+        original = None
+
+        def form_view(questions):
+            label = discord.utils.escape_mentions(discord.utils.escape_markdown(selected['name']))
+            listed = '\n'.join(f'`{n}.` {discord.utils.escape_mentions(discord.utils.escape_markdown(q))}'
+                               for n, q in enumerate(questions, 1)) or 'Default question: Reason'
+            async def edit(i):
+                if not await permitted(i):
+                    return
+                current = next((item for item in await categories(ctx.guild.id) if item['id'] == selected['id']), None)
+                if current is None:
+                    return await i.response.send_message('This category no longer exists.', ephemeral=True)
+                fields = [(f'Question {n + 1}', current['questions'][n] if n < len(current['questions']) else '',
+                           False, False, 'Add * at the end to require an answer', 256) for n in range(5)]
+
+                async def save(mi, values):
+                    if not await permitted(mi):
+                        return
+                    questions = [item.strip() for item in values if item.strip()]
+                    if any(not q.rstrip('*').strip() or len(q.rstrip('*').strip()) > 45 for q in questions):
+                        return await mi.response.send_message('Each question must have 1–45 characters before the optional *.', ephemeral=True)
+                    async with db.transaction() as connection:
+                        cursor = await connection.execute('UPDATE ticket_categories SET questions=? WHERE id=? AND guild_id=?',
+                                                          (json.dumps(questions), selected['id'], ctx.guild.id))
+                        changed = cursor.rowcount
+                    if not changed:
+                        return await mi.response.send_message('This category no longer exists.', ephemeral=True)
+                    view = form_view(questions)
+                    if mi.message:
+                        await mi.response.edit_message(view=view)
+                    elif original:
+                        await mi.response.defer()
+                        await original.edit(view=view)
+                    else:
+                        await mi.response.send_message('Questions saved.', ephemeral=True)
+                await i.response.send_modal(TextModal('Ticket Questions', fields, save))
+
+            return panel(ui.TextDisplay(f'### Ticket form · {label}\n{listed}\n-# First question is required; add * to require another.'),
+                         sep(), row(button('Edit Questions', edit)))
+
+        async def permitted(interaction):
+            if (interaction.user.id != ctx.author.id or interaction.guild_id != ctx.guild.id or
+                    not interaction.user.guild_permissions.manage_guild):
+                await interaction.response.send_message('This form belongs to its server manager.', ephemeral=True)
+                return False
+            return True
+
+        original = await ctx.send(view=form_view(selected['questions']))
 
     @ticket.command(name="reset", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -429,24 +595,57 @@ class Tickets(commands.Cog):
     async def cat_add(self, ctx):
         """Add a ticket category (with up to 5 questions)."""
         s = Owned(ctx)
+        original = None
+
+        async def allowed(i):
+            if (i.user.id != ctx.author.id or i.guild_id != ctx.guild.id or
+                    not i.user.guild_permissions.manage_guild):
+                await i.response.send_message('This setup belongs to its server manager.', ephemeral=True)
+                return False
+            return True
+
+        async def update_modal(i, view):
+            if i.message:
+                await i.response.edit_message(view=view)
+            elif original:
+                await i.response.defer()
+                await original.edit(view=view)
+            else:
+                await i.response.send_message('Category saved. Run `category list` to view it.', ephemeral=True)
 
         def add_page():
             async def open_modal(i):
+                if not await allowed(i):
+                    return
                 async def done(mi, vals):
+                    if not await allowed(mi):
+                        return
                     name, emoji = vals[0].strip(), (vals[1] or "").strip() or None
+                    if not name or len(name) > 80 or (emoji and len(emoji) > 100):
+                        return await mi.response.send_message('Enter a category name of up to 80 characters and a valid emoji.', ephemeral=True)
                     category_id = await db.insert("INSERT INTO ticket_categories (guild_id, name, emoji, questions) VALUES (?, ?, ?, '[]')", mi.guild_id, name, emoji)
-                    await mi.response.edit_message(view=added_page(category_id, name))
-                await i.response.send_modal(TextModal("Add Ticket Category", [("Category name", None, False, True), ("Emoji (optional)", None, False, False)], done))
+                    await update_modal(mi, added_page(category_id, name))
+                await i.response.send_modal(TextModal("Add Ticket Category", [("Category name", None, False, True, None, 80), ("Emoji (optional)", None, False, False, None, 100)], done))
             return panel(ui.TextDisplay("### Add Ticket Category\nEnter a name and optional emoji for the\ncategory.\n-# Click Add Category — you can add\n-# questions to it in the next step."),
                          sep(), row(button("Add Category", s.guard(open_modal), discord.ButtonStyle.success)))
 
         def added_page(cat_id, name):
             async def questions(i):
+                if not await allowed(i):
+                    return
                 async def done(mi, vals):
+                    if not await allowed(mi):
+                        return
                     qs = [v.strip() for v in vals if v and v.strip()]
-                    await db.execute("UPDATE ticket_categories SET questions=? WHERE id=?", json.dumps(qs), cat_id)
-                    await mi.response.edit_message(view=panel(ui.TextDisplay(f"{E.TICK} · **{len(qs)}** question(s) saved for **{name}**."),
-                                                              row(button("Add Another Category", s.guard(another), discord.ButtonStyle.primary))))
+                    if any(not q.rstrip('*').strip() or len(q.rstrip('*').strip()) > 45 for q in qs):
+                        return await mi.response.send_message('Each question must have 1–45 characters before the optional *.', ephemeral=True)
+                    async with db.transaction() as connection:
+                        result = await connection.execute("UPDATE ticket_categories SET questions=? WHERE id=? AND guild_id=?", (json.dumps(qs), cat_id, ctx.guild.id))
+                        changed = result.rowcount
+                    if not changed:
+                        return await mi.response.send_message('This category no longer exists.', ephemeral=True)
+                    await update_modal(mi, panel(ui.TextDisplay(f"{E.TICK} · **{len(qs)}** question(s) saved for **{name}**."),
+                                                 row(button("Add Another Category", s.guard(another), discord.ButtonStyle.primary))))
                 await i.response.send_modal(TextModal("Add Questions (up to 5)", [("Question 1 *", None, False, True, "e.g. Describe your issue (add * at end = required)")] +
                                                       [(f"Question {n} (optional)", None, False, False, "Leave blank to skip") for n in range(2, 6)], done))
 
@@ -455,23 +654,29 @@ class Tickets(commands.Cog):
             return panel(ui.TextDisplay(f"### {E.TICK} Category Added\n**{name}** is ready.\n-# Click Add Questions to ask users for info\n-# when they open a ticket in this category."),
                          sep(), row(button("Add Questions", s.guard(questions), discord.ButtonStyle.primary),
                                     button("Add Another Category", s.guard(another))))
-        await ctx.send(view=add_page())
+        original = await ctx.send(view=add_page())
 
-    @category.command(name="remove", extras={"perm": "Manage Server", "usage": "category remove <name>"})
+    @category.command(name="remove", extras={"perm": "Manage Server", "usage": "category remove <name or id>"})
     @commands.has_permissions(manage_guild=True)
     async def cat_remove(self, ctx, *, name: str):
         """Remove a ticket category."""
-        r = await db.fetchone("SELECT id FROM ticket_categories WHERE guild_id=? AND lower(name)=lower(?)", ctx.guild.id, name)
+        value = name.strip()
+        explicit_id = value.lower().startswith('id:')
+        candidate = value[3:] if explicit_id else value
+        r = await db.fetchone("SELECT id,name FROM ticket_categories WHERE guild_id=? AND lower(name)=lower(?)", ctx.guild.id, value)
+        if not r and candidate.isascii() and candidate.isdigit() and len(candidate) <= 19 and int(candidate) <= 2**63 - 1:
+            r = await db.fetchone("SELECT id,name FROM ticket_categories WHERE guild_id=? AND id=?", ctx.guild.id, int(candidate))
         if not r:
-            return await ctx.send(view=error(f"No category named **{name}**."))
-        await db.execute("DELETE FROM ticket_categories WHERE id=?", r[0])
-        await ctx.send(view=success(f"Category **{name}** removed. Send the panel again with `ticket panelsend`."))
+            return await ctx.send(view=error('Category not found. Use a name or an ID from `category list`.'))
+        await db.execute("DELETE FROM ticket_categories WHERE id=? AND guild_id=?", r[0], ctx.guild.id)
+        display = discord.utils.escape_mentions(discord.utils.escape_markdown(r[1]))
+        await ctx.send(view=success(f"Category **{display}** removed. Send the panel again with `ticket panelsend`."))
 
     @category.command(name="list", extras={"perm": "None"})
     async def cat_list(self, ctx):
         """List ticket categories."""
         cats = await categories(ctx.guild.id)
-        body = "\n".join(f"`{n}.` {c['emoji'] or ''} **{c['name']}** — {len(c['questions'])} question(s)" for n, c in enumerate(cats, 1))
+        body = "\n".join(f"`{c['id']}` {c['emoji'] or ''} **{discord.utils.escape_mentions(discord.utils.escape_markdown(c['name']))}** — {len(c['questions'])} question(s)" for c in cats)
         await ctx.send(view=panel(ui.TextDisplay(f"### Ticket Categories\n{body or 'No categories found. Run `category add` first.'}"), timeout=None))
 
     # ---------------- support roles

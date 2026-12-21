@@ -127,7 +127,13 @@ Da sapere:
 
 <!-- /coderabbit-ai-generated:v1 -->
 - ticket setup (Container builder / Embed, panel type, log channel, ticket category), panelsend, claim, close, rename, transfer, adduser, removeuser, transcript (HTML file DM + log), reset
-- category add (questions up to 5) / remove / list, supportrole add / remove / list
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:044bcfaabcff54f11f82b4cb85e29668476593296977b1d5ea6d93632107fcac -->
+
+- category add (questions up to 5) / remove / list; `ticket form <category name or id>` edits existing questions. `category list` shows the IDs. Support roles: add / remove / list.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - staff setup / enable / disable / reset / apply (Accept/Reject buttons + DM)
 - suggestions setup / reset (vote buttons + thread), feedback setup / reset
 - autoresponder create (auto-delete option) / remove / list, autoreact create / remove / list
