@@ -186,17 +186,18 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(card['accent_color'])
         self.assertIn(data['name'], card['components'][0]['content'])
         self.assertIn(data['description'], card['components'][0]['content'])
-        self.assertEqual(card['components'][1]['components'][0]['custom_id'], f'tp:open:{panel_id}:0')
+        controls = sent['view'].to_components()[1]
+        self.assertEqual(controls['components'][0]['custom_id'], f'tp:open:{panel_id}:0')
 
-    async def test_panel_controls_are_inside_the_neutral_container(self):
+    async def test_panel_controls_are_below_the_neutral_container(self):
         for mode in ('buttons', 'dropdown'):
             data = initial_panel()
             data.update(mode=mode, categories=[{'name': 'Help', 'emoji': ''}])
             components = self.cog.panel_view(1, data).to_components()
-            self.assertEqual([part['type'] for part in components], [17])
+            self.assertEqual([part['type'] for part in components], [17, 1])
             self.assertIsNone(components[0]['accent_color'])
-            self.assertEqual([part['type'] for part in components[0]['components']], [10, 1])
-            self.assertEqual(components[0]['components'][1]['components'][0]['type'], 2 if mode == 'buttons' else 3)
+            self.assertEqual([part['type'] for part in components[0]['components']], [10])
+            self.assertEqual(components[1]['components'][0]['type'], 2 if mode == 'buttons' else 3)
 
     async def test_imported_panel_does_not_need_embed_permission(self):
         panel_id = -4200000000000000000
@@ -208,7 +209,8 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('embed', sent)
         card = sent['view'].to_components()[0]
         self.assertIsNone(card['accent_color'])
-        self.assertEqual([part['type'] for part in card['components']], [10, 1])
+        self.assertEqual([part['type'] for part in card['components']], [10])
+        self.assertEqual(sent['view'].to_components()[1]['type'], 1)
 
     async def test_panel_display_dropdown_and_custom_open_limit(self):
         data = initial_panel()
@@ -259,7 +261,11 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.channels[201] = log
         row = await self.cog.ticket(200)
         await self.cog.log_event(self.channel, row, 'Opened', self.owner)
-        self.assertIn('History', str(log.send.await_args.kwargs['view'].to_components()))
+        components = log.send.await_args.kwargs['view'].to_components()
+        self.assertEqual([component['type'] for component in components], [17, 1, 1])
+        self.assertEqual(components[1]['components'][0]['label'], 'Go to ticket')
+        self.assertEqual(components[2]['components'][0]['label'], 'History')
+        self.assertEqual(components[2]['components'][0]['custom_id'], 'tp:history:200')
         history = SimpleNamespace(type=discord.InteractionType.component, guild=self.guild,
                                   data={'custom_id': 'tp:history:200'}, user=self.owner,
                                   response=SimpleNamespace(send_message=AsyncMock()))
@@ -422,6 +428,18 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.owner.send.assert_awaited_once()
         self.channel.delete.assert_awaited_once()
         self.assertIsNone(await db.fetchone('SELECT 1 FROM tickets WHERE channel_id=?', 200))
+
+    async def test_transcript_log_displays_the_attached_html_file(self):
+        await self.add_open_ticket(transcript_id=201)
+        log = SimpleNamespace(id=201, send=AsyncMock())
+        self.channels[201] = log
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))):
+            await self.cog.transcript(self.channel, self.owner)
+        sent = log.send.await_args.kwargs
+        self.assertEqual(sent['file'].filename, 'transcript-200.html')
+        files = [item for item in sent['view'].to_components() if item['type'] == 13]
+        self.assertEqual(files[0]['file']['url'], 'attachment://transcript-200.html')
+        self.assertFalse(sent['allowed_mentions'].everyone)
 
     async def test_recovery_uses_latest_owner_activity(self):
         opened = int(time.time()) - 2000
