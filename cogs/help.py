@@ -6,10 +6,11 @@ from discord.ext import commands
 from utils import emojis as E
 from utils.banners import banner
 from utils.catalog import CATEGORIES
-from utils.ui import ACCENT, DOCS_URL, INVITE_URL, SUPPORT_URL, sep
+from utils.ui import ACCENT, INVITE_URL, sep
 
 
 DESCRIPTION = "Experience the ultimate Discord bot designed for seamless management and community engagement."
+COMMUNITY_URL = 'https://discord.gg/sensual'
 CATEGORY_ICONS = {
     'General': 'UI_HOME', 'Information': 'UI_INFORMATION',
     'Moderation': 'UI_MODERATION', 'Server': 'UI_SERVER', 'Utility': 'UI_UTILITY',
@@ -139,11 +140,11 @@ def _section(text, bot):
 
 
 def _intro():
-    return [banner('help'), ui.TextDisplay(f'# liability\n{DESCRIPTION}\n-# Developed by l')]
+    return [banner('help'), ui.TextDisplay(f'## liability\n{DESCRIPTION}\n-# Developed by [l]({COMMUNITY_URL})')]
 
 
 def _links():
-    return ui.TextDisplay(f'[Website]({DOCS_URL}) · [Support]({SUPPORT_URL}) · [Invite]({INVITE_URL})')
+    return ui.TextDisplay(f'-# [Support]({COMMUNITY_URL}) · [Invite]({INVITE_URL})')
 
 
 class OwnedHelpView(ui.LayoutView):
@@ -222,9 +223,9 @@ def category_view(ctx, name, page=0):
 def main_panel(ctx):
     categories = command_categories(ctx.bot)
     count = sum(_count(entries) for entries in categories.values())
-    details = (f'> Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
-               f'> Commands · `{count:,}`\n> Modules · `{len(categories)}`\n'
-               f'> Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
+    details = (f'> -# Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
+               f'> -# Commands · `{count:,}`\n> -# Modules · `{len(categories)}`\n'
+               f'> -# Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*_intro(), sep(), _section(details, ctx.bot), sep(), _links(), sep(),
                                select_row(ctx), accent_colour=ACCENT))
