@@ -4,7 +4,6 @@ from discord import ui
 from discord.ext import commands
 from utils import db
 from utils.ui import sep, link_row, SUPPORT_URL, DOCS_URL, WHITE
-from utils import emojis as E
 from utils.banners import banner
 
 DEFAULT_PREFIX = (os.getenv("DEFAULT_PREFIX") or ",")
@@ -47,6 +46,10 @@ class Events(commands.Cog):
     async def on_guild_join(self, guild: discord.Guild):
         if guild.id in getattr(self.bot, "bl_guilds", ()) or guild.owner_id in getattr(self.bot, "bl_users", ()):
             return  # blacklisted: devpanel leave karega
+        small = MIN_MEMBERS > 0 and (guild.member_count or 0) <= MIN_MEMBERS
+        onboarding = self.bot.get_cog("Onboarding")
+        if not small and onboarding and await onboarding.send_welcome(guild):
+            return
         target = guild.owner
         try:  # jisne bot add kiya usko DM (video jaisa)
             async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.bot_add):
@@ -55,7 +58,6 @@ class Events(commands.Cog):
                     break
         except discord.Forbidden:
             pass
-        small = MIN_MEMBERS > 0 and (guild.member_count or 0) <= MIN_MEMBERS
         view = small_server_view(self.bot) if small else welcome_view(self.bot, guild)
         sent = False
         try:

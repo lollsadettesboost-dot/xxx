@@ -47,6 +47,7 @@ class PunishmentSelect(ui.Select):
     def __init__(self, author_id):
         self.author_id = author_id
         super().__init__(placeholder="Choose punishment...", options=[
+            discord.SelectOption(label="Warn", value="warn", description="Log an alert without taking action"),
             discord.SelectOption(label="Ban", value="ban", description="Ban the nuker"),
             discord.SelectOption(label="Kick", value="kick", description="Kick the nuker"),
             discord.SelectOption(label="Strip Roles", value="strip", description="Remove all roles from the nuker"),
@@ -55,6 +56,9 @@ class PunishmentSelect(ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.author_id:
             return await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+        if not interaction.guild or (interaction.user.id != interaction.guild.owner_id and
+                                     not await is_extraowner(interaction.guild_id, interaction.user.id)):
+            return await interaction.response.send_message(view=error("Only the server owner or an extra owner can do that."), ephemeral=True)
         await db.execute("UPDATE antinuke SET punishment=? WHERE guild_id=?", self.values[0], interaction.guild_id)
         await interaction.response.send_message(view=success(f"Punishment set to **{self.values[0]}**."), ephemeral=True)
 
@@ -145,8 +149,8 @@ class Security(commands.Cog):
     async def an_punishment(self, ctx, punishment: str):
         """Set the existing AntiNuke punishment."""
         punishment = punishment.lower()
-        if punishment not in ('ban', 'kick', 'strip'):
-            return await ctx.send(view=error('Choose ban, kick or strip.'))
+        if punishment not in ('warn', 'ban', 'kick', 'strip'):
+            return await ctx.send(view=error('Choose warn, ban, kick or strip.'))
         if not await antinuke_row(ctx.guild.id):
             return await ctx.send(view=error(NOT_CONFIGURED))
         await db.execute('UPDATE antinuke SET punishment=? WHERE guild_id=?', punishment, ctx.guild.id)
@@ -420,6 +424,18 @@ class Security(commands.Cog):
                 or await is_extraowner(guild.id, user_id))
 
     async def punish(self, guild: discord.Guild, user_id: int, reason: str, how: str):
+        if how == "warn":
+            logging.warning("AntiNuke alert in guild %s for user %s: %s", guild.id, user_id, reason)
+            cog = self.bot.get_cog("Logging")
+            config = await cog.cfg(guild.id) if cog else None
+            channel = config and config.get("enabled") and guild.get_channel(config.get("mod"))
+            if channel:
+                try:
+                    await channel.send(view=box(ui.TextDisplay(f"### AntiNuke alert\n<@{user_id}> · {reason}")),
+                                       allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    pass
+            return
         member = guild.get_member(user_id)
         try:
             if how == "kick" and member:
@@ -490,7 +506,7 @@ class Security(commands.Cog):
                 if not triggered:
                     return False
                 await self.punish(guild, entry.user.id, f"{self.bot.user.name} Antinuke | {name}", row[1])
-                if action == A.bot_add and entry.target:
+                if row[1] != "warn" and action == A.bot_add and entry.target:
                     await self.punish(guild, entry.target.id, f"{self.bot.user.name} Antinuke | Unauthorized bot", "ban")
                 return True
         except discord.Forbidden:
@@ -499,7 +515,7 @@ class Security(commands.Cog):
     async def recovery_enabled(self, guild_id):
         row = await antinuke_row(guild_id)
         settings = await db.fetchone('SELECT recovery FROM antinuke_source_options WHERE guild_id=?', guild_id)
-        return bool(row and row[0] and settings and settings[0])
+        return bool(row and row[0] and row[1] != "warn" and settings and settings[0])
 
     async def extra_module_enabled(self, guild_id, name):
         row = await antinuke_row(guild_id)
@@ -692,10 +708,11 @@ class Security(commands.Cog):
             return
         if not await self.module_enabled(message.guild.id, 'everyoneMention'):
             return
-        try:
-            await message.delete()
-        except discord.HTTPException:
-            pass
+        if row[1] != "warn":
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
         await self.punish(message.guild, message.author.id, f"{self.bot.user.name} Antinuke | Everyone ping", row[1])
 
 
