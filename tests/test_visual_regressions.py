@@ -85,7 +85,7 @@ class VisualRegressionTests(unittest.IsolatedAsyncioTestCase):
         interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock())
         await banner.callback(interaction)
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        self.assertIn('has no banner', payload(interaction.edit_original_response.await_args.kwargs['view']))
+        self.assertIn('does not have a banner', payload(interaction.edit_original_response.await_args.kwargs['view']))
         await Utility.userinfo.callback(Utility(bot), ctx, user)
         view = ctx.send.await_args.kwargs['view']
         for text in ('Created', 'Roles', 'About', 'Assets', '23'):

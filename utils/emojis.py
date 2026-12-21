@@ -59,6 +59,10 @@ UI_INFO_SERVERS = "▣"
 UI_INFO_CREATED = "◷"
 UI_INFO_LATENCY = "▤"
 UI_INFO_LAUNCHED = "◷"
+UI_INFO_CLUSTERS = "✣"
+UI_INFO_RESTARTED = "↻"
+UI_INFO_SUPPORT = "◉"
+UI_INFO_WEBSITE = "◎"
 UI_ONLINE = "●"
 UI_MEMBERS = "○"
 UI_BOTS = "▣"
@@ -178,6 +182,8 @@ UI_SLOTS = {
     "ui_stats_members": "UI_STATS_MEMBERS", "ui_info_users": "UI_INFO_USERS",
     "ui_info_servers": "UI_INFO_SERVERS", "ui_info_created": "UI_INFO_CREATED",
     "ui_info_latency": "UI_INFO_LATENCY", "ui_info_launched": "UI_INFO_LAUNCHED",
+    "ui_info_clusters": "UI_INFO_CLUSTERS", "ui_info_restarted": "UI_INFO_RESTARTED",
+    "ui_info_support": "UI_INFO_SUPPORT", "ui_info_website": "UI_INFO_WEBSITE",
     "ui_online": "UI_ONLINE", "ui_members": "UI_MEMBERS", "ui_bots": "UI_BOTS",
     "ui_separator": "UI_SEPARATOR",
 }
