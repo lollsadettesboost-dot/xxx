@@ -30,11 +30,46 @@ def initial_panel():
             'categories': [], 'roles': []}
 
 
+def parse_id(value, kind):
+    value = value.strip()
+    prefix = {'channel': '#', 'role': '@&'}[kind]
+    match = re.fullmatch(r'<'+re.escape(prefix)+r'(\d+)>|(\d+)', value)
+    if not match:
+        raise ValueError(f'Enter a valid {kind} ID or mention.')
+    number = int(match.group(1) or match.group(2))
+    if not 0 < number <= 2**63 - 1:
+        raise ValueError(f'Enter a valid {kind} ID or mention.')
+    return number
+
+
 def parse_ids(value):
     values = [part for part in re.split(r'[\s,]+', value.strip()) if part]
-    if len(values) > 20 or any(not part.isdigit() or len(part) > 20 for part in values):
-        raise ValueError('Choose at most 20 numeric IDs.')
-    return list(dict.fromkeys(int(part) for part in values))
+    if len(values) > 20:
+        raise ValueError('Choose at most 20 role IDs or mentions.')
+    return list(dict.fromkeys(parse_id(part, 'role') for part in values))
+
+
+async def resolve_channel(guild, channel_id):
+    if not channel_id:
+        return None
+    channel = guild.get_channel(channel_id)
+    if channel is None and hasattr(guild, 'fetch_channel'):
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except (discord.HTTPException, discord.InvalidData, asyncio.TimeoutError):
+            return None
+    return channel
+
+
+async def resolve_roles(guild, ids):
+    roles = {role_id: guild.get_role(role_id) for role_id in ids}
+    if any(role is None for role in roles.values()) and hasattr(guild, 'fetch_roles'):
+        try:
+            fetched = {role.id: role for role in await guild.fetch_roles()}
+        except (discord.HTTPException, asyncio.TimeoutError):
+            return roles
+        roles.update({role_id: fetched.get(role_id) for role_id, role in roles.items() if role is None})
+    return roles
 
 
 class PanelWizard(ui.LayoutView):
@@ -43,7 +78,17 @@ class PanelWizard(ui.LayoutView):
         self.cog, self.author_id, self.guild_id = cog, ctx.author.id, ctx.guild.id
         self.data, self.panel_id = dict(data or initial_panel()), panel_id
         self.busy = False
+        self.message = None
         self.render()
+
+    async def update_modal(self, interaction):
+        if interaction.message:
+            await interaction.response.edit_message(view=self)
+        elif self.message:
+            await interaction.response.defer()
+            await self.message.edit(view=self)
+        else:
+            await interaction.response.send_message('Panel setup expired. Open it again.', ephemeral=True)
 
     async def guard(self, interaction):
         if (interaction.user.id != self.author_id or interaction.guild_id != self.guild_id or
@@ -92,7 +137,7 @@ class PanelWizard(ui.LayoutView):
                 return
             name, label, description, emoji, style = (value.strip() for value in values)
             style = style.lower()
-            if not name or not label or len(name) > 80 or len(label) > 80 or len(description) > 2000 or style not in STYLES or len(emoji) > 100:
+            if not name or not (label or emoji) or len(name) > 256 or len(label) > 80 or len(description) > 3500 or style not in STYLES or len(emoji) > 200:
                 return await i.response.send_message('Check the name, label, description, emoji and button style.', ephemeral=True)
             if emoji:
                 try:
@@ -101,9 +146,9 @@ class PanelWizard(ui.LayoutView):
                     return await i.response.send_message('Invalid emoji.', ephemeral=True)
             self.data.update(name=name, label=label, description=description, emoji=emoji, style=style)
             self.render()
-            await i.response.edit_message(view=self)
-        fields = [('Panel name', d['name'], False, True, None, 80), ('Button label', d['label'], False, True, None, 80),
-                  ('Description', d['description'], True, False, None, 2000), ('Button emoji (optional)', d['emoji'], False, False, None, 100),
+            await self.update_modal(i)
+        fields = [('Panel name', d['name'], False, True, None, 256), ('Button label', d['label'], False, False, None, 80),
+                  ('Description', d['description'], True, False, None, 3500), ('Button emoji (optional)', d['emoji'], False, False, None, 200),
                   ('Style: primary, secondary, success, danger', d['style'], False, True, None, 20)]
         await interaction.response.send_modal(TextModal('Panel Details', fields, submit))
 
@@ -117,20 +162,21 @@ class PanelWizard(ui.LayoutView):
             vals = []
             for raw in values:
                 raw = raw.strip()
-                if raw and (not raw.isdigit() or len(raw) > 20):
-                    return await i.response.send_message('Use numeric channel IDs or leave a field empty.', ephemeral=True)
-                vals.append(int(raw) if raw else None)
-            parent, log, panel_channel = (i.guild.get_channel(value) if value else None for value in vals)
+                try:
+                    vals.append(parse_id(raw, 'channel') if raw else None)
+                except ValueError as exc:
+                    return await i.response.send_message(str(exc), ephemeral=True)
+            parent, log, panel_channel = [await resolve_channel(i.guild, value) for value in vals]
             if ((vals[0] and not isinstance(parent, discord.CategoryChannel)) or
                     (vals[1] and not isinstance(log, discord.TextChannel)) or
                     (vals[2] and not isinstance(panel_channel, discord.TextChannel))):
                 return await i.response.send_message('Choose channels from this server with the requested types.', ephemeral=True)
             self.data.update(parent=vals[0], transcript=vals[1], panel_channel=vals[2])
             self.render()
-            await i.response.edit_message(view=self)
-        fields = [('Ticket category ID (optional)', str(d['parent'] or ''), False, False, None, 20),
-                  ('Transcript channel ID (optional)', str(d['transcript'] or ''), False, False, None, 20),
-                  ('Panel channel ID (optional)', str(d['panel_channel'] or ''), False, False, None, 20)]
+            await self.update_modal(i)
+        fields = [('Ticket category ID (optional)', str(d['parent'] or ''), False, False, None, 22),
+                  ('Transcript channel ID (optional)', str(d['transcript'] or ''), False, False, None, 22),
+                  ('Panel channel ID (optional)', str(d['panel_channel'] or ''), False, False, None, 22)]
         await interaction.response.send_modal(TextModal('Panel Channels', fields, submit))
 
     async def roles(self, interaction):
@@ -143,11 +189,12 @@ class PanelWizard(ui.LayoutView):
                 ids = parse_ids(values[0])
             except ValueError as exc:
                 return await i.response.send_message(str(exc), ephemeral=True)
-            if any(not i.guild.get_role(role_id) or i.guild.get_role(role_id).is_default() for role_id in ids):
+            roles = await resolve_roles(i.guild, ids)
+            if any(not roles[role_id] or roles[role_id].is_default() for role_id in ids):
                 return await i.response.send_message('Choose existing support roles other than @everyone.', ephemeral=True)
             self.data['roles'] = ids
             self.render()
-            await i.response.edit_message(view=self)
+            await self.update_modal(i)
         await interaction.response.send_modal(TextModal('Support Roles', [('Role IDs, separated by commas', ', '.join(map(str, self.data['roles'])), True, False, None, 500)], submit))
 
     async def categories(self, interaction):
@@ -163,12 +210,12 @@ class PanelWizard(ui.LayoutView):
             for line in lines:
                 parts = line.split('|', 1)
                 name, emoji = parts[0].strip(), parts[1].strip() if len(parts) > 1 else ''
-                if not name or len(name) > 80 or len(emoji) > 100:
+                if not name or len(name) > 80 or len(emoji) > 200:
                     return await i.response.send_message('Use one category name per line, optionally followed by `| emoji`.', ephemeral=True)
                 categories.append({'name': name, 'emoji': emoji})
             self.data['categories'] = categories
             self.render()
-            await i.response.edit_message(view=self)
+            await self.update_modal(i)
         current = '\n'.join(item['name'] + (' | ' + item['emoji'] if item['emoji'] else '') for item in self.data['categories'])
         await interaction.response.send_modal(TextModal('Ticket Categories', [('One name per line; optional | emoji', current, True, False, None, 2000)], submit))
 
@@ -177,7 +224,7 @@ class PanelWizard(ui.LayoutView):
             return
         self.busy = True
         try:
-            problem = self.cog.validate_panel(interaction.guild, self.data)
+            problem = await self.cog.validate_panel(interaction.guild, self.data)
             if problem:
                 return await interaction.response.send_message(problem, ephemeral=True)
             if self.panel_id:
@@ -286,20 +333,21 @@ class TicketPanels(commands.Cog):
         legacy = await db.fetchone('SELECT log_channel FROM ticket_config WHERE guild_id=?', row[0])
         return legacy[0] if legacy else None
 
-    def validate_panel(self, guild, data):
+    async def validate_panel(self, guild, data):
         if not guild.me or not guild.me.guild_permissions.manage_channels or not guild.me.guild_permissions.manage_roles:
             return 'I need Manage Channels and Manage Roles to create private tickets.'
-        if data['parent'] and not isinstance(guild.get_channel(data['parent']), discord.CategoryChannel):
+        if data['parent'] and not isinstance(await resolve_channel(guild, data['parent']), discord.CategoryChannel):
             return 'The ticket category no longer exists.'
         for key in ('transcript', 'panel_channel'):
             if data[key]:
-                channel = guild.get_channel(data[key])
+                channel = await resolve_channel(guild, data[key])
                 if not isinstance(channel, discord.TextChannel):
                     return 'A selected text channel no longer exists.'
                 perms = channel.permissions_for(guild.me)
                 if not perms.view_channel or not perms.send_messages or (key == 'transcript' and not perms.attach_files):
                     return 'I cannot send to a selected channel or attach transcripts there.'
-        if any(not guild.get_role(role_id) or guild.get_role(role_id).is_default() for role_id in data['roles']):
+        roles = await resolve_roles(guild, data['roles'])
+        if any(not roles[role_id] or roles[role_id].is_default() for role_id in data['roles']):
             return 'Choose existing support roles other than @everyone.'
         return None
 
@@ -316,7 +364,7 @@ class TicketPanels(commands.Cog):
                 action.add_item(ui.Button(label=item['name'], emoji=item['emoji'] or None,
                                           style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:{index}'))
         else:
-            action.add_item(ui.Button(label=data['label'], emoji=data['emoji'] or None,
+            action.add_item(ui.Button(label=data['label'] or None, emoji=data['emoji'] or None,
                                       style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:0'))
         items.append(action)
         return box(*items)
@@ -359,7 +407,8 @@ class TicketPanels(commands.Cog):
     @ticketpanel.command(name='setup', aliases=['create'])
     @commands.has_guild_permissions(administrator=True)
     async def setup_panel(self, ctx):
-        await ctx.send(view=PanelWizard(self, ctx))
+        wizard = PanelWizard(self, ctx)
+        wizard.message = await ctx.send(view=wizard)
 
     @ticketpanel.command(name='manage', aliases=['edit'])
     @commands.has_guild_permissions(administrator=True)
@@ -367,7 +416,8 @@ class TicketPanels(commands.Cog):
         data = await self.panel(ctx.guild.id, panel_id)
         if not data:
             return await ctx.send(view=error('Panel not found.'))
-        await ctx.send(view=PanelWizard(self, ctx, data, panel_id))
+        wizard = PanelWizard(self, ctx, data, panel_id)
+        wizard.message = await ctx.send(view=wizard)
 
     @ticketpanel.command(name='send')
     @commands.has_guild_permissions(administrator=True)
@@ -375,10 +425,10 @@ class TicketPanels(commands.Cog):
         data = await self.panel(ctx.guild.id, panel_id)
         if not data:
             return await ctx.send(view=error('Panel not found.'))
-        problem = self.validate_panel(ctx.guild, data)
+        problem = await self.validate_panel(ctx.guild, data)
         if problem:
             return await ctx.send(view=error(problem))
-        channel = channel or (ctx.guild.get_channel(data['panel_channel']) if data['panel_channel'] else None) or ctx.channel
+        channel = channel or await resolve_channel(ctx.guild, data['panel_channel']) or ctx.channel
         permissions = channel.permissions_for(ctx.guild.me)
         if not permissions.view_channel or not permissions.send_messages:
             return await ctx.send(view=error('I need access to send in that channel.'))
@@ -432,7 +482,7 @@ class TicketPanels(commands.Cog):
         if category_index < 0 or (categories and category_index >= len(categories)) or (not categories and category_index != 0):
             return await interaction.followup.send('That category no longer exists.', ephemeral=True)
         category = categories[category_index]['name'] if categories else data['name']
-        problem = self.validate_panel(guild, data)
+        problem = await self.validate_panel(guild, data)
         if problem:
             return await interaction.followup.send(problem, ephemeral=True)
         async with ticket_open_lock(self.bot, guild.id, interaction.user.id):
@@ -442,15 +492,20 @@ class TicketPanels(commands.Cog):
                 existing = await db.fetchone('SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1', guild.id, interaction.user.id)
                 if existing and guild.get_channel(existing[0]):
                     return await interaction.followup.send(f'You already have an open ticket: <#{existing[0]}>', ephemeral=True)
+                roles = await resolve_roles(guild, data['roles'])
+                parent = await resolve_channel(guild, data['parent'])
+                if data['parent'] and not isinstance(parent, discord.CategoryChannel):
+                    return await interaction.followup.send('The ticket category is unavailable.', ephemeral=True)
+                if any(not roles[role_id] or roles[role_id].is_default() for role_id in data['roles']):
+                    return await interaction.followup.send('A support role is unavailable.', ephemeral=True)
                 number = await self.next_number(guild.id)
                 overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
                               guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
                               interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)}
                 for role_id in data['roles']:
-                    role = guild.get_role(role_id)
+                    role = roles[role_id]
                     if role:
                         overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
-                parent = guild.get_channel(data['parent']) if data['parent'] else None
                 try:
                     channel = await guild.create_text_channel(f'ticket-{number:04d}', category=parent, overwrites=overwrites,
                                                               topic=f'Ticket of {interaction.user} ({interaction.user.id}) · {category}')
