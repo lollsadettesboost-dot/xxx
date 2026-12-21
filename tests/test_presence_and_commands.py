@@ -117,6 +117,7 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
             import main
             self.assertNotIn('applications.commands', main.default_invite_url('MTIz.invalid.token'))
             bot = main.Liability()
+            self.assertTrue(bot._enable_debug_events)
             @discord.app_commands.command(name='temporary', description='A registered slash command')
             async def temporary(interaction: discord.Interaction):
                 pass
