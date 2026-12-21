@@ -7,6 +7,7 @@ from utils import emojis as E
 from utils.banners import banner
 from utils.catalog import CATEGORIES
 from utils.ui import ACCENT, INVITE_URL, sep
+from utils.pagination import PageJump
 
 
 HELP_ACCENT = ACCENT
@@ -292,13 +293,24 @@ class SearchButton(ui.Button):
         await interaction.response.send_modal(CommandSearch(self.ctx))
 
 
-class HomeButton(ui.Button):
-    def __init__(self, ctx):
+class CommandJumpButton(ui.Button):
+    def __init__(self, ctx, pages, page):
         super().__init__(emoji=E.UI_RETURN, style=discord.ButtonStyle.secondary)
-        self.ctx = ctx
+        self.ctx, self.pages, self.page = ctx, pages, page
 
     async def callback(self, interaction):
-        await interaction.response.edit_message(view=main_panel(self.ctx))
+        async def allowed(submission):
+            if submission.user.id != self.ctx.author.id:
+                await submission.response.send_message("This menu isn't for you.", ephemeral=True)
+                return False
+            return True
+
+        async def change_page(submission, target):
+            await submission.response.edit_message(view=command_view(self.ctx, self.pages[target]))
+
+        await interaction.response.send_modal(PageJump(page=self.page, pages=len(self.pages), allowed=allowed,
+                                                       change_page=change_page,
+                                                       search_items=[cmd.qualified_name for cmd in self.pages]))
 
 
 class DetailToggle(ui.Button):
@@ -345,7 +357,7 @@ def command_view(ctx, command, *, usage_open=True, flags_open=False):
         sep(), _section(metadata[:2000], ctx.bot), sep(), *sections,
         sep(), ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
         ui.ActionRow(CommandNavButton(ctx, pages, page, -1), CommandNavButton(ctx, pages, page, 1),
-                     HomeButton(ctx), CommandCloseButton()), accent_colour=HELP_ACCENT,
+                     CommandJumpButton(ctx, pages, page), CommandCloseButton()), accent_colour=HELP_ACCENT,
     ))
     return view
 

@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 
 from cogs.errors import Errors
-from cogs.help import (HELP_ACCENT, CategorySelect, CommandCloseButton, CommandNavButton, DetailToggle, SearchButton, UsageHelpButton,
+from cogs.help import (HELP_ACCENT, CategorySelect, CommandCloseButton, CommandJumpButton, CommandNavButton, DetailToggle, SearchButton, UsageHelpButton,
                        category_view, command_categories, command_view, main_panel, show_usage, usage_view)
 from utils.ui import ACCENT, error, success
 from utils import emojis as E
@@ -136,6 +136,23 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         other = SimpleNamespace(user=SimpleNamespace(id=99), response=SimpleNamespace(send_message=AsyncMock()))
         self.assertFalse(await view.interaction_check(other))
         self.assertTrue(other.response.send_message.await_args.kwargs['ephemeral'])
+
+    async def test_jump_modal_selects_and_searches_command_pages(self):
+        view = command_view(self.ctx, self.ctx.command)
+        button = children(view, CommandJumpButton)[0]
+        interaction = SimpleNamespace(user=SimpleNamespace(id=42), response=SimpleNamespace(send_modal=AsyncMock(),
+                                                                                             edit_message=AsyncMock(),
+                                                                                             send_message=AsyncMock()))
+        await button.callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertEqual(modal.title, 'Jump to page')
+        self.assertEqual([option.label for option in modal.page.options], ['Page 1', 'Page 2'])
+        modal.search._value = 'hard'
+        await modal.on_submit(interaction)
+        self.assertIn('ban hard', contents(interaction.response.edit_message.await_args.kwargs['view']))
+        other = SimpleNamespace(user=SimpleNamespace(id=99), response=SimpleNamespace(send_message=AsyncMock()))
+        await modal.on_submit(other)
+        other.response.send_message.assert_awaited_once()
 
     async def test_category_selection_is_private_and_close_deletes_message(self):
         select = children(main_panel(self.ctx), CategorySelect)[0]

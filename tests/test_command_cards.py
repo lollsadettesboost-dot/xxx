@@ -10,6 +10,7 @@ from cogs.extrainfo import ExtraInfo
 from cogs.moderation import mod_done
 from cogs.utility import AboutView, Utility
 from utils.pagination import PageJump, ResultsView
+from utils import emojis as E
 from utils.ui import ACCENT
 
 
@@ -42,15 +43,34 @@ class CommandCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await view.interaction_check(denied))
         denied.permissions.ban_members = True
         denied.response.edit_message = AsyncMock()
+        denied.response.send_modal = AsyncMock()
         self.assertTrue(await view.interaction_check(denied))
         controls = [item for item in view.walk_children() if isinstance(item, discord.ui.Button)]
+        self.assertEqual(str(controls[2].emoji), str(E.UI_RETURN))
         await controls[1].callback(denied)
         self.assertIn('`110`', str(view.to_components()))
         self.assertNotIn('`100`', str(view.to_components()))
-        modal = PageJump(view)
-        modal.page._value = '1'
+        await controls[2].callback(denied)
+        modal = denied.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, PageJump)
+        modal.page._values = ['0']
         await modal.on_submit(denied)
         self.assertEqual(view.page, 0)
+
+    async def test_page_modal_supports_large_lists_and_rechecks_permissions(self):
+        allowed = AsyncMock(return_value=True)
+        change = AsyncMock()
+        modal = PageJump(page=29, pages=30, allowed=allowed, change_page=change,
+                         search_items=[f'entry {i}' for i in range(1, 31)])
+        self.assertEqual(len(modal.page.options), 25)
+        self.assertTrue(modal.page.options[-1].default)
+        interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
+        modal.search._value = '26'
+        await modal.on_submit(interaction)
+        change.assert_awaited_once_with(interaction, 25)
+        allowed.return_value = False
+        await modal.on_submit(interaction)
+        change.assert_awaited_once()
 
     async def test_audit_preserves_permission_checks_and_shows_id_and_time(self):
         async def audit_logs(*, limit):

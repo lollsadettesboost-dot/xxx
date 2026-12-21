@@ -5,6 +5,7 @@ from discord.ext import commands
 
 from cogs.automod import get_cfg
 from cogs.security import antinuke_row
+from cogs.help import command_view
 from utils.ui import ACCENT, box
 
 
@@ -68,10 +69,16 @@ class SecurityOverview(commands.Cog):
         text = await self.summary(ctx, title)
         await ctx.send(view=SecurityView(self, ctx, title, text), allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name='security')
+    @commands.group(name='security', invoke_without_command=True, case_insensitive=True,
+                    extras={'perm': 'Administrator'})
     @commands.guild_only()
     @commands.has_guild_permissions(administrator=True)
     async def security(self, ctx):
+        """Check how well this server is protected."""
+        await ctx.send(view=command_view(ctx, ctx.command))
+
+    @security.command(name='setup', extras={'perm': 'Administrator'})
+    async def security_setup(self, ctx):
         """Show current security settings."""
         await self.display(ctx, 'Security')
 
