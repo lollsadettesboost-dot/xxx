@@ -2,7 +2,7 @@
 import discord
 from discord import ui
 
-from utils import db
+from utils import db, emojis
 from utils.ui import neutral_box
 
 
@@ -36,6 +36,6 @@ async def response_view(ctx, name, target, text, image_url=None):
         children.append(ui.MediaGallery(discord.MediaGalleryItem(media=image_url)))
     if back:
         children.extend((ui.Separator(), ui.ActionRow(ui.Button(
-            label=f'{name.title()} back', emoji='🤍', style=discord.ButtonStyle.secondary,
+            label=f'{name.title()} back', emoji=emojis.UI_ROLEPLAY_BACK, style=discord.ButtonStyle.secondary,
             custom_id=f'rpback:{guild.id}:{name}:{author.id}:{target.id}'))))
     return neutral_box(*children)

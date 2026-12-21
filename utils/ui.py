@@ -47,9 +47,9 @@ def success(text: str) -> ui.LayoutView:
     return view
 
 
-def error(text: str) -> ui.LayoutView:
+def error(text: str, *, emoji: str | None = None) -> ui.LayoutView:
     view = ui.LayoutView(timeout=None)
-    view.add_item(ui.Container(ui.TextDisplay(f"{E.CROSS} · {text}"), accent_colour=0xDC5260))
+    view.add_item(ui.Container(ui.TextDisplay(f"{emoji or E.CROSS} · {text}"), accent_colour=0xDC5260))
     return view
 
 
