@@ -72,14 +72,20 @@ class Images(commands.Cog, name="Image & Meme Tools"):
     async def send_img(self, ctx, img, name="image.png"):
         buf = await asyncio.to_thread(T.to_bytes, img)
         v = ui.LayoutView(timeout=None)
-        v.add_item(ui.Container(ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{name}")), accent_colour=ACCENT))
-        await ctx.send(view=v, file=discord.File(buf, name))
+        command = getattr(ctx, 'command', None)
+        title = discord.utils.escape_markdown(command.qualified_name.title()) if command else 'Image'
+        v.add_item(ui.Container(ui.TextDisplay(f'### {title}'), ui.Separator(),
+                                ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{name}"))))
+        await ctx.send(view=v, file=discord.File(buf, name), allowed_mentions=discord.AllowedMentions.none())
 
     async def send_url(self, ctx, url, text=None):
         v = ui.LayoutView(timeout=None)
-        parts = ([ui.TextDisplay(text)] if text else []) + [ui.MediaGallery(discord.MediaGalleryItem(media=url))]
-        v.add_item(ui.Container(*parts, accent_colour=ACCENT))
-        await ctx.send(view=v)
+        command = getattr(ctx, 'command', None)
+        title = discord.utils.escape_markdown(command.qualified_name.title()) if command else 'Image'
+        parts = [ui.TextDisplay(f'### {title}' + (f'\n{text}' if text else '')), ui.Separator(),
+                 ui.MediaGallery(discord.MediaGalleryItem(media=url))]
+        v.add_item(ui.Container(*parts))
+        await ctx.send(view=v, allowed_mentions=discord.AllowedMentions.none())
 
     async def effect(self, ctx, arg, fn):
         async with ctx.typing():

@@ -18,7 +18,7 @@ from utils import db, transcript
 from utils.components import TextModal, send_confirm
 from utils.ticketlocks import next_ticket_number, ticket_open_lock
 from utils.legacy_ticket import legacy_panel_id
-from utils.ui import ACCENT, box, error, success
+from utils.ui import ACCENT, box, error, neutral_box, success
 
 STYLES = {'primary': discord.ButtonStyle.primary, 'secondary': discord.ButtonStyle.secondary,
           'success': discord.ButtonStyle.success, 'danger': discord.ButtonStyle.danger}
@@ -27,7 +27,27 @@ STYLES = {'primary': discord.ButtonStyle.primary, 'secondary': discord.ButtonSty
 def initial_panel():
     return {'name': 'Support', 'description': 'Click below to open a ticket.', 'label': 'Open a Ticket',
             'emoji': '', 'style': 'success', 'parent': None, 'transcript': None, 'panel_channel': None,
-            'categories': [], 'roles': []}
+            'categories': [], 'roles': [], 'closed_parent': None, 'max_open': 1,
+            'auto_pin': False, 'claims': True, 'delete_delay': 0,
+            'name_format': 'number', 'padding': 4, 'placeholder': 'Choose a ticket category', 'mode': 'auto',
+            'welcome_message': 'Hello {user}, support will be with you shortly.'}
+
+
+def parse_delay(value):
+    match = re.fullmatch(r'(\d{1,6})\s*([smhd]?)', value.strip().lower())
+    if not match:
+        raise ValueError('Use a delay such as 0s, 5m or 1h.')
+    seconds = int(match.group(1)) * {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}[match.group(2)]
+    if seconds > 604800:
+        raise ValueError('The maximum delete delay is 7 days.')
+    return seconds
+
+
+def channel_name(data, number, member):
+    if data.get('name_format', 'number') == 'username':
+        name = re.sub(r'[^\w-]+', '-', str(member.name).lower(), flags=re.UNICODE).strip('-') or str(member.id)
+        return f'ticket-{name}'[:100]
+    return f'ticket-{number:0{data.get("padding", 4)}d}'
 
 
 def parse_id(value, kind):
@@ -76,7 +96,7 @@ class PanelWizard(ui.LayoutView):
     def __init__(self, cog, ctx, data=None, panel_id=None):
         super().__init__(timeout=600)
         self.cog, self.author_id, self.guild_id = cog, ctx.author.id, ctx.guild.id
-        self.data, self.panel_id = dict(data or initial_panel()), panel_id
+        self.data, self.panel_id = {**initial_panel(), **(data or {})}, panel_id
         self.busy = False
         self.message = None
         self.render()
@@ -116,7 +136,7 @@ class PanelWizard(ui.LayoutView):
                 f'**Support roles:** {len(data["roles"])} · **Ticket categories:** {len(data["categories"])}\n'
                 '-# Inactive tickets are kept unless a transcript destination is configured.')
         first, second = ui.ActionRow(), ui.ActionRow()
-        for label, callback in [('Details', self.details), ('Channels', self.channels), ('Support Roles', self.roles), ('Categories', self.categories)]:
+        for label, callback in [('Details', self.details), ('Channels', self.channels), ('Support Roles', self.roles), ('Categories', self.categories), ('Messages', self.messages)]:
             button = ui.Button(label=label, style=discord.ButtonStyle.secondary)
             button.callback = callback
             first.add_item(button)
@@ -126,6 +146,10 @@ class PanelWizard(ui.LayoutView):
         cancel.callback = self.cancel
         second.add_item(save)
         second.add_item(cancel)
+        for label, callback in [('Behaviour', self.behaviour), ('Display', self.display), ('Select Channels', self.select_channels)]:
+            button = ui.Button(label=label, style=discord.ButtonStyle.secondary)
+            button.callback = callback
+            second.add_item(button)
         self.add_item(ui.Container(ui.TextDisplay(text), first, second, accent_colour=ACCENT))
 
     async def details(self, interaction):
@@ -166,18 +190,135 @@ class PanelWizard(ui.LayoutView):
                     vals.append(parse_id(raw, 'channel') if raw else None)
                 except ValueError as exc:
                     return await i.response.send_message(str(exc), ephemeral=True)
-            parent, log, panel_channel = [await resolve_channel(i.guild, value) for value in vals]
+            parent, log, panel_channel, closed_parent = [await resolve_channel(i.guild, value) for value in vals]
             if ((vals[0] and not isinstance(parent, discord.CategoryChannel)) or
                     (vals[1] and not isinstance(log, discord.TextChannel)) or
-                    (vals[2] and not isinstance(panel_channel, discord.TextChannel))):
+                    (vals[2] and not isinstance(panel_channel, discord.TextChannel)) or
+                    (vals[3] and not isinstance(closed_parent, discord.CategoryChannel))):
                 return await i.response.send_message('Choose channels from this server with the requested types.', ephemeral=True)
-            self.data.update(parent=vals[0], transcript=vals[1], panel_channel=vals[2])
+            self.data.update(parent=vals[0], transcript=vals[1], panel_channel=vals[2], closed_parent=vals[3])
             self.render()
             await self.update_modal(i)
         fields = [('Ticket category ID (optional)', str(d['parent'] or ''), False, False, None, 22),
                   ('Transcript channel ID (optional)', str(d['transcript'] or ''), False, False, None, 22),
-                  ('Panel channel ID (optional)', str(d['panel_channel'] or ''), False, False, None, 22)]
+                  ('Panel channel ID (optional)', str(d['panel_channel'] or ''), False, False, None, 22),
+                  ('Closed category ID (optional)', str(d['closed_parent'] or ''), False, False, None, 22)]
         await interaction.response.send_modal(TextModal('Panel Channels', fields, submit))
+
+    async def select_channels(self, interaction):
+        if not await self.guard(interaction):
+            return
+        wizard = self
+
+        class ChannelModal(ui.Modal, title='Panel Categories & Channels'):
+            def __init__(self):
+                super().__init__()
+                self.selectors = []
+                for key, label, kind in (
+                    ('panel_channel', 'Panel Channel', discord.ChannelType.text),
+                    ('transcript', 'Log Channel', discord.ChannelType.text),
+                    ('parent', 'Default Category', discord.ChannelType.category),
+                    ('closed_parent', 'Closed Category', discord.ChannelType.category),
+                ):
+                    types = [kind, discord.ChannelType.news] if kind == discord.ChannelType.text else [kind]
+                    select = ui.ChannelSelect(channel_types=types, required=False, min_values=0, max_values=1,
+                                              default_values=[discord.Object(id=wizard.data[key], type=discord.abc.GuildChannel)] if wizard.data[key] else [])
+                    self.selectors.append((key, select, kind))
+                    self.add_item(ui.Label(text=label, component=select))
+
+            async def on_submit(self, i):
+                if not await wizard.guard(i):
+                    return
+                values = {}
+                for key, select, kind in self.selectors:
+                    value = select.values[0].id if select.values else None
+                    channel = await resolve_channel(i.guild, value)
+                    expected = discord.CategoryChannel if kind == discord.ChannelType.category else discord.TextChannel
+                    if value and not isinstance(channel, expected):
+                        return await i.response.send_message('Choose channels from this server with the requested types.', ephemeral=True)
+                    values[key] = value
+                wizard.data.update(values)
+                wizard.render()
+                await wizard.update_modal(i)
+
+        await interaction.response.send_modal(ChannelModal())
+
+    async def behaviour(self, interaction):
+        if not await self.guard(interaction):
+            return
+        wizard = self
+        class BehaviourModal(ui.Modal, title='Panel Behaviour Settings'):
+            def __init__(self):
+                super().__init__()
+                self.delay = ui.TextInput(default=str(wizard.data['delete_delay']) + 's', max_length=12)
+                self.maximum = ui.TextInput(default=str(wizard.data['max_open']), max_length=2)
+                self.pin = ui.Checkbox(default=wizard.data['auto_pin'])
+                self.claims = ui.Checkbox(default=wizard.data['claims'])
+                self.add_item(ui.Label(text='Delete Delay', component=self.delay, description='Time before a deleted ticket is removed'))
+                self.add_item(ui.Label(text='Maximum Open Tickets', component=self.maximum, description='Concurrent tickets per member'))
+                self.add_item(ui.Label(text='Auto-Pin Controls', component=self.pin))
+                self.add_item(ui.Label(text='Claims Enabled', component=self.claims))
+
+            async def on_submit(self, i):
+                if not await wizard.guard(i):
+                    return
+                try:
+                    delay, maximum = parse_delay(self.delay.value), int(self.maximum.value)
+                    if not 1 <= maximum <= 25:
+                        raise ValueError('The limit must be between 1 and 25.')
+                except ValueError as exc:
+                    return await i.response.send_message(str(exc), ephemeral=True)
+                wizard.data.update(delete_delay=delay, max_open=maximum, auto_pin=self.pin.value, claims=self.claims.value)
+                wizard.render()
+                await wizard.update_modal(i)
+        await interaction.response.send_modal(BehaviourModal())
+
+    async def display(self, interaction):
+        if not await self.guard(interaction):
+            return
+        wizard = self
+        class DisplayModal(ui.Modal, title='Panel Display Settings'):
+            def __init__(self):
+                super().__init__()
+                self.format = ui.Select(options=[discord.SelectOption(label=label, value=value, default=wizard.data['name_format'] == value)
+                                                 for label, value in [('Case Number', 'number'), ('Username', 'username')]])
+                self.padding = ui.TextInput(default=str(wizard.data['padding']), max_length=2)
+                self.placeholder = ui.TextInput(default=wizard.data['placeholder'], required=False, max_length=150)
+                self.mode = ui.Select(options=[discord.SelectOption(label=label, value=value, default=wizard.data['mode'] == value)
+                                               for label, value in [('Automatic', 'auto'), ('Buttons', 'buttons'), ('Dropdown', 'dropdown')]])
+                for label, component in [('Channel Name Format', self.format), ('Case Padding', self.padding),
+                                         ('Dropdown Placeholder', self.placeholder), ('Mode', self.mode)]:
+                    self.add_item(ui.Label(text=label, component=component))
+
+            async def on_submit(self, i):
+                if not await wizard.guard(i):
+                    return
+                try:
+                    fmt, mode = self.format.values[0], self.mode.values[0]
+                    width = int(self.padding.value)
+                    if fmt not in ('number', 'username') or mode not in ('auto', 'buttons', 'dropdown') or not 0 <= width <= 10 or (mode == 'buttons' and len(wizard.data['categories']) > 5):
+                        raise ValueError
+                except (ValueError, IndexError):
+                    return await i.response.send_message('Choose padding 0–10 and at most five categories for button mode.', ephemeral=True)
+                wizard.data.update(name_format=fmt, padding=width, placeholder=self.placeholder.value.strip() or 'Choose a ticket category', mode=mode)
+                wizard.render()
+                await wizard.update_modal(i)
+        await interaction.response.send_modal(DisplayModal())
+
+    async def messages(self, interaction):
+        if not await self.guard(interaction):
+            return
+        async def submit(i, values):
+            if not await self.guard(i):
+                return
+            message = values[0].strip()
+            if not message:
+                return await i.response.send_message('Enter a welcome message.', ephemeral=True)
+            self.data['welcome_message'] = message
+            self.render()
+            await self.update_modal(i)
+        await interaction.response.send_modal(TextModal('Panel Messages',
+            [('Welcome message ({user}, {category})', self.data['welcome_message'], True, True, None, 3000)], submit))
 
     async def roles(self, interaction):
         if not await self.guard(interaction):
@@ -268,6 +409,9 @@ class TicketPanels(commands.Cog):
             support_roles TEXT NOT NULL, transcript_id INTEGER, opened INTEGER NOT NULL, last_activity INTEGER NOT NULL,
             creator_sent INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, retry_after INTEGER NOT NULL DEFAULT 0,
             activity_known INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS ticket_pending_deletions (channel_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, due INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS ticket_panel_events (channel_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, number INTEGER NOT NULL,
+            owner_id INTEGER NOT NULL, support_roles TEXT NOT NULL, action TEXT NOT NULL, actor_id INTEGER NOT NULL, created INTEGER NOT NULL);
         ''')
         async with db.conn.execute('PRAGMA table_info(ticket_panel_tickets)') as cursor:
             columns = {row[1] for row in await cursor.fetchall()}
@@ -316,6 +460,10 @@ class TicketPanels(commands.Cog):
         row = await db.fetchone('SELECT data FROM ticket_panels WHERE id=? AND guild_id=? AND deleted=0', panel_id, guild_id)
         return json.loads(row[0]) if row else None
 
+    async def ticket_panel_config(self, row):
+        panel = await db.fetchone('SELECT data FROM ticket_panels WHERE id=? AND guild_id=?', row[2], row[0])
+        return json.loads(panel[0]) if panel else {}
+
     async def resolve_panel(self, guild_id, panel_id):
         """Accept the unsigned display of imported panels without changing their stored IDs."""
         if not -(2**63) <= panel_id <= 2**63 - 1:
@@ -357,6 +505,10 @@ class TicketPanels(commands.Cog):
             return 'I need Manage Channels and Manage Roles to create private tickets.'
         if data['parent'] and not isinstance(await resolve_channel(guild, data['parent']), discord.CategoryChannel):
             return 'The ticket category no longer exists.'
+        if data.get('closed_parent') and not isinstance(await resolve_channel(guild, data['closed_parent']), discord.CategoryChannel):
+            return 'The closed ticket category no longer exists.'
+        if data.get('mode') == 'buttons' and len(data['categories']) > 5:
+            return 'Button mode supports at most five ticket categories.'
         for key in ('transcript', 'panel_channel'):
             if data[key]:
                 channel = await resolve_channel(guild, data[key])
@@ -371,13 +523,12 @@ class TicketPanels(commands.Cog):
         return None
 
     def panel_view(self, panel_id, data):
-        items = [ui.TextDisplay(f'### {data["name"]}\n{data["description"]}')]
         action = ui.ActionRow()
         categories = data['categories']
-        if len(categories) > 5:
+        if categories and (data.get('mode') == 'dropdown' or (data.get('mode', 'auto') == 'auto' and len(categories) > 5)):
             options = [discord.SelectOption(label=item['name'], value=str(index), emoji=item['emoji'] or None)
                        for index, item in enumerate(categories)]
-            action.add_item(ui.Select(custom_id=f'tp:select:{panel_id}', placeholder='Choose a ticket category', options=options))
+            action.add_item(ui.Select(custom_id=f'tp:select:{panel_id}', placeholder=data.get('placeholder') or 'Choose a ticket category', options=options))
         elif categories:
             for index, item in enumerate(categories):
                 action.add_item(ui.Button(label=item['name'], emoji=item['emoji'] or None,
@@ -385,22 +536,51 @@ class TicketPanels(commands.Cog):
         else:
             action.add_item(ui.Button(label=data['label'] or None, emoji=data['emoji'] or None,
                                       style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:0'))
-        items.append(action)
-        return box(*items)
+        return neutral_box(ui.TextDisplay(f'### {data["name"]}\n{data["description"]}'), action)
 
-    def control_row(self, closed=False):
+    def control_row(self, closed=False, claims=True):
         row = ui.ActionRow()
         if closed:
             row.add_item(ui.Button(label='Reopen', style=discord.ButtonStyle.success, custom_id='tp:reopen'))
             row.add_item(ui.Button(label='Delete', style=discord.ButtonStyle.danger, custom_id='tp:delete'))
         else:
             row.add_item(ui.Button(label='Close', style=discord.ButtonStyle.danger, custom_id='tp:close'))
-            row.add_item(ui.Button(label='Claim', style=discord.ButtonStyle.success, custom_id='tkt:claim'))
+            if claims:
+                row.add_item(ui.Button(label='Claim', style=discord.ButtonStyle.success, custom_id='tkt:claim'))
         row.add_item(ui.Button(label='Transcript', style=discord.ButtonStyle.secondary, custom_id='tp:transcript'))
         return row
 
-    def controls(self, closed=False):
-        return box(ui.TextDisplay('Ticket controls'), self.control_row(closed))
+    def controls(self, closed=False, claims=True):
+        return box(ui.TextDisplay('Ticket controls'), self.control_row(closed, claims))
+
+    async def claims_enabled(self, channel_id):
+        row = await self.ticket(channel_id)
+        if not row:
+            return True
+        data = await self.ticket_panel_config(row)
+        return not data or data.get('claims', True)
+
+    async def open_tickets(self, guild, owner_id, exclude=None):
+        rows = await db.fetchall('SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1', guild.id, owner_id)
+        return [cid for (cid,) in rows if cid != exclude and guild.get_channel(cid)]
+
+    async def log_event(self, channel, row, action, actor):
+        try:
+            now = int(time.time())
+            await db.execute('INSERT INTO ticket_panel_events VALUES (?,?,?,?,?,?,?,?)',
+                             channel.id, row[0], row[3], row[1], row[5], action, actor.id, now)
+            destination = await self.destination(row)
+            target = channel.guild.get_channel(destination) if destination else None
+            if not target or target.id == channel.id:
+                return
+            actions = ui.ActionRow(
+                ui.Button(label='Go to ticket', url=f'https://discord.com/channels/{row[0]}/{channel.id}'),
+                ui.Button(label='History', custom_id=f'tp:history:{channel.id}', style=discord.ButtonStyle.secondary))
+            view = ui.LayoutView(timeout=None)
+            view.add_item(ui.Container(ui.TextDisplay(f'### Ticket #{row[3]:04d} · {action}\n<@{row[1]}> `{row[1]}` · by <@{actor.id}>\n<t:{now}:R>'), ui.Separator(), actions))
+            await target.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            logging.exception('Could not record ticket event')
 
     @commands.group(name='ticketpanel', aliases=['tp'], invoke_without_command=True, case_insensitive=True)
     @commands.guild_only()
@@ -518,9 +698,9 @@ class TicketPanels(commands.Cog):
             async with self.panel_lock(panel_id):
                 if await self.panel(guild.id, panel_id) != data:
                     return await interaction.followup.send('This panel changed. Please open it again.', ephemeral=True)
-                existing = await db.fetchone('SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1', guild.id, interaction.user.id)
-                if existing and guild.get_channel(existing[0]):
-                    return await interaction.followup.send(f'You already have an open ticket: <#{existing[0]}>', ephemeral=True)
+                existing = await self.open_tickets(guild, interaction.user.id)
+                if len(existing) >= data.get('max_open', 1):
+                    return await interaction.followup.send(f'You already have an open ticket: <#{existing[0]}> (ticket limit reached).', ephemeral=True)
                 roles = await resolve_roles(guild, data['roles'])
                 parent = await resolve_channel(guild, data['parent'])
                 if data['parent'] and not isinstance(parent, discord.CategoryChannel):
@@ -536,7 +716,7 @@ class TicketPanels(commands.Cog):
                     if role:
                         overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
                 try:
-                    channel = await guild.create_text_channel(f'ticket-{number:04d}', category=parent, overwrites=overwrites,
+                    channel = await guild.create_text_channel(channel_name(data, number, interaction.user), category=parent, overwrites=overwrites,
                                                               topic=f'Ticket of {interaction.user} ({interaction.user.id}) · {category}')
                 except discord.HTTPException:
                     return await interaction.followup.send('Could not create the ticket channel.', ephemeral=True)
@@ -550,11 +730,17 @@ class TicketPanels(commands.Cog):
                     self.known_channels.add(channel.id)
                     self.active_channels.add(channel.id)
                     no_response, _ = await self.settings(guild.id)
-                    text = (f'### {discord.utils.escape_markdown(category)}\nHello {interaction.user.mention}, support will be with you shortly.\n'
+                    welcome = data.get('welcome_message', initial_panel()['welcome_message']).replace('{user}', interaction.user.mention).replace('{category}', discord.utils.escape_markdown(category))
+                    text = (f'### {discord.utils.escape_markdown(category)}\n{welcome}\n'
                             f'-# Please reply within {no_response} minutes to keep this ticket open.')
-                    await channel.send(view=box(ui.TextDisplay(text),
-                                                self.control_row()),
+                    controls_message = await channel.send(view=box(ui.TextDisplay(text),
+                                                self.control_row(claims=data.get('claims', True))),
                                        allowed_mentions=discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False))
+                    if data.get('auto_pin', False):
+                        try:
+                            await controls_message.pin(reason='Ticket controls')
+                        except discord.HTTPException:
+                            logging.warning('Could not pin controls for ticket %s', channel.id)
                 except Exception:
                     self.known_channels.discard(channel.id)
                     self.active_channels.discard(channel.id)
@@ -568,6 +754,7 @@ class TicketPanels(commands.Cog):
                         except discord.HTTPException:
                             pass
                     raise
+                await self.log_event(channel, await self.ticket(channel.id), 'Opened', interaction.user)
                 await interaction.followup.send(f'Your ticket has been created: {channel.mention}', ephemeral=True)
 
     async def transcript(self, channel, by, requested=False):
@@ -629,13 +816,17 @@ class TicketPanels(commands.Cog):
             raise
         self.active_channels.discard(channel.id)
         try:
-            await channel.edit(name=f'closed-{row[3]:04d}', reason='Ticket closed')
+            data = await self.ticket_panel_config(row)
+            closed_parent = await resolve_channel(channel.guild, data.get('closed_parent'))
+            options = {'category': closed_parent, 'sync_permissions': False} if isinstance(closed_parent, discord.CategoryChannel) else {}
+            await channel.edit(name=f'closed-{row[3]:04d}', reason='Ticket closed', **options)
             await channel.send(view=self.controls(closed=True), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             logging.exception('Ticket closed, but its controls could not be posted')
+        await self.log_event(channel, row, 'Closed', by)
         return True
 
-    async def reopen(self, channel):
+    async def reopen(self, channel, by=None):
         row = await self.ticket(channel.id)
         if not row or not row[10]:
             raise ValueError('This ticket is not closed.')
@@ -644,9 +835,11 @@ class TicketPanels(commands.Cog):
                 row = await self.ticket(channel.id)
                 if not row or not row[10]:
                     raise ValueError('This ticket is not closed.')
-                existing = await db.fetchone('SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1 AND channel_id<>?',
-                                             row[0], row[1], channel.id)
-                if existing and channel.guild.get_channel(existing[0]):
+                if await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=?', channel.id):
+                    raise ValueError('This ticket is pending deletion.')
+                data = await self.ticket_panel_config(row)
+                existing = await self.open_tickets(channel.guild, row[1], exclude=channel.id)
+                if len(existing) >= data.get('max_open', 1):
                     raise ValueError('The member already has another open ticket.')
                 owner = channel.guild.get_member(row[1])
                 if not owner:
@@ -671,23 +864,78 @@ class TicketPanels(commands.Cog):
                     raise
                 self.active_channels.add(channel.id)
                 try:
-                    await channel.edit(name=f'ticket-{row[3]:04d}', reason='Ticket reopened')
-                    await channel.send(view=self.controls(), allowed_mentions=discord.AllowedMentions.none())
+                    parent = await resolve_channel(channel.guild, data.get('parent'))
+                    options = {'category': parent, 'sync_permissions': False} if isinstance(parent, discord.CategoryChannel) else {}
+                    await channel.edit(name=channel_name(data, row[3], owner), reason='Ticket reopened', **options)
+                    await channel.send(view=self.controls(claims=data.get('claims', True)), allowed_mentions=discord.AllowedMentions.none())
                 except discord.HTTPException:
                     logging.exception('Ticket reopened, but its controls could not be posted')
+                await self.log_event(channel, row, 'Reopened', by or channel.guild.me)
 
     async def delete_ticket(self, channel, by):
         async with self.lock_for(channel.id):
             row = await self.ticket(channel.id)
             if not row:
                 raise ValueError('Ticket not found.')
+            if await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=?', channel.id):
+                raise ValueError('This ticket is already pending deletion.')
+            data = await self.ticket_panel_config(row)
+            delay = data.get('delete_delay', 0)
             await self.transcript(channel, by, requested=not bool(await self.destination(row)))
+            if delay:
+                owner = channel.guild.get_member(row[1]) or discord.Object(row[1], type=discord.Member)
+                overwrite = channel.overwrites_for(owner)
+                previous = discord.PermissionOverwrite.from_pair(*overwrite.pair())
+                overwrite.view_channel = False
+                overwrite.send_messages = False
+                await channel.set_permissions(owner, overwrite=overwrite, reason='Ticket pending deletion')
+                try:
+                    async with self.transaction():
+                        await self.conn.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=?', (channel.id,))
+                        await self.conn.execute('UPDATE tickets SET open=0 WHERE channel_id=?', (channel.id,))
+                        await self.conn.execute('INSERT INTO ticket_pending_deletions VALUES (?,?,?)',
+                                                (channel.id, row[0], int(time.time()) + delay))
+                except Exception:
+                    await channel.set_permissions(owner, overwrite=previous, reason='Ticket delete scheduling failed')
+                    raise
+                self.active_channels.discard(channel.id)
+                return delay
             await channel.delete(reason=f'Ticket deleted by {by}')
             async with self.transaction():
                 await self.conn.execute('DELETE FROM ticket_panel_tickets WHERE channel_id=?', (channel.id,))
                 await self.conn.execute('DELETE FROM tickets WHERE channel_id=?', (channel.id,))
             self.active_channels.discard(channel.id)
             self.known_channels.discard(channel.id)
+            return 0
+
+    async def process_pending_deletions(self, now):
+        rows = await db.fetchall('SELECT channel_id,guild_id FROM ticket_pending_deletions WHERE due<=?', now)
+        for channel_id, guild_id in rows:
+            guild = self.bot.get_guild(guild_id)
+            if not guild:
+                continue
+            async with self.lock_for(channel_id):
+                if not await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=? AND due<=?', channel_id, now):
+                    continue
+                try:
+                    channel = guild.get_channel(channel_id)
+                    if not channel:
+                        if not hasattr(guild, 'fetch_channel'):
+                            continue
+                        try:
+                            channel = await guild.fetch_channel(channel_id)
+                        except discord.NotFound:
+                            channel = None
+                    if channel:
+                        await channel.delete(reason='Scheduled ticket deletion')
+                    async with self.transaction():
+                        await self.conn.execute('DELETE FROM ticket_pending_deletions WHERE channel_id=?', (channel_id,))
+                        await self.conn.execute('DELETE FROM ticket_panel_tickets WHERE channel_id=?', (channel_id,))
+                        await self.conn.execute('DELETE FROM tickets WHERE channel_id=?', (channel_id,))
+                    self.known_channels.discard(channel_id)
+                    self.active_channels.discard(channel_id)
+                except Exception:
+                    logging.exception('Could not complete scheduled ticket deletion')
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction):
@@ -719,6 +967,19 @@ class TicketPanels(commands.Cog):
         if not custom_id.startswith('tp:'):
             return
         parts = custom_id.split(':')
+        if len(parts) == 3 and parts[1] == 'history':
+            try:
+                channel_id = int(parts[2])
+                if not 0 < channel_id <= 2**63 - 1:
+                    raise ValueError
+            except ValueError:
+                return await interaction.response.send_message('Invalid ticket.', ephemeral=True)
+            events = await db.fetchall('SELECT action,actor_id,created,support_roles FROM ticket_panel_events WHERE channel_id=? AND guild_id=? ORDER BY rowid DESC LIMIT 20', channel_id, interaction.guild.id)
+            roles = {role.id for role in interaction.user.roles}
+            if not events or not (interaction.user.guild_permissions.manage_guild or roles.intersection(json.loads(events[0][3]))):
+                return await interaction.response.send_message('Ticket history is unavailable.', ephemeral=True)
+            lines = [f'{action} · <@{actor}> · <t:{created}:R>' for action, actor, created, _ in reversed(events)]
+            return await interaction.response.send_message(view=box(ui.TextDisplay('### Ticket history\n' + '\n'.join(lines))), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
         if len(parts) >= 3 and parts[1] in ('open', 'select'):
             try:
                 panel_id = int(parts[2])
@@ -757,7 +1018,7 @@ class TicketPanels(commands.Cog):
                 return await interaction.response.send_message('Only support staff can reopen tickets.', ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
-                await self.reopen(interaction.channel)
+                await self.reopen(interaction.channel, interaction.user)
                 await interaction.followup.send('Ticket reopened.', ephemeral=True)
             except Exception as exc:
                 logging.exception('Could not reopen advanced ticket')
@@ -777,8 +1038,9 @@ class TicketPanels(commands.Cog):
                 started = True
                 await i.response.defer(ephemeral=True, thinking=True)
                 try:
-                    await self.delete_ticket(i.channel, i.user)
-                    await i.followup.send('Ticket archived and deleted.', ephemeral=True)
+                    delay = await self.delete_ticket(i.channel, i.user)
+                    text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
+                    await i.followup.send(text, ephemeral=True)
                 except Exception:
                     logging.exception('Could not archive and delete advanced ticket')
                     await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
@@ -800,6 +1062,7 @@ class TicketPanels(commands.Cog):
         if channel.id not in self.known_channels:
             return
         async with self.transaction():
+            await self.conn.execute('DELETE FROM ticket_pending_deletions WHERE channel_id=?', (channel.id,))
             await self.conn.execute('DELETE FROM ticket_panel_tickets WHERE channel_id=?', (channel.id,))
             await self.conn.execute('DELETE FROM tickets WHERE channel_id=? AND guild_id=?', (channel.id, channel.guild.id))
         self.active_channels.discard(channel.id)
@@ -849,6 +1112,7 @@ class TicketPanels(commands.Cog):
                 logging.exception('Could not initialize advanced ticket recovery')
                 return
         now = int(time.time())
+        await self.process_pending_deletions(now)
         channels = await db.fetchall('SELECT channel_id,guild_id FROM ticket_panel_tickets WHERE closed=0 AND retry_after<=?', now)
         for channel_id, guild_id in channels:
             guild = self.bot.get_guild(guild_id)

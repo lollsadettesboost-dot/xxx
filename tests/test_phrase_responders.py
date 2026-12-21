@@ -30,13 +30,18 @@ class PhraseResponderTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(guild=SimpleNamespace(id=123), author=SimpleNamespace(bot=False), content=content,
                                channel=SimpleNamespace(id=456, send=AsyncMock()), add_reaction=AsyncMock())
 
+    def assert_card(self, message, content):
+        card = message.channel.send.await_args.kwargs['view'].to_components()[0]
+        self.assertIsNone(card['accent_color'])
+        self.assertEqual(card['components'][0]['content'], content)
+
     async def test_substring_response_persists_and_is_removed(self):
         await Automation.phrase_add.callback(self.cog, self.ctx, spec='hello there | hi | friend')
         restored = Automation(SimpleNamespace())
         await restored.cog_load()
         message = self.message('Well, HELLO THERE!')
         await restored.on_message(message)
-        self.assertEqual(message.channel.send.await_args.args[0], 'hi | friend')
+        self.assert_card(message, 'hi | friend')
         self.assertFalse(message.channel.send.await_args.kwargs['allowed_mentions'].everyone)
         await Automation.phrase_remove.callback(restored, self.ctx, trigger='HELLO THERE')
         self.assertEqual(await db.fetchall('SELECT * FROM phrase_responders'), [])
@@ -49,12 +54,14 @@ class PhraseResponderTests(unittest.IsolatedAsyncioTestCase):
         wrong.channel.send.assert_not_awaited()
         exact = self.message('HELLO')
         await self.cog.on_message(exact)
-        self.assertEqual(exact.channel.send.await_args.args[0], 'phrase')
-        self.cog.responders[123] = {'hello': ('existing', 0)}
+        self.assert_card(exact, 'phrase')
+        self.cog.responders[123] = {'hello': ('existing', 10)}
         overlap = self.message('hello')
         await self.cog.on_message(overlap)
         overlap.channel.send.assert_awaited_once()
-        self.assertEqual(overlap.channel.send.await_args.args[0], 'existing')
+        self.assert_card(overlap, 'existing')
+        self.assertEqual(overlap.channel.send.await_args.kwargs['delete_after'], 10)
+        self.assertFalse(overlap.channel.send.await_args.kwargs['allowed_mentions'].roles)
 
     async def test_invalid_trigger_uses_existing_help_and_has_permission_checks(self):
         with patch('cogs.automation.show_usage', new_callable=AsyncMock) as usage:

@@ -15,15 +15,20 @@ from discord.ext import commands
 from cogs.help import show_usage
 from utils import db
 from utils import emojis as E
-from utils.ui import success, error, box, sep, link_row, info_view, SUPPORT_URL, INVITE_URL, VOTE_URL, WHITE, ACCENT
+from utils.ui import success, error, box, neutral_box, sep, link_row, info_view, SUPPORT_URL, INVITE_URL, VOTE_URL, WHITE, ACCENT
 from utils.components import TextModal, panel, Owned
-from utils.banners import banner
+from utils.pagination import ResultsView
 
 DEFAULT_PREFIX = (os.getenv("DEFAULT_PREFIX") or ",")
 SOURCE_URL = os.getenv("SOURCE_URL", SUPPORT_URL)
 REPORT_CHANNEL_ID = int(os.getenv("REPORT_CHANNEL_ID") or 0)
 ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_KEY", "")
 fmt = discord.utils.format_dt
+
+
+def readable_enum(value):
+    return str(getattr(value, 'name', value)).replace('_', ' ').title()
+
 
 # ---------- safe math ----------
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -90,14 +95,18 @@ class AboutView(Owned):
             await i.response.edit_message(view=self.build(sel.values[0]))
         sel.callback = self.guard(pick)
 
-        parts = [banner("liability")]
+        parts = []
         if page == "about":
+            count = sum(1 for _ in bot.walk_commands())
             parts.append(ui.Section(ui.TextDisplay(
-                f"• **Latency** `{round(bot.latency * 1000)}ms`\n• **Uptime:** `{up}` (<t:{int(self.cog.started)}:R>)\n"
-                f"• **Users:** `{users:,}`\n• **Servers** `{len(bot.guilds):,}`"),
-                accessory=ui.Thumbnail(media=bot.user.display_avatar.url)))
-            parts += [sep(), ui.TextDisplay(f"> {bot.user.name} is built using **[discord.py](https://discordpy.readthedocs.io)** and "
-                                            f"**Python** `{platform.python_version()}` by <@{DEVELOPER_ID}>")]
+                f"## {discord.utils.escape_markdown(bot.user.name)}\nDeveloped and maintained by <@{DEVELOPER_ID}>\n"
+                f"-# `{count:,}` registered commands"), accessory=ui.Thumbnail(media=bot.user.display_avatar.url)))
+            parts += [sep(), ui.TextDisplay(
+                f"### Bot\n👥 **Members across servers** `{users:,}`\n🗄️ **Servers** `{len(bot.guilds):,}`\n"
+                f"🎂 **Created** <t:{int(bot.user.created_at.timestamp())}:R>\n\n"
+                f"### System\n📶 **Latency** `{round(bot.latency * 1000)}ms`\n"
+                f"🚀 **Launched** <t:{int(self.cog.started)}:R> (`{up}`)"),
+                sep(), ui.TextDisplay(f"-# discord.py `{discord.__version__}` · Python `{platform.python_version()}`")]
         elif page == "instances":
             parts.append(ui.TextDisplay(f"**1 instance · {mem:,.2f} MiB total**\n"
                                         f"> **Instance 1** · shard 0\n> Servers `{len(bot.guilds):,}` · Users `{users:,}` · Memory\n"
@@ -207,6 +216,167 @@ class UserCard(ui.LayoutView):
         return ui.Container(*children, accent_colour=ACCENT)
 
 
+class ServerInfoView(ui.LayoutView):
+    """Server overview with expandable, read-only details."""
+    def __init__(self, ctx, bot, expanded=()):
+        super().__init__(timeout=600)
+        self.ctx, self.bot, self.guild = ctx, bot, ctx.guild
+        self.expanded = set(expanded)
+        self.add_item(self._container())
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.ctx.author.id or interaction.guild_id != self.guild.id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    def _section(self, label, summary, details):
+        opened = label in self.expanded
+        control = ui.Button(emoji=E.UI_COLLAPSE if opened else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
+
+        async def toggle(interaction):
+            expanded = self.expanded ^ {label}
+            await interaction.response.edit_message(view=ServerInfoView(self.ctx, self.bot, expanded),
+                                                    allowed_mentions=discord.AllowedMentions.none())
+
+        control.callback = toggle
+        text = f'**{label}**\n-# {summary}' + (f'\n{details}' if opened else '')
+        return ui.Section(ui.TextDisplay(text[:3500]), accessory=control)
+
+    async def more(self, interaction):
+        guild = self.guild
+        parts = [ui.TextDisplay(f'### Server assets\n**ID** `{guild.id}`\n'
+                                f'**Created** {fmt(guild.created_at, "F")}')]
+        links = []
+        if guild.icon:
+            links.append(ui.Button(label='Icon', url=str(guild.icon.url), style=discord.ButtonStyle.link))
+        if guild.banner:
+            links.append(ui.Button(label='Banner', url=str(guild.banner.url), style=discord.ButtonStyle.link))
+        if links:
+            parts.append(ui.ActionRow(*links))
+        else:
+            parts.append(ui.TextDisplay('-# No server icon or banner is available.'))
+        await interaction.response.send_message(view=neutral_box(*parts), ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+
+    def _container(self):
+        guild = self.guild
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(guild.name))
+        description = discord.utils.escape_mentions(guild.description or '')[:1000]
+        header = (f'## {name}\n-# Owned by <@{guild.owner_id}> · '
+                  f'Created {fmt(guild.created_at, "D")}, {fmt(guild.created_at, "R")}')
+        if description:
+            header += f'\n{description}'
+        first = ui.TextDisplay(header)
+        if guild.icon:
+            first = ui.Section(first, accessory=ui.Thumbnail(media=str(guild.icon.url)))
+
+        total = f'{guild.member_count:,}' if guild.member_count is not None else 'Unknown'
+        presence = getattr(guild, 'approximate_presence_count', None)
+        intents = getattr(self.bot, 'intents', None)
+        if presence is None and getattr(intents, 'presences', False) and guild.chunked:
+            presence = sum(member.status != discord.Status.offline for member in guild.members)
+        online = f'🟢 {presence:,} online · ' if presence is not None else ''
+        bots = sum(member.bot for member in guild.members)
+        bot_label = 'bots' if guild.chunked else 'cached bots'
+        count_text = (f'{online}**{total}** members · {bots:,} {bot_label}\n'
+                      f'**{len(guild.channels)}** channels · **{len(guild.roles)}** roles · '
+                      f'**{len(guild.emojis)}** emojis · **{len(guild.stickers)}** stickers')
+
+        channel_summary = f'{len(guild.text_channels)} text, {len(guild.voice_channels)} voice, {len(guild.categories)} categories'
+        channel_details = (f'**Text** `{len(guild.text_channels)}` · **Voice** `{len(guild.voice_channels)}`\n'
+                           f'**Categories** `{len(guild.categories)}` · **All channels** `{len(guild.channels)}`')
+        boost_summary = f'Level {guild.premium_tier} with {guild.premium_subscription_count or 0} boosts'
+        boost_details = (f'**Emoji slots** `{guild.emoji_limit}` · **Sticker slots** `{guild.sticker_limit}`\n'
+                         f'**Upload limit** `{guild.filesize_limit // (1024 * 1024)}` MiB')
+        security_summary = f'{readable_enum(guild.verification_level)} verification'
+        security_details = (f'**Content filter** {readable_enum(guild.explicit_content_filter)}\n'
+                            f'**MFA level** {readable_enum(guild.mfa_level)}\n'
+                            f'**Notifications** {readable_enum(guild.default_notifications)}')
+        features = sorted(discord.utils.escape_mentions(discord.utils.escape_markdown(feature.replace('_', ' ').title()))
+                          for feature in guild.features)
+        lines = []
+        for feature in features:
+            if len('\n'.join(lines)) + len(feature) + 3 > 1200:
+                break
+            lines.append(f'• {feature}')
+        feature_details = '\n'.join(lines) or 'No features enabled.'
+        if len(features) > len(lines):
+            feature_details += f'\n-# {len(features) - len(lines)} more features.'
+        more = ui.Button(label='•••', style=discord.ButtonStyle.secondary)
+        more.callback = self.more
+        children = [first, sep(), ui.TextDisplay(count_text), sep(),
+                    self._section('Channels', channel_summary, channel_details), sep(),
+                    self._section('Boosts', boost_summary, boost_details), sep(),
+                    self._section('Security', security_summary, security_details), sep(),
+                    self._section('Features', f'{len(features)} turned on', feature_details), sep(),
+                    ui.TextDisplay(f'-# ID `{guild.id}` · {guild.preferred_locale}'), ui.ActionRow(more)]
+        if guild.banner:
+            children.extend((sep(), ui.MediaGallery(discord.MediaGalleryItem(media=str(guild.banner.url)))))
+        return ui.Container(*children, accent_colour=ACCENT)
+
+
+class ChannelInfoView(ui.LayoutView):
+    """Channel and voice information with owned details controls."""
+    def __init__(self, ctx, channel, *, voice=False, expanded=()):
+        super().__init__(timeout=600)
+        self.ctx, self.channel, self.voice = ctx, channel, voice
+        self.expanded = set(expanded)
+        self.add_item(self._container())
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.ctx.author.id or interaction.guild_id != self.ctx.guild.id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    def _section(self, label, summary, details):
+        opened = label in self.expanded
+        control = ui.Button(emoji=E.UI_COLLAPSE if opened else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
+
+        async def toggle(interaction):
+            expanded = self.expanded ^ {label}
+            await interaction.response.edit_message(
+                view=ChannelInfoView(self.ctx, self.channel, voice=self.voice, expanded=expanded),
+                allowed_mentions=discord.AllowedMentions.none())
+
+        control.callback = toggle
+        text = f'**{label}**\n-# {summary}' + (f'\n{details}' if opened else '')
+        return ui.Section(ui.TextDisplay(text[:3500]), accessory=control)
+
+    def _container(self):
+        channel = self.channel
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(channel.name))
+        category = discord.utils.escape_mentions(discord.utils.escape_markdown(channel.category.name)) if channel.category else 'None'
+        kind = readable_enum(channel.type)
+        heading = (f'## {"🔊 " if self.voice else "#"}{name}\n-# {kind} · '
+                   f'Created {fmt(channel.created_at, "D")}, {fmt(channel.created_at, "R")}')
+        details = f'**Category** {category}\n**Position** `{channel.position}`\n**ID** `{channel.id}`'
+        settings = 'No additional settings.'
+        summary = kind
+        if isinstance(channel, discord.TextChannel):
+            summary = f'Slowmode {channel.slowmode_delay}s · {"age-restricted" if channel.is_nsfw() else "not age-restricted"}'
+            topic = discord.utils.escape_mentions(channel.topic or 'No topic')[:1024]
+            settings = f'**Slowmode** `{channel.slowmode_delay}s`\n**Age-restricted** {"Yes" if channel.is_nsfw() else "No"}\n**Topic** {topic}'
+        if self.voice:
+            summary = f'{len(channel.members)}/{channel.user_limit or "∞"} connected'
+            members = ', '.join(member.mention for member in channel.members[:25]) or 'None'
+            settings = (f'**Members** `{len(channel.members)}/{channel.user_limit or "∞"}`\n'
+                        f'**Bitrate** `{channel.bitrate // 1000}` kbps\n'
+                        f'**Region** {channel.rtc_region or "Automatic"}\n**Connected** {members}')
+            if len(channel.members) > 25:
+                settings += f'\n-# Showing 25 of {len(channel.members)} members.'
+        perms = channel.permissions_for(self.ctx.author)
+        access = (f'**View channel** {"Yes" if perms.view_channel else "No"}\n'
+                  f'**Send messages** {"Yes" if perms.send_messages else "No"}\n'
+                  f'**Connect to voice** {"Yes" if perms.connect else "No"}')
+        children = [ui.TextDisplay(heading), sep(), self._section('Details', f'Category · {category}', details), sep(),
+                    self._section('Settings' if not self.voice else 'Voice', summary, settings), sep(),
+                    self._section('Your access', 'Your effective channel permissions', access), sep(),
+                    ui.TextDisplay(f'-# ID `{channel.id}`')]
+        return ui.Container(*children, accent_colour=ACCENT)
+
+
 class Utility(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -237,21 +407,7 @@ class Utility(commands.Cog):
     @commands.guild_only()
     async def serverinfo(self, ctx):
         """View information about this server."""
-        g = ctx.guild
-        e = info_embed(g.name, g.icon.url if g.icon else None)
-        e.description = g.description or None
-        e.add_field(name="Owner", value=f"<@{g.owner_id}>")
-        e.add_field(name="ID", value=f"`{g.id}`")
-        e.add_field(name="Created", value=fmt(g.created_at, "R"))
-        e.add_field(name="Members", value=f"{g.member_count:,} ({sum(m.bot for m in g.members)} bots)")
-        e.add_field(name="Channels", value=f"{len(g.text_channels)} text • {len(g.voice_channels)} voice")
-        e.add_field(name="Roles", value=str(len(g.roles)))
-        e.add_field(name="Emojis", value=f"{len(g.emojis)}/{g.emoji_limit}")
-        e.add_field(name="Boosts", value=f"{g.premium_subscription_count} (Level {g.premium_tier})")
-        e.add_field(name="Verification", value=str(g.verification_level).title())
-        if g.banner:
-            e.set_image(url=g.banner.url)
-        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=ServerInfoView(ctx, self.bot), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="userinfo", aliases=["ui", "whois", "memberinfo", "mi"], extras={"perm": "None", "usage": "userinfo [@user]"})
     async def userinfo(self, ctx, user: discord.Member | discord.User = None):
@@ -264,18 +420,7 @@ class Utility(commands.Cog):
     async def channelinfo(self, ctx, channel: discord.abc.GuildChannel = None):
         """View information about a channel."""
         ch = channel or ctx.channel
-        e = info_embed(f"#{ch.name}")
-        e.add_field(name="ID", value=f"`{ch.id}`")
-        e.add_field(name="Type", value=str(ch.type).replace("_", " ").title())
-        e.add_field(name="Category", value=ch.category.name if ch.category else "None")
-        e.add_field(name="Created", value=fmt(ch.created_at, "R"))
-        e.add_field(name="Position", value=str(ch.position))
-        if isinstance(ch, discord.TextChannel):
-            e.add_field(name="Slowmode", value=f"{ch.slowmode_delay}s")
-            e.add_field(name="NSFW", value="Yes" if ch.is_nsfw() else "No")
-            if ch.topic:
-                e.add_field(name="Topic", value=ch.topic[:1024], inline=False)
-        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=ChannelInfoView(ctx, ch), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="vcinfo", extras={"perm": "None", "usage": "vcinfo [voice channel]"})
     @commands.guild_only()
@@ -284,23 +429,18 @@ class Utility(commands.Cog):
         ch = channel or (ctx.author.voice.channel if ctx.author.voice else None)
         if not ch:
             return await show_usage(ctx)
-        e = info_embed(f"🔊 {ch.name}")
-        e.add_field(name="ID", value=f"`{ch.id}`")
-        e.add_field(name="Members", value=f"{len(ch.members)}/{ch.user_limit or '∞'}")
-        e.add_field(name="Bitrate", value=f"{ch.bitrate // 1000} kbps")
-        e.add_field(name="Region", value=str(ch.rtc_region or "Automatic"))
-        e.add_field(name="Created", value=fmt(ch.created_at, "R"))
-        if ch.members:
-            e.add_field(name="Connected", value=", ".join(m.mention for m in ch.members[:25]), inline=False)
-        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=ChannelInfoView(ctx, ch, voice=True), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="accountage", extras={"perm": "None", "usage": "accountage [@user]"})
     async def accountage(self, ctx, user: discord.User = None):
         """Check how old an account is."""
         user = user or ctx.author
         days = (discord.utils.utcnow() - user.created_at).days
-        await ctx.send(view=box(ui.TextDisplay(
-            f"**{user.name}**'s account was created {fmt(user.created_at, 'F')} ({fmt(user.created_at, 'R')})\n-# {days:,} days old")))
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(user.name))
+        await ctx.send(view=neutral_box(ui.TextDisplay(
+            f"### Account age · {name}\n**Created** {fmt(user.created_at, 'F')}\n"
+            f"**Age** {fmt(user.created_at, 'R')} · `{days:,}` days\n-# User ID · `{user.id}`")),
+            allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="lastseen", extras={"perm": "None", "usage": "lastseen [@user]"})
     @commands.guild_only()
@@ -310,7 +450,10 @@ class Utility(commands.Cog):
         r = await db.fetchone("SELECT ts, channel_id FROM lastseen WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id)
         if not r:
             return await ctx.send(view=error(f"I haven't seen **{user.name}** chat yet."))
-        await ctx.send(view=box(ui.TextDisplay(f"**{user.name}** was last seen <t:{r[0]}:R> in <#{r[1]}>.")))
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(user.name))
+        await ctx.send(view=neutral_box(ui.TextDisplay(f"### Last seen · {name}\n"
+            f"**Last message** <t:{r[0]}:R> · <t:{r[0]}:F>\n**Channel** <#{r[1]}>")),
+            allowed_mentions=discord.AllowedMentions.none())
 
     @commands.Cog.listener()
     async def on_message(self, m: discord.Message):
@@ -328,16 +471,22 @@ class Utility(commands.Cog):
         """Show the server member count."""
         g = ctx.guild
         bots = sum(m.bot for m in g.members)
-        await ctx.send(view=box(ui.TextDisplay(
-            f"### {g.name}\n**Total:** {g.member_count:,}\n**Humans:** {g.member_count - bots:,}\n**Bots:** {bots:,}")))
+        title = discord.utils.escape_mentions(discord.utils.escape_markdown(g.name))
+        complete = getattr(g, 'chunked', False)
+        breakdown = f'👤 **Humans** `{g.member_count - bots:,}`\n🤖 **Bots** `{bots:,}`' if complete else f'🤖 **Cached bots** `{bots:,}`\n-# Member cache is incomplete.'
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Members in {title}\n👥 **Total** `{g.member_count:,}`\n{breakdown}')),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="boostcount", aliases=["boosts"], extras={"perm": "None"})
     @commands.guild_only()
     async def boostcount(self, ctx):
         """Show the server boost count."""
         g = ctx.guild
-        await ctx.send(view=box(ui.TextDisplay(
-            f"### {g.name}\n**Boosts:** {g.premium_subscription_count}\n**Level:** {g.premium_tier}\n**Boosters:** {len(g.premium_subscribers)}")))
+        title = discord.utils.escape_mentions(discord.utils.escape_markdown(g.name))
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Boosts in {title}\n'
+            f'🚀 **Boosts** `{g.premium_subscription_count}`\n⭐ **Level** `{g.premium_tier}`\n'
+            f'👥 **Cached boosters** `{len(g.premium_subscribers)}`')),
+            allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="permissions", aliases=["perms"], extras={"perm": "None", "usage": "permissions [@user]"})
     @commands.guild_only()
@@ -345,7 +494,10 @@ class Utility(commands.Cog):
         """List a member's permissions."""
         user = user or ctx.author
         perms = [p.replace("_", " ").title() for p, v in user.guild_permissions if v]
-        await ctx.send(view=box(ui.TextDisplay(f"### Permissions for {user.name}\n" + (", ".join(f"`{p}`" for p in perms) or "None"))))
+        title = f'Permissions for {discord.utils.escape_mentions(discord.utils.escape_markdown(user.name))}'
+        lines = [f'`{index:02}` {permission}' for index, permission in enumerate(perms, 1)]
+        await ctx.send(view=ResultsView(ctx, title, f'{len(perms)} server permissions', lines, per_page=10),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="audit", extras={"perm": "View Audit Log", "usage": "audit [amount]"})
     @commands.guild_only()
@@ -354,11 +506,20 @@ class Utility(commands.Cog):
     async def audit(self, ctx, amount: int = 10):
         """Show recent audit log entries."""
         lines = []
-        async for en in ctx.guild.audit_logs(limit=max(1, min(amount, 25))):
-            action = str(en.action).split(".")[-1].replace("_", " ").title()
-            target = getattr(en.target, "mention", None) or getattr(en.target, "name", None) or (str(en.target.id) if en.target else "")
-            lines.append(f"**{action}** by {en.user.mention if en.user else 'Unknown'} {('→ ' + str(target)) if target else ''} • <t:{int(en.created_at.timestamp())}:R>")
-        await ctx.send(view=box(ui.TextDisplay("### Audit Log\n" + ("\n".join(lines) or "No entries."))))
+        try:
+            async for en in ctx.guild.audit_logs(limit=max(1, min(amount, 25))):
+                action = str(en.action).split(".")[-1].replace("_", " ").title()
+                target = getattr(en.target, 'mention', None) or discord.utils.escape_mentions(discord.utils.escape_markdown(getattr(en.target, 'name', '') or ''))
+                target_id = getattr(en.target, 'id', None)
+                actor = en.user.mention if en.user else 'Unknown'
+                lines.append(f'`{len(lines) + 1:02}` **{action}** {target}'+
+                             (f' `{target_id}`' if target_id else '') +
+                             f'\n<t:{int(en.created_at.timestamp())}:R> by {actor}')
+        except discord.HTTPException:
+            return await ctx.send(view=error('I could not load the audit log.'))
+        title = f'Audit log for {discord.utils.escape_markdown(ctx.guild.name)}'
+        await ctx.send(view=ResultsView(ctx, title, f'{len(lines)} entries', lines, per_page=5, permission='view_audit_log'),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     # ================= PROFILES & AVATARS =================
     @commands.command(name="avatar", aliases=["av", "pfp", "icon"], extras={"perm": "None", "usage": "avatar [@user]"})
@@ -495,19 +656,22 @@ class Utility(commands.Cog):
     @commands.command(name="users", extras={"perm": "None"})
     async def users(self, ctx):
         """Total users the bot can see."""
-        await ctx.send(view=box(ui.TextDisplay(f"I'm watching over **{sum(g.member_count or 0 for g in self.bot.guilds):,}** users in **{len(self.bot.guilds):,}** servers.")))
+        members = sum(g.member_count or 0 for g in self.bot.guilds)
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Community\n👥 **Members across servers** `{members:,}`\n'
+            f'🗄️ **Servers** `{len(self.bot.guilds):,}`\n-# Members in multiple servers can be counted more than once.')))
 
     @commands.command(name="about", aliases=["botinfo"], extras={"perm": "None"})
     async def about(self, ctx):
         """About the bot."""
-        await ctx.send(view=AboutView(self, ctx).build("about"))
+        await ctx.send(view=AboutView(self, ctx).build("about"), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="uptime", extras={"perm": "None"})
     async def uptime(self, ctx):
         """How long the bot has been online."""
         secs = int(time.time() - self.started)
         d, r = divmod(secs, 86400); h, r = divmod(r, 3600); m, s = divmod(r, 60)
-        await ctx.send(view=box(ui.TextDisplay(f"I've been online for **{d}d {h}h {m}m {s}s** (since <t:{int(self.started)}:F>)")))
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Uptime\n🚀 **Online** `{d}d {h}h {m}m {s}s`\n'
+            f'**Launched** <t:{int(self.started)}:F> · <t:{int(self.started)}:R>')))
 
     @commands.command(name="ping", extras={"perm": "None"})
     async def ping(self, ctx):
@@ -515,7 +679,11 @@ class Utility(commands.Cog):
         t = time.perf_counter()
         await db.fetchone("SELECT 1")
         dbms = (time.perf_counter() - t) * 1000
-        await ctx.send(view=box(ui.TextDisplay(f"🏓 **Pong!**\n**Websocket:** {round(self.bot.latency * 1000)}ms\n**Database:** {dbms:.1f}ms")))
+        text = (f"ℹ️ {ctx.author.mention} · Latency: `{round(self.bot.latency * 1000)}ms`\n"
+                f"-# WebSocket connected · database `{dbms:.1f}ms`")
+        status_url = os.getenv('STATUS_URL')
+        content = ui.Section(ui.TextDisplay(text), accessory=ui.Button(label='Status', url=status_url)) if status_url else ui.TextDisplay(text)
+        await ctx.send(view=neutral_box(content), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="src", aliases=["source"], extras={"perm": "None"})
     async def src(self, ctx):

@@ -90,6 +90,8 @@ class TextCommandTests(unittest.IsolatedAsyncioTestCase):
         args = ctx.send.await_args.kwargs
         self.assertFalse(args['allowed_mentions'].everyone)
         self.assertIn('Uryyb', str(args['view'].to_components()))
+        self.assertIsNone(args['view'].to_components()[0]['accent_color'])
+        self.assertIn(TEXT_COMMANDS['rot13'][0], str(args['view'].to_components()))
         self.assertIn('rot13', CATEGORIES['Misc'][2]['Text Tools'])
         await cog.cog_unload()
         self.assertIs(bot.get_command('uppercase'), existing)

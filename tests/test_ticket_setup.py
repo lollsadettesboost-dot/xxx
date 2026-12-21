@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
-from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel, parse_id, parse_ids
+from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel, parse_delay, parse_id, parse_ids
 from cogs.tickets import TicketSetup, Tickets, blocks_to_items
 from utils import db
 
@@ -24,6 +24,12 @@ def button(view, label):
 
 
 class TicketInputTests(unittest.TestCase):
+    def test_delete_delay_validation(self):
+        self.assertEqual(parse_delay('5m'), 300)
+        self.assertEqual(parse_delay('1h'), 3600)
+        for value in ('-1', '1w', '8d', '9999999s'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_delay(value)
     def test_ids_accept_mentions_and_reject_wrong_types_or_out_of_range(self):
         self.assertEqual(parse_id('<#123>', 'channel'), 123)
         self.assertEqual(parse_ids('<@&123>, 456 <@&123>'), [123, 456])
@@ -91,6 +97,44 @@ class TicketSetupTests(unittest.IsolatedAsyncioTestCase):
         await wizard.save(interaction(self.author, self.guild))
         saved = await self.panels.panel(1, wizard.panel_id)
         self.assertEqual((saved['parent'], saved['transcript'], saved['panel_channel'], saved['roles']), (123, 456, 456, [789]))
+
+    async def test_behaviour_display_and_channel_select_settings_persist(self):
+        wizard = PanelWizard(self.panels, self.ctx)
+        wizard.message = SimpleNamespace(edit=AsyncMock())
+        start = interaction(self.author, self.guild)
+        await wizard.behaviour(start)
+        modal = start.response.send_modal.await_args.args[0]
+        modal.delay._value, modal.maximum._value = '5m', '3'
+        modal.pin._value, modal.claims._value = True, False
+        await modal.on_submit(interaction(self.author, self.guild))
+        start = interaction(self.author, self.guild)
+        await wizard.display(start)
+        modal = start.response.send_modal.await_args.args[0]
+        modal.format._values, modal.mode._values = ['username'], ['dropdown']
+        modal.padding._value, modal.placeholder._value = '2', 'Choose help'
+        await modal.on_submit(interaction(self.author, self.guild))
+        start = interaction(self.author, self.guild)
+        await wizard.select_channels(start)
+        modal = start.response.send_modal.await_args.args[0]
+        self.assertEqual(len(modal.to_dict()['components']), 4)
+        category = MagicMock(spec=discord.CategoryChannel)
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.permissions_for.return_value = discord.Permissions(view_channel=True, send_messages=True, attach_files=True)
+        self.guild.get_channel = lambda cid: {111: channel, 222: category}.get(cid)
+        for key, select, _ in modal.selectors:
+            select._values = [SimpleNamespace(id=111 if key in ('panel_channel', 'transcript') else 222)]
+        await modal.on_submit(interaction(self.author, self.guild))
+        start = interaction(self.author, self.guild)
+        await wizard.messages(start)
+        modal = start.response.send_modal.await_args.args[0]
+        modal.inputs[0]._value = 'Welcome {user} to {category}'
+        await modal.on_submit(interaction(self.author, self.guild))
+        await wizard.save(interaction(self.author, self.guild))
+        saved = await self.panels.panel(1, wizard.panel_id)
+        self.assertEqual((saved['delete_delay'], saved['max_open'], saved['auto_pin'], saved['claims']), (300, 3, True, False))
+        self.assertEqual((saved['name_format'], saved['padding'], saved['placeholder'], saved['mode']), ('username', 2, 'Choose help', 'dropdown'))
+        self.assertEqual((saved['panel_channel'], saved['transcript'], saved['parent'], saved['closed_parent']), (111, 111, 222, 222))
+        self.assertEqual(saved['welcome_message'], 'Welcome {user} to {category}')
 
     async def test_edit_imported_panel_with_emoji_only_button_and_long_description(self):
         data = initial_panel()

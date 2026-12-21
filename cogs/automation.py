@@ -11,6 +11,12 @@ from utils.ui import ACCENT, error, sep
 from utils.components import button, row, panel, Owned, TextModal
 
 
+def responder_view(text):
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(ui.TextDisplay(text)))
+    return view
+
+
 class AutoReactView(ui.LayoutView):
     def __init__(self, cog, ctx, page='info'):
         super().__init__(timeout=600)
@@ -398,7 +404,7 @@ class Automation(commands.Cog):
         resp = self.responders.get(m.guild.id, {}).get(low)
         if resp:
             try:
-                await m.channel.send(resp[0], delete_after=resp[1] or None, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
+                await m.channel.send(view=responder_view(resp[0]), delete_after=resp[1] or None, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
             except discord.HTTPException:
                 pass
         else:
@@ -406,7 +412,7 @@ class Automation(commands.Cog):
                 matches = low == trigger if exact else trigger in low
                 if matches:
                     try:
-                        await m.channel.send(response, allowed_mentions=discord.AllowedMentions.none())
+                        await m.channel.send(view=responder_view(response), allowed_mentions=discord.AllowedMentions.none())
                     except discord.HTTPException:
                         pass
                     break

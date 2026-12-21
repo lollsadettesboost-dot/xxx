@@ -11,7 +11,7 @@ from discord.ext import commands
 from utils.imagefx import EFFECTS
 from utils.expression_media import to_gif
 from utils.public_fetch import fetch_public
-from utils.ui import ACCENT, box, error
+from utils.ui import box, error
 
 
 class ImageExtras(commands.Cog):
@@ -27,7 +27,7 @@ class ImageExtras(commands.Cog):
         async def run(ctx, *, image: str = None):
             if name == 'emojify' and image and not ctx.message.attachments and not ctx.message.reference and not image.startswith(('http://', 'https://')) and not re.search(r'<(?:a?:\w+:|@!?)\d+>', image):
                 text = ''.join(f':regional_indicator_{c}: ' if 'a' <= c <= 'z' else '  ' if c == ' ' else c for c in image.lower())
-                return await ctx.send(view=box(ui.TextDisplay(text[:3500])), allowed_mentions=discord.AllowedMentions.none())
+                return await ctx.send(view=box(ui.TextDisplay(f'### Emojify\n{text[:3400]}')), allowed_mentions=discord.AllowedMentions.none())
             images = self.bot.get_cog('Image & Meme Tools')
             if not images:
                 return await ctx.send(view=error('Image tools are unavailable.'))
@@ -53,7 +53,8 @@ class ImageExtras(commands.Cog):
             return await ctx.send(view=error('I could not convert that image.'))
         file = discord.File(io.BytesIO(converted), filename='image.gif')
         view = ui.LayoutView(timeout=None)
-        view.add_item(ui.Container(ui.MediaGallery(discord.MediaGalleryItem(media='attachment://image.gif')), accent_colour=ACCENT))
+        view.add_item(ui.Container(ui.TextDisplay('### Image to GIF'), ui.Separator(),
+                                   ui.MediaGallery(discord.MediaGalleryItem(media='attachment://image.gif'))))
         try:
             await ctx.send(view=view, file=file)
         finally:

@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 
 from cogs.errors import Errors
-from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, CommandSearch, DetailToggle, SearchButton, UsageHelpButton,
+from cogs.help import (HELP_ACCENT, CategorySelect, CommandCloseButton, CommandNavButton, DetailToggle, SearchButton, UsageHelpButton,
                        category_view, command_categories, command_view, main_panel, show_usage, usage_view)
 from utils.ui import ACCENT, error, success
 from utils import emojis as E
@@ -64,7 +64,8 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('> -# Commands · `3`', payload)
         self.assertIn('Experience the ultimate Discord bot', payload)
         self.assertEqual(len(children(panel, SearchButton)), 0)
-        self.assertEqual(panel.children[0].accent_colour, ACCENT)
+        self.assertEqual(panel.children[0].accent_colour, HELP_ACCENT)
+        self.assertEqual(HELP_ACCENT, ACCENT)
         select = children(panel, CategorySelect)[0]
         self.assertLessEqual(len(select.options), 25)
         self.assertEqual(next(x for x in select.options if x.value == 'Moderation').description, '2 commands')
@@ -76,11 +77,8 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
             'Last.fm', 'Security', 'Fun', 'Economy', 'Voice', 'Manipulation', 'Music'])
         self.assertEqual(sum(len(v) for v in command_categories(self.bot).values()), 2)
 
-    async def test_search_remains_available_from_categories(self):
-        button = children(category_view(self.ctx, 'Moderation'), SearchButton)[0]
-        interaction = SimpleNamespace(response=SimpleNamespace(send_modal=AsyncMock()))
-        await button.callback(interaction)
-        self.assertIsInstance(interaction.response.send_modal.await_args.args[0], CommandSearch)
+    async def test_categories_have_no_search_button(self):
+        self.assertEqual(children(category_view(self.ctx, 'Moderation'), SearchButton), [])
 
     async def test_help_invite_uses_the_configured_bot_url(self):
         with patch('cogs.help.INVITE_URL', 'https://discord.com/oauth2/authorize?client_id=123&scope=bot'):
@@ -158,6 +156,8 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         from utils import emojis
         self.assertIn(f'{emojis.TICK} · Saved', contents(success('Saved')))
         self.assertIn(f'{emojis.CROSS} · Failed', contents(error('Failed')))
+        self.assertEqual(success('Saved').to_components()[0]['accent_color'], 0x93DA6F)
+        self.assertEqual(error('Failed').to_components()[0]['accent_color'], 0xDC5260)
 
     async def test_custom_interface_emoji_are_used_in_their_screenshot_locations(self):
         values = {attr: f'<:liability_{slot}:{100000000000000000 + i}>'

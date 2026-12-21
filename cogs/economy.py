@@ -11,7 +11,7 @@ from discord import ui
 from discord.ext import commands
 
 from utils import db
-from utils.ui import box, error, success
+from utils.ui import box, error, neutral_box, success
 
 MAX_COINS = 2**53 - 1
 
@@ -77,7 +77,9 @@ class Economy(commands.Cog):
         async with self.transaction():
             wallet, bank = await self.account(target.id)
         name = discord.utils.escape_markdown(target.display_name)
-        await ctx.send(view=box(ui.TextDisplay(f'### {name}’s Balance\n**{wallet}** coins\n-# Bank: {bank}')),
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### {name}’s balance\n'
+            f'💰 **Wallet** `{wallet:,}` coins\n🏦 **Bank** `{bank:,}` coins\n'
+            f'**Total** `{wallet + bank:,}` coins\n-# User ID · `{target.id}`')),
                        allowed_mentions=discord.AllowedMentions.none())
 
     async def reward(self, ctx, kind, interval, amount):
@@ -98,7 +100,8 @@ class Economy(commands.Cog):
                 if kind == 'daily':
                     await self.conn.execute('INSERT INTO economy_objectives (user_id,day,daily) VALUES (?,?,1) '
                                             'ON CONFLICT(user_id,day) DO UPDATE SET daily=1', (ctx.author.id, now // 86400))
-                message, ok = f'You earned **{amount} coins**. Balance: **{wallet + amount}**.', True
+                message, ok = (f'**{kind.title()} reward**\nYou earned **{amount} coins**.\n'
+                               f'**Wallet** `{wallet + amount:,}` coins\n-# Available again <t:{now + interval}:R>'), True
         await ctx.send(view=success(message) if ok else error(message))
 
     @commands.command(name='daily')
@@ -204,7 +207,8 @@ class Economy(commands.Cog):
                 result = None
         if result:
             return await ctx.send(view=error(result))
-        await ctx.send(view=success(f'Transferred **{amount} coins** to **{discord.utils.escape_markdown(user.display_name)}**.'))
+        await ctx.send(view=success(f'Transferred **{amount} coins** to **{discord.utils.escape_markdown(user.display_name)}**.\n'
+                                    f'**Wallet** `{source - amount:,}` coins'), allowed_mentions=discord.AllowedMentions.none())
 
     async def move_bank(self, ctx, raw, deposit):
         async with self.transaction():
@@ -223,7 +227,9 @@ class Economy(commands.Cog):
                 result = amount
         if result is None:
             return await ctx.send(view=error('Enter an amount you can move, or `all`.'))
-        await ctx.send(view=success(f'{"Deposited" if deposit else "Withdrew"} **{result} coins**.'))
+        diff = -result if deposit else result
+        await ctx.send(view=success(f'{"Deposited" if deposit else "Withdrew"} **{result} coins**.\n'
+                                    f'**Wallet** `{wallet + diff:,}` · **Bank** `{bank - diff:,}`'))
 
     @commands.command(name='deposit', extras={'usage': 'deposit <amount|all>'})
     async def deposit(self, ctx, amount: str):
@@ -273,9 +279,10 @@ class Economy(commands.Cog):
                     await self.conn.execute('INSERT INTO economy_objectives (user_id,day,coinflip) VALUES (?,?,1) '
                                             'ON CONFLICT(user_id,day) DO UPDATE SET coinflip=1',
                                             (ctx.author.id, int(time.time()) // 86400))
-                message = f'{detail} · Balance: **{wallet + delta}** coins.'
+                message = f'{detail}\n**Wager** `{amount:,}` · **Change** `{delta:+,}`\nBalance: **{wallet + delta}** coins.'
                 ok = True
-        await ctx.send(view=success(message) if ok else error(message))
+        view = success(message) if ok and delta >= 0 else neutral_box(ui.TextDisplay(message)) if ok else error(message)
+        await ctx.send(view=view)
 
     @commands.command(name='bet', extras={'usage': 'bet <amount>'})
     async def bet(self, ctx, amount: int):

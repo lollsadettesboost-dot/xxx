@@ -156,7 +156,19 @@ Da sapere:
 
 <!-- coderabbit-ai-generated-section:v1:0be7a92f9e12f04bc33b6307bd75b01e98fc87fe884d347375ade2e945fd54f5 -->
 
-- Help: pannello con banner liability, categorie e conteggi dei comandi caricati; `help (command)` apre la scheda navigabile. Gli errori di sintassi mostrano un pulsante Help. Il colore predefinito è bianco e si può cambiare con `ACCENT_COLOR`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:baf5031dea24ef3f42f52bae0f35b452828e7656d6fe66ff3fc64eb291ffc900 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4b303c16c7bb2cfdfb61d657d506c429924c0888f8003c8367d6701709d82e77 -->
+
+- Help: pannello con banner liability, categorie e conteggi dei comandi caricati; `help (command)` apre la scheda navigabile. Gli errori di sintassi mostrano un pulsante Help. Il colore predefinito è bianco e si può cambiare con `ACCENT_COLOR`. Successi ed errori hanno colori dedicati.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

@@ -11,7 +11,7 @@ from discord.ext import commands
 
 from cogs.texttools import TextTools
 from utils.funtools import FUN_TEXT_COMMANDS, GENERATOR_COMMANDS, USER_FUN_COMMANDS, user_fun
-from utils.ui import box, error
+from utils.ui import box, error, neutral_box
 
 
 class FunTools(commands.Cog):
@@ -32,14 +32,16 @@ class FunTools(commands.Cog):
     def _register_user(self, name, description):
         async def run(ctx, target: discord.User = None):
             result = user_fun(name, target or ctx.author)
-            await ctx.send(view=box(ui.TextDisplay(result[:3500])), allowed_mentions=discord.AllowedMentions.none())
+            await ctx.send(view=neutral_box(ui.TextDisplay(f'### {name.title()}\n-# {description}'), ui.Separator(),
+                                            ui.TextDisplay(result[:3500])), allowed_mentions=discord.AllowedMentions.none())
         self.bot.add_command(commands.Command(run, name=name, help=description,
                                               extras={'perm': 'None', 'usage': f'{name} [@user]'}))
         self.registered.append(name)
 
     def _register(self, name, description, generator):
         async def run(ctx):
-            await ctx.send(view=box(ui.TextDisplay(str(generator())[:3500])), allowed_mentions=discord.AllowedMentions.none())
+            await ctx.send(view=neutral_box(ui.TextDisplay(f'### {name.title()}\n-# {description}'), ui.Separator(),
+                                            ui.TextDisplay(str(generator())[:3500])), allowed_mentions=discord.AllowedMentions.none())
         self.bot.add_command(commands.Command(run, name=name, help=description, extras={'perm': 'None', 'usage': name}))
         self.registered.append(name)
 
@@ -69,7 +71,8 @@ class FunTools(commands.Cog):
         """Roll a die with the chosen number of sides."""
         if not 1 <= sides <= 1_000_000_000:
             return await ctx.send(view=error('Choose between 1 and 1,000,000,000 sides.'))
-        await ctx.send(view=box(ui.TextDisplay(f'You rolled **{random.randint(1, sides)}** (d{sides}).')))
+        result = random.randint(1, sides)
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### 🎲 Roll\n**Result** `{result}`\n**Die** `d{sides}`')))
 
     @commands.command(name='dice', extras={'perm': 'None', 'usage': 'dice [count]d[sides]'})
     async def dice(self, ctx, notation: str = '1d6'):
@@ -81,7 +84,8 @@ class FunTools(commands.Cog):
         if not 1 <= count <= 20 or not 1 <= sides <= 1_000_000_000:
             return await ctx.send(view=error('Choose 1–20 dice and 1–1,000,000,000 sides.'))
         rolls = [random.randint(1, sides) for _ in range(count)]
-        await ctx.send(view=box(ui.TextDisplay(f'Rolled **{notation}**: {rolls} = **{sum(rolls)}**')))
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### 🎲 Dice\n**Roll** `{notation}`\n'
+                                                       f'**Results** {rolls}\n**Total** `{sum(rolls)}`')))
 
     @commands.command(name='rps', extras={'perm': 'None', 'usage': 'rps <rock|paper|scissors>'})
     async def rps(self, ctx, choice: str):
@@ -92,7 +96,8 @@ class FunTools(commands.Cog):
             return await ctx.send(view=error('Choose rock, paper or scissors.'))
         bot = random.choice(tuple(beats))
         result = "It's a tie!" if choice == bot else 'You win!' if beats[choice] == bot else 'You lose!'
-        await ctx.send(view=box(ui.TextDisplay(f'You: **{choice}** · Me: **{bot}** — {result}')))
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Rock, paper, scissors\n**You** `{choice}`\n'
+                                                       f'**Bot** `{bot}`\n\n**{result}**')))
 
     @commands.command(name='quickpoll', extras={'perm': 'None', 'usage': 'quickpoll <question>'})
     async def quickpoll(self, ctx, *, question: str):
@@ -109,7 +114,9 @@ class FunTools(commands.Cog):
         """Choose a random number in an inclusive range."""
         if minimum > maximum or max(abs(minimum), abs(maximum)) > 2**53 - 1:
             return await ctx.send(view=error('Choose a valid range.'))
-        await ctx.send(view=box(ui.TextDisplay(f'**{random.randint(minimum, maximum)}**')))
+        result = random.randint(minimum, maximum)
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Random number\n**Result** `{result}`\n'
+                                                       f'**Range** `{minimum}`–`{maximum}`')))
 
     @commands.command(name='flag', extras={'usage': 'flag <country>'})
     async def flag(self, ctx, *, country: str):
@@ -119,7 +126,7 @@ class FunTools(commands.Cog):
         flag = flags.get(country.strip().casefold())
         if not flag:
             return await ctx.send(view=error('Country not found in the quick list.'))
-        await ctx.send(view=box(ui.TextDisplay(f'{flag} **{discord.utils.escape_markdown(country)}**')),
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Country flag\n{flag} **{discord.utils.escape_markdown(country)}**')),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='flags')
@@ -151,7 +158,7 @@ class FunTools(commands.Cog):
         score = random.randint(0, 100)
         bar = '█' * (score // 10) + '░' * (10 - score // 10)
         names = f'{discord.utils.escape_markdown(first.display_name)} · {discord.utils.escape_markdown(second.display_name)}'
-        await ctx.send(view=box(ui.TextDisplay(f'### Ship\n**{names}**\n{bar} **{score}%**')),
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Compatibility\n**{names}**\n{bar} **{score}%**\n-# For fun only.')),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='password', extras={'usage': 'password [length]'})

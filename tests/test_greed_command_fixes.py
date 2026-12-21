@@ -50,6 +50,7 @@ class GreedCommandFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.fetchone('SELECT reason FROM afk WHERE guild_id=? AND user_id=?', 1, 2))[0], 'AFK')
         view = self.ctx.send.await_args.kwargs['view']
         self.assertIsInstance(view, AfkView)
+        self.assertEqual(view.to_components()[0]['accent_color'], 0x93DA6F)
         await Misc.afk_cmd.callback(cog, self.ctx)
         self.assertIsNone(await db.fetchone('SELECT 1 FROM afk'))
         self.assertIn('no longer AFK', payload(self.ctx.send.await_args.kwargs['view']))
