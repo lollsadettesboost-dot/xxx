@@ -108,7 +108,7 @@ class PresenceAndCommandTests(unittest.IsolatedAsyncioTestCase):
             await Utility.invite.callback(Utility(SimpleNamespace(user=user)), ctx)
         buttons = [item for item in ctx.send.await_args.kwargs['view'].walk_children()
                    if isinstance(item, discord.ui.Button)]
-        url = next(button.url for button in buttons if button.label == 'Invite Now')
+        url = next(button.url for button in buttons if button.label == 'Invite')
         self.assertIn('scope=bot', url)
         self.assertNotIn('applications.commands', url)
 

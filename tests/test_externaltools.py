@@ -159,6 +159,32 @@ class ExternalToolTests(unittest.IsolatedAsyncioTestCase):
         await ExternalTools.roblox.callback(self.cog, self.ctx, 'Builder')
         self.assertIn('roblox.com/users/123/profile', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
+    async def test_weather_forecast_uses_provider_data_and_owned_toggle(self):
+        import discord
+        self.ctx.author = SimpleNamespace(id=7)
+        current = {'weatherDesc': [{'value': 'Clear'}], 'weatherIconUrl': [{'value': 'https://cdn.worldweatheronline.com/icon.png'}],
+                   'temp_C': '7', 'temp_F': '45', 'FeelsLikeC': '5', 'humidity': '88', 'windspeedKmph': '4', 'visibility': '10'}
+        area = {'areaName': [{'value': 'Milan'}], 'region': [{'value': 'Lombardia'}], 'country': [{'value': 'Italy'}]}
+        days = [{'date': '2026-12-21', 'mintempC': '4', 'maxtempC': '9', 'hourly': [{'chanceofrain': '83'}],
+                 'astronomy': [{'sunrise': '08:00 AM', 'sunset': '04:42 PM'}]},
+                {'date': '2026-12-22', 'mintempC': '2', 'maxtempC': '7',
+                 'hourly': [{'time': '1200', 'weatherDesc': [{'value': 'Haze'}]}]}]
+        self.cog.get_json = AsyncMock(return_value={'current_condition': [current], 'nearest_area': [area], 'weather': days})
+        await ExternalTools.weather.callback(self.cog, self.ctx, city='Milan')
+        view = self.ctx.send.await_args.kwargs['view']
+        text = str(view.to_components())
+        self.assertIn('83%` hourly rain chance', text)
+        self.assertIn('cdn.worldweatheronline.com/icon.png', text)
+        self.assertIn('**Next days**', text)
+        denied = SimpleNamespace(user=SimpleNamespace(id=8), response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(denied))
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        button = next(item for item in view.walk_children() if isinstance(item, discord.ui.Button))
+        await button.callback(interaction)
+        result = str(interaction.response.edit_message.await_args.kwargs['view'].to_components())
+        self.assertIn('**Tuesday**', result)
+        self.assertIn('Haze', result)
+
     async def test_qr_is_generated_locally(self):
         import io
         from PIL import Image

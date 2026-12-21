@@ -116,7 +116,7 @@ def render(tab, v):
     days = max(v["days"], 1)
 
     if tab == "messages":
-        _header(img, d, "Messages", bn, ba)
+        _header(img, d, "Messages", v['guild_name'], v['guild_icon'])
         # row 1: three cards
         cw, gap, x, y, h = 360, 20, 36, 112, 232
         _rr(d, (x, y, x + cw, y + h))
@@ -127,15 +127,14 @@ def render(tab, v):
         x2 = x + cw + gap
         _rr(d, (x2, y, x2 + cw, y + h))
         _text(d, (x2 + 20, y + 26), "Messages", 18, TXT, True, "lm")
-        _stat_row(d, x2 + 16, y + 52, cw - 32, P, fmt(v["msgs"]), "messages")
-        _stat_row(d, x2 + 16, y + 108, cw - 32, "AVG", fmt3(v["msgs"] / days), "per day")
-        _stat_row(d, x2 + 16, y + 164, cw - 32, "TOTAL", fmt(v["msgs_total"]), "messages")
         x3 = x2 + cw + gap
         _rr(d, (x3, y, x3 + cw - 4, y + h))
         _text(d, (x3 + 20, y + 26), "Daily Average", 18, TXT, True, "lm")
-        _stat_row(d, x3 + 16, y + 52, cw - 36, P, fmt3(v["msgs"] / days), "/ day")
-        _stat_row(d, x3 + 16, y + 108, cw - 36, "AVG", fmt3(v["msgs"] / days), "/ day")
-        _stat_row(d, x3 + 16, y + 164, cw - 36, "TOTAL", fmt(v["msgs_total"]), "messages")
+        for index, span in enumerate((1, 7, 30)):
+            count = v['period_counts'][span]
+            average = f'{count / span:.1f}'.rstrip('0').rstrip('.')
+            _stat_row(d, x2 + 16, y + 52 + index * 56, cw - 32, f'{span}D', fmt(count), 'messages')
+            _stat_row(d, x3 + 16, y + 52 + index * 56, cw - 36, f'{span}D', average, '/ day')
         # row 2: two lists
         y2, h2, w2 = 364, 250, 556
         for k, (title, rows) in enumerate((("Top Message Members", v["top_members"]), ("Top Message Channels", v["top_channels"]))):
@@ -176,7 +175,7 @@ def render(tab, v):
         _text(d, (552, y2 + 26), "Activity trend", 18, TXT, True, "lm")
         _chart(d, (548, y2 + 46, W - 52, y2 + h2 - 14), v["labels"], [(BLUE, v["s_msgs"])], fill_first=True)
     elif tab == "activity":
-        _header(img, d, "Activity", bn, ba, "~")
+        _header(img, d, "Activity", v['guild_name'], v['guild_icon'], "~")
         lx = W - 36
         for lab, col in (("Voice", GOLD), ("Member Changes", PINK), ("Messages", BLUE)):
             tw = d.textlength(lab, font=_font(14))
@@ -185,7 +184,7 @@ def render(tab, v):
             lx -= tw + 46
         _chart(d, (36, 112, W - 36, H - 78), v["labels"], [(BLUE, v["s_msgs"]), (PINK, v["s_mem"]), (GOLD, v["s_voice"])])
     else:
-        _header(img, d, "Membership", bn, ba, "~")
+        _header(img, d, "Membership", v['guild_name'], v['guild_icon'], "~")
         lx = W - 36
         for lab, col, tot in (("Leaves", PINK, v["leaves"]), ("Joins", GREEN, v["joins"])):
             t = f"{tot}"
@@ -196,6 +195,7 @@ def render(tab, v):
             d.rounded_rectangle((lx, 46, lx + 12, 58), 3, fill=col)
             lx -= 34
         _chart(d, (36, 112, W - 36, H - 78), v["labels"], [(GREEN, v["s_joins"]), (PINK, v["s_leaves"])])
+    _text(d, (36, H - 40), f'Server Lookback: Last {days} days  —  Timezone: UTC', 12, SUB, False, 'lm')
     _footer(img, d, bn, ba)
     out = io.BytesIO()
     img.save(out, "PNG")

@@ -12,6 +12,15 @@ from utils.pagination import ResultsView
 from utils.ui import box, error
 
 
+async def send_role_list(ctx):
+    roles = sorted((r for r in ctx.guild.roles if not r.is_default()), key=lambda r: r.position, reverse=True)
+    name = discord.utils.escape_mentions(discord.utils.escape_markdown(ctx.guild.name))
+    entries = [f'`{index:02}` {role.mention}{E.UI_SEPARATOR}`{role.id}`'
+               for index, role in enumerate(roles, 1)]
+    await ctx.send(view=ResultsView(ctx, f'Roles in {name}', f'{len(roles)} roles', entries),
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
 class ServerExtras(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -57,12 +66,7 @@ class ServerExtras(commands.Cog):
     @commands.command(name='rolelist')
     async def rolelist(self, ctx):
         """List roles by position."""
-        roles = sorted((r for r in ctx.guild.roles if not r.is_default()), key=lambda r: r.position, reverse=True)
-        name = discord.utils.escape_mentions(discord.utils.escape_markdown(ctx.guild.name))
-        entries = [f'`{index:02}` {role.mention}{E.UI_SEPARATOR}`{role.id}`'
-                   for index, role in enumerate(roles, 1)]
-        await ctx.send(view=ResultsView(ctx, f'Roles in {name}', f'{len(roles)} roles', entries),
-                       allowed_mentions=discord.AllowedMentions.none())
+        await send_role_list(ctx)
 
     @commands.command(name='textchannels')
     async def textchannels(self, ctx):

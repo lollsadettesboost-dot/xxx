@@ -2,13 +2,17 @@
 import asyncio
 import colorsys
 import datetime
+import io
 import re
 import unicodedata
 
 import discord
 from discord import ui
 from discord.ext import commands
+from PIL import Image
 
+from cogs.serverextras import send_role_list
+from utils import emojis as E
 from utils.ui import box, error, neutral_box, sep
 from utils.pagination import ResultsView
 
@@ -16,6 +20,70 @@ from utils.pagination import ResultsView
 async def display(ctx, title, content):
     await ctx.send(view=neutral_box(ui.TextDisplay(f'### {title}\n{content}'[:3900])),
                    allowed_mentions=discord.AllowedMentions.none())
+
+
+class ColorView(ui.LayoutView):
+    def __init__(self, owner_id, number, title, *, expanded=False, image=True):
+        super().__init__(timeout=600)
+        self.owner_id, self.number, self.title, self.expanded, self.image = owner_id, number, title, expanded, image
+        red, green, blue = number >> 16, (number >> 8) & 255, number & 255
+        hue, lightness, saturation = colorsys.rgb_to_hls(red / 255, green / 255, blue / 255)
+        text = (f'**Hex** `#{number:06X}`\n**RGB** `{red}, {green}, {blue}`\n'
+                f'**HSL** `{round(hue * 360)}°, {round(saturation * 100)}%, {round(lightness * 100)}%`\n'
+                f'**Number** `{number}`')
+        toggle = ui.Button(emoji=E.UI_COLLAPSE if expanded else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
+        toggle.callback = self.toggle
+        details = '**Shades**\n-# Lighter and darker versions'
+        shade_text = ''
+        if expanded:
+            shades = self.shades(number)
+            websafe = tuple(round(channel / 51) * 51 for channel in (red, green, blue))
+            shade_text = ' '.join(f'`#{r:02X}{g:02X}{b:02X}`' for r, g, b in shades)
+            shade_text += f'\n-# Closest websafe color `#{websafe[0]:02X}{websafe[1]:02X}{websafe[2]:02X}`'
+        children = []
+        if image:
+            children.append(ui.MediaGallery(discord.MediaGalleryItem(media='attachment://color.png')))
+        children.extend((ui.TextDisplay(f'### {title}'), ui.TextDisplay(text),
+                         ui.Section(ui.TextDisplay(details), accessory=toggle)))
+        if image and expanded:
+            children.append(ui.MediaGallery(*(discord.MediaGalleryItem(media=f'attachment://shade-{index}.png')
+                                               for index in range(4))))
+        if expanded:
+            children.append(ui.TextDisplay(shade_text))
+        self.add_item(ui.Container(*children, accent_colour=number))
+
+    @staticmethod
+    def shades(number):
+        rgb = (number >> 16, (number >> 8) & 255, number & 255)
+        return [tuple(int(channel * (1 - amount) + target * amount + 0.5) for channel in rgb)
+                for target, amount in ((255, .4), (255, .2), (0, .2), (0, .4))]
+
+    @staticmethod
+    def file(rgb, filename, size):
+        image = io.BytesIO()
+        Image.new('RGB', size, rgb).save(image, format='PNG')
+        image.seek(0)
+        return discord.File(image, filename=filename)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    async def toggle(self, interaction):
+        expanded = not self.expanded
+        attachments = []
+        if self.image:
+            rgb = (self.number >> 16, (self.number >> 8) & 255, self.number & 255)
+            attachments.append(self.file(rgb, 'color.png', (512, 128)))
+            if expanded:
+                attachments.extend(self.file(rgb, f'shade-{index}.png', (256, 256))
+                                   for index, rgb in enumerate(self.shades(self.number)))
+        await interaction.response.edit_message(
+            view=ColorView(self.owner_id, self.number, self.title, expanded=expanded, image=self.image),
+            attachments=attachments,
+            allowed_mentions=discord.AllowedMentions.none())
 
 
 class ExtraInfo(commands.Cog):
@@ -126,22 +194,38 @@ class ExtraInfo(commands.Cog):
                  f'-# {unicodedata.name(ch, "Unknown")}' for ch in value[:10]]
         await display(ctx, 'Characters', f'{len(value[:10])} of {len(value)} characters\n' + '\n'.join(lines))
 
-    @commands.command(name='color', extras={'usage': 'color <hex>'})
-    async def color(self, ctx, value: str):
-        """Show a hexadecimal colour as RGB and decimal values."""
-        value = value.removeprefix('#')
-        if not re.fullmatch(r'[0-9a-fA-F]{6}', value):
+    @commands.command(name='color', extras={'usage': 'color [hex|member]'})
+    async def color(self, ctx, value: str = None):
+        """Show your display color, a member's color, or a hexadecimal color."""
+        target = None
+        if value is None:
+            target = ctx.author
+        elif re.fullmatch(r'#?[0-9a-fA-F]{6}', value):
+            number = int(value.removeprefix('#'), 16)
+        elif getattr(ctx, 'guild', None) and not value.startswith('#'):
+            try:
+                target = await commands.MemberConverter().convert(ctx, value)
+            except commands.BadArgument:
+                return await ctx.send(view=error('Enter a six-digit hexadecimal colour or a valid member.'))
+        else:
             return await ctx.send(view=error('Enter a six-digit hexadecimal colour.'))
-        number = int(value, 16)
-        red, green, blue = number >> 16, (number >> 8) & 255, number & 255
-        hue, lightness, saturation = colorsys.rgb_to_hls(red / 255, green / 255, blue / 255)
-        content = (f'### Colour · #{value.upper()}\n**Hex** `#{value.upper()}`\n'
-                   f'**RGB** `{red}, {green}, {blue}`\n'
-                   f'**HSL** `{round(hue * 360)}°, {round(saturation * 100)}%, {round(lightness * 100)}%`\n'
-                   f'**Decimal** `{number}`')
-        view = ui.LayoutView(timeout=None)
-        view.add_item(ui.Container(ui.TextDisplay(content), accent_colour=number))
-        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        if target is not None:
+            colour = getattr(target, 'display_color', None) or getattr(target, 'color', None)
+            if colour is None:
+                return await ctx.send(view=error('Your display color is unavailable here.'))
+            number = colour.value
+            name = discord.utils.escape_mentions(discord.utils.escape_markdown(target.display_name))
+            title = f"{name}'s color"
+        else:
+            title = 'Color'
+        view = ColorView(ctx.author.id, number, title)
+        try:
+            await ctx.send(view=view, file=ColorView.file((number >> 16, (number >> 8) & 255, number & 255),
+                                                        'color.png', (512, 128)),
+                           allowed_mentions=discord.AllowedMentions.none())
+        except discord.Forbidden:
+            await ctx.send(view=ColorView(ctx.author.id, number, title, image=False),
+                           allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='hex', extras={'usage': 'hex <colour>'})
     async def hex(self, ctx, *, colour: str):
@@ -346,7 +430,7 @@ class ExtraInfo(commands.Cog):
         await ctx.send(view=ResultsView(ctx, 'Server boosters', f'{len(members)} boosters', lines),
                        allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name='roleall', aliases=['roles'])
+    @commands.command(name='roleall')
     @commands.guild_only()
     async def roleall(self, ctx):
         """List server roles and member counts."""
@@ -357,6 +441,12 @@ class ExtraInfo(commands.Cog):
                  for i, role in enumerate(roles, 1)]
         await ctx.send(view=ResultsView(ctx, 'Server roles', f'{len(roles)} roles', lines),
                        allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name='roles')
+    @commands.guild_only()
+    async def roles(self, ctx):
+        """List server roles by position with their IDs."""
+        await send_role_list(ctx)
 
     @commands.command(name='inrole', extras={'usage': 'inrole <role>'})
     @commands.guild_only()

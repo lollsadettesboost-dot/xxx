@@ -751,6 +751,19 @@ class Moderation(commands.Cog):
     @commands.command(name="roleinfo", aliases=["ri"], extras={"perm": "None", "usage": "roleinfo <@role>"})
     async def roleinfo(self, ctx, *, role: discord.Role):
         """View information about a role."""
+        colour = str(role.colour).upper() if role.colour.value else 'none'
+        text = (f'### {role.mention}\n**Color** `{colour}`\n'
+                f'**Position** `{role.position}` of `{len(ctx.guild.roles)}`\n'
+                f'**Created** {discord.utils.format_dt(role.created_at, "D")} — '
+                f'{discord.utils.format_dt(role.created_at, "R")}')
+        view = ui.LayoutView(timeout=None)
+        view.add_item(ui.Container(ui.TextDisplay(text), ui.Separator(), ui.TextDisplay(f'-# ID `{role.id}`'),
+                                   accent_colour=role.colour if role.colour.value else ACCENT))
+        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="roledetails", extras={"perm": "None", "usage": "roledetails <@role>"})
+    async def roledetails(self, ctx, *, role: discord.Role):
+        """View the detailed role card and expand its permissions."""
         await ctx.send(view=RoleInfoView(ctx, role), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="roleicon", extras={"perm": "Manage Roles", "usage": "roleicon <@role> <emoji|attachment>"})

@@ -1,5 +1,6 @@
 """Public lookup and entertainment services used by source commands."""
 import asyncio
+import datetime
 import html
 import io
 import json
@@ -104,6 +105,36 @@ class BibleView(ui.LayoutView):
             return await interaction.followup.send('A verse is unavailable right now.', ephemeral=True)
         await interaction.message.edit(view=BibleView(self.cog, self.owner_id, data),
                                        allowed_mentions=discord.AllowedMentions.none())
+
+
+class WeatherView(ui.LayoutView):
+    def __init__(self, owner_id, text, forecasts, *, icon=None, expanded=False):
+        super().__init__(timeout=600)
+        self.owner_id, self.text, self.forecasts, self.icon, self.expanded = owner_id, text, forecasts, icon, expanded
+        header = ui.TextDisplay(text)
+        if icon:
+            header = ui.Section(header, accessory=ui.Thumbnail(media=icon))
+        children = [header]
+        if forecasts:
+            toggle = ui.Button(emoji=E.UI_COLLAPSE if expanded else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
+            toggle.callback = self.toggle
+            children.append(ui.Section(ui.TextDisplay('**Next days**\n-# View the forecast'), accessory=toggle))
+            if expanded:
+                children.append(ui.TextDisplay('\n'.join(forecasts)))
+        children.append(ui.TextDisplay('-# From [wttr.in](https://wttr.in/)'))
+        self.add_item(ui.Container(*children, accent_colour=ACCENT))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    async def toggle(self, interaction):
+        await interaction.response.edit_message(view=WeatherView(self.owner_id, self.text, self.forecasts,
+                                                                icon=self.icon, expanded=not self.expanded),
+                                                allowed_mentions=discord.AllowedMentions.none())
+
 
 LOL_REGIONS = {'na1': 'americas', 'br1': 'americas', 'la1': 'americas', 'la2': 'americas',
                'euw1': 'europe', 'eun1': 'europe', 'tr1': 'europe', 'ru': 'europe', 'me1': 'europe',
@@ -587,6 +618,12 @@ class ExternalTools(commands.Cog):
         today = days[0] if days and isinstance(days[0], dict) else {}
         if today.get('mintempC') is not None and today.get('maxtempC') is not None:
             text += f"\n**Today** `{safe(today['mintempC'])}°C` to `{safe(today['maxtempC'])}°C`"
+            hourly = today.get('hourly') if isinstance(today.get('hourly'), list) else []
+            chances = [int(item['chanceofrain']) for item in hourly if isinstance(item, dict)
+                       and len(str(item.get('chanceofrain', ''))) <= 3
+                       and str(item.get('chanceofrain', '')).isdigit() and int(item['chanceofrain']) <= 100]
+            if chances:
+                text += f', up to `{max(chances)}%` hourly rain chance'
         text += (f"\n**Wind** `{safe(current.get('windspeedKmph'))} km/h` · "
                  f"**Humidity** `{safe(current.get('humidity'))}%`")
         if current.get('visibility') is not None:
@@ -595,8 +632,29 @@ class ExternalTools(commands.Cog):
         sun = astronomy[0] if astronomy and isinstance(astronomy[0], dict) else {}
         if sun.get('sunrise') and sun.get('sunset'):
             text += f"\n**Sunrise** `{safe(sun['sunrise'])}` · **Sunset** `{safe(sun['sunset'])}`"
-        text += '\n-# From [wttr.in](https://wttr.in/)'
-        await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
+        forecasts = []
+        for day in days[1:3]:
+            if not isinstance(day, dict) or day.get('mintempC') is None or day.get('maxtempC') is None:
+                continue
+            try:
+                label = datetime.date.fromisoformat(day['date']).strftime('%A')
+            except (KeyError, TypeError, ValueError):
+                continue
+            hours = day.get('hourly') if isinstance(day.get('hourly'), list) else []
+            valid = [item for item in hours if isinstance(item, dict)]
+            midday = next((item for item in valid if str(item.get('time')) == '1200'), valid[len(valid) // 2] if valid else {})
+            detail = first_value(midday, 'weatherDesc')
+            forecasts.append(f"**{label}** `{safe(day['mintempC'])}°C` to `{safe(day['maxtempC'])}°C` · {safe(detail)}")
+        icon_value = first_value(current, 'weatherIconUrl')
+        try:
+            parsed = urlsplit(icon_value)
+            icon = (icon_value if parsed.scheme == 'https' and parsed.hostname == 'cdn.worldweatheronline.com'
+                    and not parsed.username and not parsed.password else None)
+        except ValueError:
+            icon = None
+        owner_id = getattr(getattr(ctx, 'author', None), 'id', None)
+        await ctx.send(view=WeatherView(owner_id, text, forecasts, icon=icon),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='urban', aliases=['urbandictionary'], extras={'usage': 'urban <word>'})
     async def urban(self, ctx, *, word: str):

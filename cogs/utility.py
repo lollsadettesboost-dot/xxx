@@ -116,6 +116,33 @@ class AboutView(Owned):
         return v
 
 
+def bot_info_view(cog, bot):
+    """Present live Liability metrics in the compact bot information card."""
+    count = sum(1 for _ in bot.walk_commands())
+    members = sum(guild.member_count or 0 for guild in bot.guilds)
+    shards = getattr(bot, 'shard_count', None) or 1
+    name = discord.utils.escape_mentions(discord.utils.escape_markdown(bot.user.name))
+    header = (f'## {name}\nDeveloped and maintained by [l]({COMMUNITY_URL})\n'
+              f'-# `{count:,}` commands across `{shards:,}` {"shard" if shards == 1 else "shards"}')
+    fields = (f'### Bot\n{E.UI_INFO_USERS} **Users** `{members:,}`\n'
+              f'{E.UI_INFO_SERVERS} **Servers** `{len(bot.guilds):,}`\n'
+              f'{E.UI_INFO_CREATED} **Created** <t:{int(bot.user.created_at.timestamp())}:R>\n'
+              f'### System\n{E.UI_INFO_LATENCY} **Latency** `{round(bot.latency * 1000)}ms`\n'
+              f'{E.UI_INFO_LAUNCHED} **Launched** <t:{int(cog.started)}:R>\n'
+              f'{E.UI_INFO_CLUSTERS} **Clusters** Unavailable\n'
+              f'{E.UI_INFO_RESTARTED} **Restarted** <t:{int(cog.started)}:R>')
+    footer = (f'-# discord.py v{discord.__version__} · Python v{platform.python_version()}\n'
+              '-# Users are counted per server; members in multiple servers are counted more than once.')
+    support = COMMUNITY_URL if SUPPORT_URL.rstrip('/') == 'https://discord.com' else SUPPORT_URL
+    website = os.getenv('WEBSITE_URL', '').strip() or (SOURCE_URL if SOURCE_URL != SUPPORT_URL else '')
+    buttons = [ui.Button(label='Support', emoji=E.UI_INFO_SUPPORT, url=support, style=discord.ButtonStyle.link)]
+    buttons.append(ui.Button(label='Website', emoji=E.UI_INFO_WEBSITE, url=website, style=discord.ButtonStyle.link)
+                   if website else ui.Button(label='Website', emoji=E.UI_INFO_WEBSITE,
+                                             style=discord.ButtonStyle.secondary, disabled=True))
+    return box(ui.Section(ui.TextDisplay(header), accessory=ui.Thumbnail(media=bot.user.display_avatar.url)),
+               sep(), ui.TextDisplay(fields), sep(), ui.TextDisplay(footer), ui.ActionRow(*buttons))
+
+
 class UserCard(ui.LayoutView):
     """User information and image pages with private navigation."""
     def __init__(self, ctx, bot, user, page='info', *, banner_url=None, expanded=()):
@@ -173,7 +200,9 @@ class UserCard(ui.LayoutView):
                 children = [ui.TextDisplay(f'# {name}\'s {title}'),
                             ui.MediaGallery(discord.MediaGalleryItem(media=image_url)), sep()]
             else:
-                children = [ui.TextDisplay(f'{E.UI_WARNING} **{name}** has no banner.'), sep()]
+                mention = getattr(self.ctx.author, 'mention', '')
+                lead = f'{mention} · ' if mention else ''
+                children = [ui.TextDisplay(f'{E.UI_WARNING} {lead}{name} does not have a banner'), sep()]
             controls = []
             if self.page != 'avatar':
                 controls.append(self._button('Avatar', 'avatar'))
@@ -471,23 +500,47 @@ class Utility(commands.Cog):
     async def membercount(self, ctx):
         """Show the server member count."""
         g = ctx.guild
-        bots = sum(m.bot for m in g.members)
         title = discord.utils.escape_mentions(discord.utils.escape_markdown(g.name))
+        if not getattr(g, 'chunked', False) and callable(getattr(g, 'chunk', None)):
+            try:
+                await asyncio.wait_for(g.chunk(cache=True), timeout=8)
+            except (discord.DiscordException, asyncio.TimeoutError, OSError):
+                pass
         complete = getattr(g, 'chunked', False)
+        bots = sum(member.bot for member in g.members)
         total = g.member_count
-        breakdown = (f'{E.UI_MEMBERS} **Humans** `{max(0, total - bots):,}` · {E.UI_BOTS} **Bots** `{bots:,}`'
-                     if complete and total is not None else
-                     f'{E.UI_BOTS} **Cached bots** `{bots:,}`\n-# '
-                     + ('Total member count is unavailable.' if complete else 'Member cache is incomplete.'))
-        intents = getattr(getattr(ctx, 'bot', None), 'intents', None)
+        client = getattr(ctx, 'bot', self.bot)
+        intents = getattr(client, 'intents', None)
+        approximate = False
         if complete and getattr(intents, 'presences', False):
             online = sum(member.status != discord.Status.offline for member in g.members)
-            breakdown += f'\n{E.UI_ONLINE} `{online:,}` online · `{len(g.members) - online:,}` offline'
+        else:
+            online = getattr(g, 'approximate_presence_count', None)
+            if online is None and callable(getattr(client, 'fetch_guild', None)):
+                try:
+                    fetched = await asyncio.wait_for(client.fetch_guild(g.id, with_counts=True), timeout=8)
+                    online = fetched.approximate_presence_count
+                    if total is None:
+                        total = fetched.approximate_member_count
+                except (discord.DiscordException, asyncio.TimeoutError, OSError):
+                    pass
+            approximate = online is not None
+        if not isinstance(online, int) or isinstance(online, bool) or online < 0 or (total is not None and online > total):
+            online = None
+        offline = total - online if total is not None and online is not None else None
         total_text = f'{total:,}' if total is not None else 'Unknown'
-        content = f'# `{total_text}`\n-# members in **{title}**\n{breakdown}'
+        online_text = f'{online:,}' if online is not None else 'Unavailable'
+        offline_text = f'{offline:,}' if offline is not None else 'Unavailable'
+        breakdown = (f'{E.UI_ONLINE} {online_text} online  {E.UI_MEMBERS} {offline_text} offline  '
+                     f'{E.UI_BOTS} {bots:,} {"bots" if complete else "cached bots"}')
+        if approximate and online is not None:
+            breakdown += '\n-# Online and offline counts are approximate.'
+        if not complete:
+            breakdown += '\n-# Member cache is incomplete.'
+        content = f'# {total_text}\n-# members in **{title}**'
         icon = getattr(g, 'icon', None)
         body = ui.Section(ui.TextDisplay(content), accessory=ui.Thumbnail(media=str(icon.url))) if icon else ui.TextDisplay(content)
-        await ctx.send(view=neutral_box(body),
+        await ctx.send(view=box(body, sep(), ui.TextDisplay(breakdown)),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="boostcount", aliases=["boosts"], extras={"perm": "None"})
@@ -645,7 +698,7 @@ class Utility(commands.Cog):
         name = discord.utils.escape_mentions(discord.utils.escape_markdown(name))
         body = ui.Section(ui.TextDisplay(f'**{name}**\n> Invite **{name}** to your server'),
                           accessory=ui.Thumbnail(media=str(self.bot.user.display_avatar.url)))
-        await ctx.send(view=box(body, sep(), link_row(("Invite Now", invite, None), ("Support", SUPPORT_URL, None))),
+        await ctx.send(view=box(body, link_row(("Invite", invite, None))),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="vote", extras={"perm": "None"})
@@ -654,7 +707,7 @@ class Utility(commands.Cog):
         name = discord.utils.escape_mentions(discord.utils.escape_markdown(self.bot.user.name))
         body = ui.Section(ui.TextDisplay(f'**{name}**\nVote for **{name}** on top.gg to support the bot!'),
                           accessory=ui.Thumbnail(media=str(self.bot.user.display_avatar.url)))
-        await ctx.send(view=box(body, sep(), link_row(("Vote Now", VOTE_URL, None))),
+        await ctx.send(view=box(body, link_row(("Vote on top.gg", VOTE_URL, None))),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="report", extras={"perm": "None", "usage": "report <issue>"})
@@ -677,10 +730,15 @@ class Utility(commands.Cog):
         await ctx.send(view=neutral_box(ui.TextDisplay(f'### Community\n👥 **Members across servers** `{members:,}`\n'
             f'🗄️ **Servers** `{len(self.bot.guilds):,}`\n-# Members in multiple servers can be counted more than once.')))
 
-    @commands.command(name="about", aliases=["botinfo"], extras={"perm": "None"})
+    @commands.command(name="about", extras={"perm": "None"})
     async def about(self, ctx):
         """About the bot."""
         await ctx.send(view=AboutView(self, ctx).build("about"), allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="botinfo", extras={"perm": "None"})
+    async def botinfo(self, ctx):
+        """Show the bot's information and links."""
+        await ctx.send(view=bot_info_view(self, self.bot), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="uptime", extras={"perm": "None"})
     async def uptime(self, ctx):

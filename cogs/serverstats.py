@@ -1,4 +1,4 @@
-"""`stats` - server activity dashboard (image card, 4 tabs + period select)."""
+"""Server activity dashboard with four tabs and selectable command periods."""
 import time
 import asyncio
 import datetime
@@ -8,7 +8,7 @@ import discord
 from discord import ui
 from discord.ext import commands, tasks
 from utils import db
-from utils.ui import sep
+from utils.ui import error
 from utils.components import Owned
 from utils import statscard
 from utils import emojis as E
@@ -24,19 +24,12 @@ def day(offset=0):
 
 
 class StatsView(Owned):
-    def __init__(self, cog, ctx):
+    def __init__(self, cog, ctx, period='1M'):
         super().__init__(ctx)
-        self.cog, self.tab, self.period, self.busy = cog, "messages", "7D", False
+        self.cog, self.tab, self.period, self.busy = cog, "messages", period, False
 
     def build(self, fname):
-        sel = ui.Select(placeholder=PERIODS[self.period][0], options=[
-            discord.SelectOption(label=l, value=k, default=k == self.period) for k, (l, _) in PERIODS.items()], disabled=self.busy)
-
-        async def pick(i):
-            self.period = sel.values[0]
-            await self.refresh(i)
-        sel.callback = self.guard(pick)
-        r = ui.ActionRow()
+        v = ui.View(timeout=300)
         for t, emoji in TABS:
             b = ui.Button(emoji=getattr(E, emoji), style=discord.ButtonStyle.primary if t == self.tab else discord.ButtonStyle.secondary, disabled=self.busy)
 
@@ -46,10 +39,16 @@ class StatsView(Owned):
                     await self.refresh(i)
                 return self.guard(cb)
             b.callback = mk(t)
-            r.add_item(b)
-        v = ui.LayoutView(timeout=300)
-        v.add_item(ui.Container(ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{fname}")), sep(), ui.ActionRow(sel), r, accent_colour=0xFFFFFF))
+            v.add_item(b)
         return v
+
+    def caption(self):
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(self.ctx.guild.name))
+        days = PERIODS[self.period][1]
+        labels = {'messages': 'message analytics', 'overview': 'server overview',
+                  'activity': f'activity over the last {days} days',
+                  'membership': f'joins & leaves over the last {days} days'}
+        return f'-# {name} · {labels[self.tab]}'
 
     async def image(self):
         data = await self.cog.collect(self.ctx.guild, self.period)
@@ -60,7 +59,8 @@ class StatsView(Owned):
     async def refresh(self, i):
         await i.response.defer()
         fname, f = await self.image()
-        await i.message.edit(view=self.build(fname), attachments=[f])
+        await i.message.edit(content=self.caption(), view=self.build(fname), attachments=[f],
+                             allowed_mentions=discord.AllowedMentions.none())
 
 
 class ServerStats(commands.Cog, name="Server Stats"):
@@ -162,6 +162,10 @@ class ServerStats(commands.Cog, name="Server Stats"):
         q = lambda s, *a: db.fetchone(s, *a)
         msgs = (await q("SELECT COALESCE(SUM(n),0) FROM st_msg WHERE guild_id=? AND day>=?", g, start))[0]
         total = (await q("SELECT COALESCE(SUM(n),0) FROM st_msg WHERE guild_id=?", g))[0]
+        periods = await q('SELECT COALESCE(SUM(CASE WHEN day>=? THEN n ELSE 0 END),0), '
+                          'COALESCE(SUM(CASE WHEN day>=? THEN n ELSE 0 END),0), '
+                          'COALESCE(SUM(CASE WHEN day>=? THEN n ELSE 0 END),0) FROM st_msg WHERE guild_id=?',
+                          day(0), day(6), day(29), g)
         mem = await q("SELECT COALESCE(SUM(joins),0), COALESCE(SUM(leaves),0) FROM st_mem WHERE guild_id=? AND day>=?", g, start)
         voice = (await q("SELECT COALESCE(SUM(secs),0) FROM st_voice WHERE guild_id=? AND day>=?", g, start))[0]
         tm = await db.fetchall("SELECT user_id, SUM(n) s FROM st_msg WHERE guild_id=? AND day>=? GROUP BY user_id ORDER BY s DESC LIMIT 3", g, start)
@@ -185,7 +189,8 @@ class ServerStats(commands.Cog, name="Server Stats"):
         return {
             "period": period, "days": days, "bot_name": bot.name, "bot_av": await _avatar(bot.display_avatar.replace(size=64, format="png").url),
             "guild_name": guild.name, "guild_icon": icon, "members": guild.member_count or 0, "created": guild.created_at.strftime("%Y-%m-%d"),
-            "msgs": msgs, "msgs_total": total, "top_members": top_members, "top_channels": top_channels,
+            "msgs": msgs, "msgs_total": total, "period_counts": dict(zip((1, 7, 30), periods)),
+            "top_members": top_members, "top_channels": top_channels,
             "joins": mem[0], "leaves": mem[1], "voice": voice,
             "labels": [k[5:] if cd <= 31 else k for k in keys],
             "s_msgs": [mrows.get(k, 0) for k in keys],
@@ -197,12 +202,16 @@ class ServerStats(commands.Cog, name="Server Stats"):
 
     @commands.command(name="stats", aliases=["serverstats"], extras={"perm": "None"})
     @commands.guild_only()
-    async def stats(self, ctx):
-        """View server activity statistics."""
-        s = StatsView(self, ctx)
+    async def stats(self, ctx, period: str = '1m'):
+        """View server activity statistics for 1d, 7d, 30d or 90d."""
+        period = {'1d': '1D', '7d': '7D', '30d': '1M', '1m': '1M', '90d': '3M', '3m': '3M'}.get(period.lower())
+        if period is None:
+            return await ctx.send(view=error('Choose a period: 1d, 7d, 30d or 90d.'))
+        s = StatsView(self, ctx, period)
         async with ctx.typing():
             fname, f = await s.image()
-        await ctx.send(view=s.build(fname), files=[f])
+        await ctx.send(content=s.caption(), view=s.build(fname), files=[f],
+                       allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot):

@@ -1,7 +1,10 @@
 import unittest
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
+from PIL import Image
 from cogs.extrainfo import ExtraInfo
 
 
@@ -18,6 +21,60 @@ class ExtraInfoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('**HSL**', str(self.ctx.send.await_args.kwargs['view'].to_components()))
         await ExtraInfo.color.callback(self.cog, self.ctx, '#invalid')
         self.assertIn('six-digit', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_color_defaults_to_member_color_and_shades_toggle(self):
+        self.ctx.author.display_name = 'Example'
+        self.ctx.author.display_color = discord.Colour(0xA99B90)
+        await ExtraInfo.color.callback(self.cog, self.ctx)
+        sent = self.ctx.send.await_args.kwargs
+        view = sent['view']
+        text = str(view.to_components())
+        self.assertIn("Example's color", text)
+        self.assertIn('#A99B90', text)
+        self.assertIn('26°, 13%, 61%', text)
+        self.assertIn('attachment://color.png', text)
+        sent['file'].fp.seek(0)
+        image = Image.open(io.BytesIO(sent['file'].fp.read()))
+        self.assertEqual(image.getpixel((0, 0)), (169, 155, 144))
+        interaction = SimpleNamespace(user=SimpleNamespace(id=456), response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(interaction))
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        button = next(item for item in view.walk_children() if isinstance(item, discord.ui.Button))
+        await button.callback(interaction)
+        updated = interaction.response.edit_message.await_args.kwargs
+        result = str(updated['view'].to_components())
+        for expected in ('#CBC3BC', '#BAAFA6', '#877C73', '#655D56', '#999999'):
+            self.assertIn(expected, result)
+        self.assertEqual([item.filename for item in updated['attachments']],
+                         ['color.png', 'shade-0.png', 'shade-1.png', 'shade-2.png', 'shade-3.png'])
+        for attachment in updated['attachments']:
+            attachment.close()
+
+    async def test_color_stays_usable_when_attachments_are_forbidden(self):
+        self.ctx.author.display_name = 'Example'
+        self.ctx.author.display_color = discord.Colour(0xA99B90)
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'Missing attach files')
+        self.ctx.send = AsyncMock(side_effect=[forbidden, None])
+        await ExtraInfo.color.callback(self.cog, self.ctx)
+        fallback = self.ctx.send.await_args_list[1].kwargs['view']
+        self.assertIn('#A99B90', str(fallback.to_components()))
+        self.assertNotIn('attachment://', str(fallback.to_components()))
+        button = next(item for item in fallback.walk_children() if isinstance(item, discord.ui.Button))
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        await button.callback(interaction)
+        updated = interaction.response.edit_message.await_args.kwargs
+        self.assertIn('#CBC3BC', str(updated['view'].to_components()))
+        self.assertEqual(updated['attachments'], [])
+
+    async def test_roles_uses_capture_layout_without_losing_roleall(self):
+        self.ctx.guild.name = 'Example'
+        self.ctx.guild.roles = [SimpleNamespace(id=5, mention='<@&5>', position=1, is_default=lambda: False)]
+        await ExtraInfo.roles.callback(self.cog, self.ctx)
+        text = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('Roles in Example', text)
+        self.assertIn('<@&5>', text)
+        self.assertIn('`5`', text)
+        self.assertNotIn('roles', ExtraInfo.roleall.aliases)
 
     async def test_presence_is_not_claimed_when_disabled(self):
         await ExtraInfo.onlinecount.callback(self.cog, self.ctx)
