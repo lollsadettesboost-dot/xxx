@@ -2,11 +2,31 @@ import datetime
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import discord
 
 from cogs.moreinfo import MoreInfo
 
 
 class MoreInfoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_picperms_uses_selected_visible_channel(self):
+        author, bot_member, target = SimpleNamespace(id=1), SimpleNamespace(id=2), SimpleNamespace(id=3)
+        def permissions(member):
+            if member is target:
+                return discord.Permissions(view_channel=True, send_messages=True)
+            return discord.Permissions(view_channel=True)
+        current = SimpleNamespace(permissions_for=lambda _: discord.Permissions.none())
+        selected = SimpleNamespace(permissions_for=permissions)
+        ctx = SimpleNamespace(author=author, guild=SimpleNamespace(me=bot_member), channel=current, send=AsyncMock())
+        await MoreInfo.picperms.callback(MoreInfo(None), ctx, target, selected)
+        payload = str(ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('Send Messages', payload)
+
+    async def test_picperms_rejects_hidden_channel(self):
+        author, bot_member, target = SimpleNamespace(id=1), SimpleNamespace(id=2), SimpleNamespace(id=3)
+        channel = SimpleNamespace(permissions_for=lambda _: discord.Permissions.none())
+        ctx = SimpleNamespace(author=author, guild=SimpleNamespace(me=bot_member), channel=channel, send=AsyncMock())
+        await MoreInfo.picperms.callback(MoreInfo(None), ctx, target, channel)
+        self.assertIn('permission to view', str(ctx.send.await_args.kwargs['view'].to_components()))
     async def test_mutual_only_discloses_shared_cached_servers(self):
         def guild(name, members):
             return SimpleNamespace(name=name, get_member=lambda uid: uid if uid in members else None)
