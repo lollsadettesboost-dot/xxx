@@ -105,7 +105,10 @@ class TicketSetupTests(unittest.IsolatedAsyncioTestCase):
         await wizard.behaviour(start)
         modal = start.response.send_modal.await_args.args[0]
         modal.delay._value, modal.maximum._value = '5m', '3'
-        modal.pin._value, modal.claims._value = True, False
+        if isinstance(modal.pin, discord.ui.Select):
+            modal.pin._values, modal.claims._values = ['1'], ['0']
+        else:
+            modal.pin._value, modal.claims._value = True, False
         await modal.on_submit(interaction(self.author, self.guild))
         start = interaction(self.author, self.guild)
         await wizard.display(start)
@@ -121,8 +124,12 @@ class TicketSetupTests(unittest.IsolatedAsyncioTestCase):
         channel = MagicMock(spec=discord.TextChannel)
         channel.permissions_for.return_value = discord.Permissions(view_channel=True, send_messages=True, attach_files=True)
         self.guild.get_channel = lambda cid: {111: channel, 222: category}.get(cid)
-        for key, select, _ in modal.selectors:
-            select._values = [SimpleNamespace(id=111 if key in ('panel_channel', 'transcript') else 222)]
+        if hasattr(modal, 'selectors'):
+            for key, select, _ in modal.selectors:
+                select._values = [SimpleNamespace(id=111 if key in ('panel_channel', 'transcript') else 222)]
+        else:
+            for field, value in zip(modal.inputs, ('222', '111', '111', '222')):
+                field._value = value
         await modal.on_submit(interaction(self.author, self.guild))
         start = interaction(self.author, self.guild)
         await wizard.messages(start)

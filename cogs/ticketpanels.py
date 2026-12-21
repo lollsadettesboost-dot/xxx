@@ -2,6 +2,7 @@
 import asyncio
 import datetime
 import io
+import inspect
 import json
 import logging
 import re
@@ -206,6 +207,8 @@ class PanelWizard(ui.LayoutView):
         await interaction.response.send_modal(TextModal('Panel Channels', fields, submit))
 
     async def select_channels(self, interaction):
+        if 'required' not in inspect.signature(ui.ChannelSelect).parameters:
+            return await self.channels(interaction)
         if not await self.guard(interaction):
             return
         wizard = self
@@ -252,8 +255,15 @@ class PanelWizard(ui.LayoutView):
                 super().__init__()
                 self.delay = ui.TextInput(default=str(wizard.data['delete_delay']) + 's', max_length=12)
                 self.maximum = ui.TextInput(default=str(wizard.data['max_open']), max_length=2)
-                self.pin = ui.Checkbox(default=wizard.data['auto_pin'])
-                self.claims = ui.Checkbox(default=wizard.data['claims'])
+                def toggle(value):
+                    if hasattr(ui, 'Checkbox'):
+                        return ui.Checkbox(default=value)
+                    return ui.Select(options=[
+                        discord.SelectOption(label='Enabled', value='1', default=bool(value)),
+                        discord.SelectOption(label='Disabled', value='0', default=not value),
+                    ])
+                self.pin = toggle(wizard.data['auto_pin'])
+                self.claims = toggle(wizard.data['claims'])
                 self.add_item(ui.Label(text='Delete Delay', component=self.delay, description='Time before a deleted ticket is removed'))
                 self.add_item(ui.Label(text='Maximum Open Tickets', component=self.maximum, description='Concurrent tickets per member'))
                 self.add_item(ui.Label(text='Auto-Pin Controls', component=self.pin))
@@ -262,13 +272,20 @@ class PanelWizard(ui.LayoutView):
             async def on_submit(self, i):
                 if not await wizard.guard(i):
                     return
+                def selected(control):
+                    if isinstance(control, ui.Select):
+                        if len(control.values) != 1 or control.values[0] not in ('0', '1'):
+                            raise ValueError('Choose whether each setting is enabled.')
+                        return control.values[0] == '1'
+                    return control.value
                 try:
                     delay, maximum = parse_delay(self.delay.value), int(self.maximum.value)
                     if not 1 <= maximum <= 25:
                         raise ValueError('The limit must be between 1 and 25.')
+                    auto_pin, claims = selected(self.pin), selected(self.claims)
                 except ValueError as exc:
                     return await i.response.send_message(str(exc), ephemeral=True)
-                wizard.data.update(delete_delay=delay, max_open=maximum, auto_pin=self.pin.value, claims=self.claims.value)
+                wizard.data.update(delete_delay=delay, max_open=maximum, auto_pin=auto_pin, claims=claims)
                 wizard.render()
                 await wizard.update_modal(i)
         await interaction.response.send_modal(BehaviourModal())
@@ -536,7 +553,9 @@ class TicketPanels(commands.Cog):
         else:
             action.add_item(ui.Button(label=data['label'] or None, emoji=data['emoji'] or None,
                                       style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:0'))
-        return neutral_box(ui.TextDisplay(f'### {data["name"]}\n{data["description"]}'), action)
+        view = neutral_box(ui.TextDisplay(f'### {data["name"]}\n{data["description"]}'))
+        view.add_item(action)
+        return view
 
     def control_row(self, closed=False, claims=True):
         row = ui.ActionRow()
@@ -573,11 +592,10 @@ class TicketPanels(commands.Cog):
             target = channel.guild.get_channel(destination) if destination else None
             if not target or target.id == channel.id:
                 return
-            actions = ui.ActionRow(
-                ui.Button(label='Go to ticket', url=f'https://discord.com/channels/{row[0]}/{channel.id}'),
-                ui.Button(label='History', custom_id=f'tp:history:{channel.id}', style=discord.ButtonStyle.secondary))
             view = ui.LayoutView(timeout=None)
-            view.add_item(ui.Container(ui.TextDisplay(f'### Ticket #{row[3]:04d} · {action}\n<@{row[1]}> `{row[1]}` · by <@{actor.id}>\n<t:{now}:R>'), ui.Separator(), actions))
+            view.add_item(ui.Container(ui.TextDisplay(f'### Ticket #{row[3]:04d} · {action}\n<@{row[1]}> `{row[1]}` · by <@{actor.id}>\n<t:{now}:R>')))
+            view.add_item(ui.ActionRow(ui.Button(label='Go to ticket', url=f'https://discord.com/channels/{row[0]}/{channel.id}')))
+            view.add_item(ui.ActionRow(ui.Button(label='History', custom_id=f'tp:history:{channel.id}', style=discord.ButtonStyle.secondary)))
             await target.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             logging.exception('Could not record ticket event')
@@ -776,8 +794,10 @@ class TicketPanels(commands.Cog):
         if requested:
             await by.send(file=discord.File(io.BytesIO(payload), filename=filename), allowed_mentions=discord.AllowedMentions.none())
             return
-        await target.send(view=box(ui.TextDisplay(f'### Ticket Transcript\nTicket **#{row[3]:04d}** · {discord.utils.escape_markdown(row[4])}')),
-                          file=discord.File(io.BytesIO(payload), filename=filename), allowed_mentions=discord.AllowedMentions.none())
+        view = box(ui.TextDisplay(f'### Ticket Transcript\nTicket **#{row[3]:04d}** · {discord.utils.escape_markdown(row[4])}'))
+        view.add_item(ui.File(media=f'attachment://{filename}'))
+        await target.send(view=view, file=discord.File(io.BytesIO(payload), filename=filename),
+                          allowed_mentions=discord.AllowedMentions.none())
 
     async def close(self, channel, by, automatic=False):
         async with self.lock_for(channel.id):
