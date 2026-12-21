@@ -1,10 +1,11 @@
 import io
 import unittest
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image
 from utils.expression_media import to_emoji, to_sticker, to_gif
-from utils.public_fetch import PublicResolver, is_public, validate_url
+from utils.public_fetch import PublicResolver, TemporaryFetchError, fetch_public, is_public, validate_url
 
 
 def make_image(animated=False):
@@ -60,6 +61,23 @@ class ExpressionMediaTests(unittest.TestCase):
 
 
 class ResolverTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limit_and_server_errors_are_retryable(self):
+        resolver = SimpleNamespace(close=AsyncMock())
+        for status in (429, 503, 404):
+            response = MagicMock()
+            response.__aenter__ = AsyncMock(return_value=SimpleNamespace(status=status))
+            response.__aexit__ = AsyncMock(return_value=None)
+            session = MagicMock()
+            session.__aenter__ = AsyncMock(return_value=SimpleNamespace(get=MagicMock(return_value=response)))
+            session.__aexit__ = AsyncMock(return_value=None)
+            expected = TemporaryFetchError if status in (429, 503) else ValueError
+            with patch('utils.public_fetch.PublicResolver', return_value=resolver), \
+                 patch('utils.public_fetch.aiohttp.TCPConnector'), \
+                 patch('utils.public_fetch.aiohttp.ClientSession', return_value=session):
+                with self.assertRaises(expected) as error:
+                    await fetch_public('https://example.com/video.mp4')
+            self.assertEqual(type(error.exception), expected)
+
     async def test_dns_private_and_mixed_addresses_are_rejected(self):
         resolver = PublicResolver()
         resolver.delegate.resolve = AsyncMock(return_value=[{'host': '8.8.8.8'}, {'host': '127.0.0.1'}])

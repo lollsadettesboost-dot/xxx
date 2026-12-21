@@ -18,6 +18,7 @@ from discord.ext import commands
 import test_postgres_restore as pg_fixture
 from utils import db, postgres_preferences, postgres_restore
 from utils.legacy_ticket import legacy_panel_id
+from utils.video_store import VideoStore
 
 
 def source_map(entries):
@@ -335,6 +336,29 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(level='WARNING') as logs:
             await self.synchronize()
         self.assertNotIn('scraper_cfg.sources_need_verification', ' '.join(logs.output))
+
+    async def test_imported_scraper_survives_new_local_database_after_verification(self):
+        source = {'enabled': True, 'targetChannelId': '201', 'sources': [{'channelId': '202', 'label': 'Source'}]}
+        await self.write_source({'scraper_cfg': source_map([['100', source]]),
+                                 'scraper_cursor': source_map([['100', source_map([['202', '900']])]])})
+        await self.synchronize()
+        scraper = self.bot.get_cog('VideoScraper')
+        with patch.dict(os.environ, {'DATABASE_URL': self.url}):
+            store = VideoStore()
+        await store.initialize()
+        scraper.store = store
+        self.assertEqual(await store.fetchone('SELECT operator_id,cursor FROM video_scraper_sources WHERE guild_id=?', 100), (0, 900))
+        await store.execute('UPDATE video_scraper_sources SET operator_id=? WHERE guild_id=?', 42, 100)
+        await db.execute('DELETE FROM video_scraper_sources WHERE guild_id=?', 100)
+        await db.execute('DELETE FROM video_scrapers WHERE guild_id=?', 100)
+        with patch.dict(os.environ, {'DATABASE_URL': self.url}):
+            fresh = VideoStore()
+        try:
+            await fresh.initialize()
+            self.assertEqual((await fresh.fetchone('SELECT target_id FROM video_scrapers WHERE guild_id=?', 100)), (201,))
+            self.assertEqual(await fresh.fetchone('SELECT operator_id,cursor FROM video_scraper_sources WHERE guild_id=?', 100), (42, 900))
+        finally:
+            await fresh.close()
 
     async def test_keto_imports_from_previously_applied_guild_revision(self):
         cfg = {'ketoConfig': source_map([

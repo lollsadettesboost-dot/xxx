@@ -83,6 +83,7 @@ from utils.branding import update_identity  # noqa: E402
 from utils.commandroutes import source_route  # noqa: E402
 from utils.maintenance import deliver_results, execute_maintenance  # noqa: E402
 from utils.postgres_preferences import synchronize as synchronize_preferences  # noqa: E402
+from utils.video_store import StoreUnavailable  # noqa: E402
 banners.install()  # setup panel banners ko apne aap attach karta hai
 
 DEFAULT_PREFIX = os.getenv("DEFAULT_PREFIX") or ","
@@ -148,6 +149,11 @@ class Liability(commands.Bot):
                 await self.load_extension(f"cogs.{file[:-3]}")
                 print(f"[cog] loaded {file}")
         await synchronize_preferences(self)
+        if scraper := self.get_cog('VideoScraper'):
+            try:
+                await scraper.store.initialize()
+            except StoreUnavailable:
+                logging.warning('Video scraper storage unavailable; it will retry when used.')
         self.tree.clear_commands(guild=None)
         await self.tree.sync()
         print("[slash] removed global application commands")
