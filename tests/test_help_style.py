@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import discord
 from discord.ext import commands
@@ -9,6 +9,7 @@ from cogs.errors import Errors
 from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, UsageHelpButton,
                        category_view, command_categories, command_view, main_panel, show_usage)
 from utils.ui import ACCENT, error, success
+from utils import emojis as E
 
 
 def contents(view):
@@ -122,3 +123,28 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         from utils import emojis
         self.assertIn(f'{emojis.TICK} · Saved', contents(success('Saved')))
         self.assertIn(f'{emojis.CROSS} · Failed', contents(error('Failed')))
+
+    async def test_custom_interface_emoji_are_used_in_their_screenshot_locations(self):
+        values = {attr: f'<:liability_{slot}:{100000000000000000 + i}>'
+                  for i, (slot, attr) in enumerate(E.UI_SLOTS.items())}
+        with patch.multiple(E, **values):
+            panel = main_panel(self.ctx)
+            for attr in ('UI_PREFIX', 'UI_COMMANDS', 'UI_MODULES', 'UI_HELP'):
+                self.assertIn(values[attr], contents(panel))
+            options = {option.value: str(option.emoji) for option in children(panel, CategorySelect)[0].options}
+            for category, attr in {
+                'Home': 'UI_HOME', 'General': 'UI_HOME', 'Information': 'UI_INFORMATION',
+                'Moderation': 'UI_MODERATION', 'Server': 'UI_SERVER', 'Utility': 'UI_UTILITY',
+                'Socials': 'UI_SOCIALS', 'Security': 'UI_SECURITY', 'Fun': 'UI_FUN',
+                'Economy': 'UI_ECONOMY', 'Voice': 'UI_VOICE', 'Manipulation': 'UI_MANIPULATION',
+                'Music': 'UI_MUSIC',
+            }.items():
+                self.assertEqual(options[category], values[attr])
+            self.assertIn(values['UI_MODERATION'], contents(category_view(self.ctx, 'Moderation')))
+            detail = contents(command_view(self.ctx, self.ctx.command))
+            for attr in ('UI_ALIASES', 'UI_PARAMETERS', 'UI_PERMISSIONS'):
+                self.assertIn(values[attr], detail)
+            await show_usage(self.ctx, missing='user')
+            usage = self.ctx.send.await_args.kwargs['view']
+            self.assertIn(values['UI_WARNING'], contents(usage))
+            self.assertEqual(str(children(usage, UsageHelpButton)[0].emoji), values['UI_HELP'])

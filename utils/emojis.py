@@ -5,6 +5,27 @@ CROSS = "❌"
 WARN = "⚠️"
 ARROW = "›"
 HELP = "🦉"
+# Dedicated interface slots keep the existing bot emoji and owner overrides intact.
+UI_MODULES = "🧩"
+UI_PREFIX = "⌘"
+UI_COMMANDS = "▣"
+UI_HELP = "❔"
+UI_HOME = "🏠"
+UI_INFORMATION = "ℹ️"
+UI_MODERATION = "🔨"
+UI_SERVER = "⚙️"
+UI_UTILITY = "🛠️"
+UI_SOCIALS = "💬"
+UI_PERMISSIONS = "🔒"
+UI_PARAMETERS = "☷"
+UI_WARNING = "❗"
+UI_ALIASES = "▰"
+UI_MANIPULATION = "🎨"
+UI_MUSIC = "🎵"
+UI_VOICE = "🎙️"
+UI_ECONOMY = "💰"
+UI_FUN = "🎮"
+UI_SECURITY = "🛡️"
 PREMIUM = "💎"
 VOTE = "🗳️"
 LINK = "🔗"
@@ -91,6 +112,17 @@ _ATTRS = {
     "bar_left_full": "BAR_LEFT_FULL", "bar_mid_full": "BAR_MID_FULL", "bar_mid_empty": "BAR_MID_EMPTY",
     "bar_right_empty": "BAR_RIGHT_EMPTY", "bar_right_full": "BAR_RIGHT_FULL",
 }
+
+UI_SLOTS = {
+    "ui_modules": "UI_MODULES", "ui_prefix": "UI_PREFIX", "ui_commands": "UI_COMMANDS",
+    "ui_help": "UI_HELP", "ui_home": "UI_HOME", "ui_information": "UI_INFORMATION",
+    "ui_moderation": "UI_MODERATION", "ui_server": "UI_SERVER", "ui_utility": "UI_UTILITY",
+    "ui_socials": "UI_SOCIALS", "ui_permissions": "UI_PERMISSIONS", "ui_parameters": "UI_PARAMETERS",
+    "ui_warning": "UI_WARNING", "ui_aliases": "UI_ALIASES", "ui_manipulation": "UI_MANIPULATION",
+    "ui_music": "UI_MUSIC", "ui_voice": "UI_VOICE", "ui_economy": "UI_ECONOMY",
+    "ui_fun": "UI_FUN", "ui_security": "UI_SECURITY",
+}
+_ATTRS.update(UI_SLOTS)
 
 
 # ---- Developer panel icons (slots: dev_<key>) ----

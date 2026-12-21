@@ -74,6 +74,7 @@ class EmojiTools(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._sync_lock = _asyncio.Lock()
+        self._ui_sync_attempted = False
 
     def _load(self, *, strict=False):
         try:
@@ -282,6 +283,8 @@ class EmojiTools(commands.Cog):
             async def one(slot, fn):
                 nonlocal done
                 name = f"liability_{slot}"[:32]
+                if not force and slot in E.UI_SLOTS and slot in d:
+                    return  # Preserve a manually selected interface emoji.
                 if not force and name in existing:
                     d[slot] = str(existing[name])  # pehle se hai - bas json mein jod do
                     return
@@ -297,6 +300,43 @@ class EmojiTools(commands.Cog):
             self._save(d)
             E.reload()
             return done, bad
+
+    async def sync_ui_slots(self):
+        """Install missing interface slots without replacing saved or existing emoji."""
+        async with self._sync_lock:
+            saved = self._load(strict=True)
+            live = await self.bot.fetch_application_emojis()
+            by_name = {}
+            for emoji in live:
+                by_name.setdefault(emoji.name.casefold(), []).append(emoji)
+            uploaded, failed = 0, []
+            for slot in E.UI_SLOTS:
+                if slot in saved:
+                    continue
+                path = _os.path.join(EMOJI_DIR, f"{slot}.png")
+                if not _os.path.isfile(path):
+                    continue
+                name = f"liability_{slot}"
+                matches = by_name.get(name.casefold(), [])
+                if len(matches) > 1:
+                    failed.append(f"{slot}: ambiguous name")
+                    continue
+                if matches:
+                    emoji = matches[0]
+                else:
+                    try:
+                        with open(path, "rb") as file:
+                            image = file.read()
+                        emoji = await self.bot.create_application_emoji(name=name, image=image)
+                    except (OSError, _discord.HTTPException):
+                        failed.append(f"{slot}: upload failed")
+                        continue
+                    by_name[name.casefold()] = [emoji]
+                    uploaded += 1
+                saved[slot] = str(emoji)
+                self._save(saved)
+                E.reload()
+            return uploaded, failed
 
     @emojis.command(name="renameprefix", extras={"perm": "Bot Owner", "usage": "emojis renameprefix <old_prefix>"})
     @commands.is_owner()
@@ -347,7 +387,7 @@ class EmojiTools(commands.Cog):
         """emoji_images/ ki nayi files upload karo (naam = slot naam). `emojis sync force` se sab dobara upload."""
         async with ctx.typing():
             done, bad = await self.sync_folder(force=mode.lower() == "force")
-        await ctx.send(view=success(f"Uploaded **{done}** emojis." + (f"\n**Failed:** " + ", ".join(bad[:6]) if bad else "")))
+        await ctx.send(view=success(f"Uploaded **{done}** emojis." + ("\n**Failed:** " + ", ".join(bad[:6]) if bad else "")))
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -363,13 +403,23 @@ class EmojiTools(commands.Cog):
         except EmojiRenameError as ex:
             print(f"[emojis] rename failed: {ex}")
             return
-        if _os.getenv("AUTO_SYNC_EMOJIS", "true").lower() != "true" or had_saved_map:
+        if _os.getenv("AUTO_SYNC_EMOJIS", "true").lower() != "true":
+            return
+        if not self._ui_sync_attempted:
+            self._ui_sync_attempted = True
+            try:
+                count, failed = await self.sync_ui_slots()
+                if count or failed:
+                    print(f"[emojis] interface sync: {count} uploaded" + (f", failed: {failed}" if failed else ""))
+            except (_discord.HTTPException, OSError, EmojiRenameError) as ex:
+                print(f"[emojis] interface sync failed: {type(ex).__name__}")
+        if had_saved_map:
             return
         known_names = {f"liability_{slot}"[:32] for slot in E.all_slots()}
         if any(name.lower() in known_names for name in existing):
             print("[emojis] ambiguous existing emoji names; automatic sync skipped")
             return
-        done, bad = await self.sync_folder()
+        done, bad = await self.sync_folder(only=set(E.all_slots()) - set(E.UI_SLOTS))
         print(f"[emojis] auto-sync: {done} uploaded" + (f", failed: {bad[:3]}" if bad else ""))
 
 

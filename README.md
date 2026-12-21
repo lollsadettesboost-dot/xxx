@@ -34,7 +34,13 @@ Da sapere:
 ## Phase 13: Emojis (tumhari Phase12 zip ke upar)
 - Har icon ka ek **slot**: 23 category icons (`cat_security`, `cat_music`, ...), tick/cross/warn/loading, music buttons (prev, pause, play, next, restart, more, stop, queue, lyrics, add, search, similar, like, liked, volume, loop, shuffle, history), star, bar pieces.
 - `emoji_images/` mein **original (apne banaye) icons** + progress bar pieces hain. `tools/make_icons.py` se dobara/alag style mein bana sakte ho.
-- Pehli baar bot start hone par ye sab apne aap bot ke application emojis mein upload ho jaate hain (`AUTO_SYNC_EMOJIS=true`). Result `data/emojis.json` mein save hota hai.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e0a286640a9d4402b1210d1a3f791e998bc808f5435625f7fb956bc21b427dc5 -->
+
+- Le emoji dell’interfaccia mancanti vengono caricate all’avvio anche se il bot ha già una configurazione, quando `AUTO_SYNC_EMOJIS=true`. Gli slot già configurati vengono mantenuti; i riferimenti sono salvati in `data/emojis.json`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Owner commands: `,emojis sync` (folder dobara upload), `,emojis add <slot>` + image attach (ek slot badlo), `,emojis slots`, `,emojis list`, `,emojis reload`.
 - **Emoji progress bar** (music player): `[neela left cap][10 pieces][right cap]`. Start par left cap neela aur baaki safed, song chalte chalte safed pieces neele hote jaate hain, poora hone par right cap bhi neela. Emoji na ho to purani image bar chalti hai.
 - Player buttons icon-only: playing = prev, pause, next, restart, more; paused = prev, play, next, X.
