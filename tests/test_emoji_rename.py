@@ -1,5 +1,6 @@
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,7 @@ import discord
 from PIL import Image
 from unittest.mock import AsyncMock, patch
 
-from cogs.owner import EmojiRenameError, EmojiTools
+from cogs.owner import EmojiTools
 from utils import emojis as E
 
 
@@ -292,6 +293,98 @@ class EmojiRenameTests(unittest.IsolatedAsyncioTestCase):
         await self.tools._existing()
         self.assertEqual(self.tools._load()['tick'], '<:liability_tick:123>')
         emoji.edit.assert_not_awaited()
+
+    async def test_interface_sync_adds_missing_slots_and_keeps_existing_custom_emoji(self):
+        os.mkdir('emoji_images')
+        for slot in ('ui_modules', 'ui_help', 'ui_home', 'ui_security'):
+            Path(f'emoji_images/{slot}.png').write_bytes(self.image_bytes('white'))
+        tick = FakeEmoji('liability_tick', 123)
+        manual = FakeEmoji('my_help', 234)
+        home = FakeEmoji('liability_ui_home', 345)
+        collision = [FakeEmoji('liability_ui_security', 456), FakeEmoji('liability_ui_security', 567)]
+        live = [tick, manual, home, *collision]
+        self.tools._save({'tick': str(tick), 'ui_help': str(manual)})
+        self.bot.fetch_application_emojis = AsyncMock(side_effect=lambda: list(live))
+
+        async def create(*, name, image):
+            self.assertEqual(image, self.image_bytes('white'))
+            emoji = FakeEmoji(name, 678)
+            live.append(emoji)
+            return emoji
+
+        self.bot.create_application_emoji = AsyncMock(side_effect=create)
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+            await self.tools.on_ready()
+        self.assertEqual(self.bot.create_application_emoji.await_count, 1)
+        self.assertEqual(self.bot.create_application_emoji.await_args.kwargs['name'], 'liability_ui_modules')
+        saved = self.tools._load()
+        self.assertEqual(saved['tick'], str(tick))
+        self.assertEqual(saved['ui_help'], str(manual))
+        self.assertEqual(saved['ui_home'], str(home))
+        self.assertEqual(saved['ui_modules'], '<:liability_ui_modules:678>')
+        self.assertNotIn('ui_security', saved)
+        for emoji in live:
+            emoji.delete.assert_not_awaited()
+
+    async def test_startup_uploads_all_twenty_packaged_interface_images_once(self):
+        os.mkdir('emoji_images')
+        assets = Path(__file__).resolve().parent.parent / 'emoji_images'
+        for slot in E.UI_SLOTS:
+            shutil.copyfile(assets / f'{slot}.png', Path('emoji_images') / f'{slot}.png')
+        self.tools._save({'tick': '<:custom_tick:123>'})
+        live = []
+        self.bot.fetch_application_emojis = AsyncMock(side_effect=lambda: list(live))
+
+        async def create(*, name, image):
+            slot = name.removeprefix('liability_')
+            self.assertEqual(image, (assets / f'{slot}.png').read_bytes())
+            emoji = FakeEmoji(name, 100000000000000000 + len(live))
+            live.append(emoji)
+            return emoji
+
+        self.bot.create_application_emoji = AsyncMock(side_effect=create)
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+            await self.tools.on_ready()
+        self.assertEqual(len(E.UI_SLOTS), 20)
+        self.assertEqual(self.bot.create_application_emoji.await_count, 20)
+        self.assertEqual(set(self.tools._load()), set(E.UI_SLOTS) | {'tick'})
+        self.assertTrue(all(len(emoji.name) <= 32 for emoji in live))
+        for emoji in live:
+            emoji.delete.assert_not_awaited()
+
+    async def test_interface_sync_respects_disabled_auto_sync(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/ui_home.png').write_bytes(self.image_bytes('white'))
+        self.tools._save({'tick': '<:liability_tick:123>'})
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[])
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'false'}):
+            await self.tools.on_ready()
+        self.bot.create_application_emoji.assert_not_awaited()
+
+    async def test_failed_interface_upload_is_not_retried_during_reconnect(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/ui_warning.png').write_bytes(self.image_bytes('yellow'))
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[])
+        self.bot.create_application_emoji.side_effect = discord.HTTPException(
+            SimpleNamespace(status=400, reason='Bad Request'), 'upload rejected')
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+            await self.tools.on_ready()
+        self.bot.create_application_emoji.assert_awaited_once()
+        self.assertNotIn('ui_warning', self.tools._load())
+
+    async def test_regular_sync_preserves_manual_interface_override(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/ui_help.png').write_bytes(self.image_bytes('white'))
+        existing = FakeEmoji('liability_ui_help', 321)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[existing])
+        self.tools._save({'ui_help': '<:my_help:123>'})
+        self.assertEqual(await self.tools.sync_folder(), (0, []))
+        self.assertEqual(self.tools._load()['ui_help'], '<:my_help:123>')
+        existing.delete.assert_not_awaited()
+        self.bot.create_application_emoji.assert_not_awaited()
 
 
 if __name__ == '__main__':

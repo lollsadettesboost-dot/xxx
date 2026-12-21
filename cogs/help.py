@@ -10,13 +10,11 @@ from utils.ui import ACCENT, DOCS_URL, INVITE_URL, SUPPORT_URL, sep
 
 DESCRIPTION = "Explore commands for managing your server and community."
 CATEGORY_ICONS = {
-    'General': ('Misc', '🏠'), 'Information': ('Utility', 'ℹ️'),
-    'Moderation': ('Moderation', '🔨'), 'Server': ('Automation', '⚙️'),
-    'Utility': ('Utility', '🛠️'), 'Socials': ('Misc', '💬'),
-    'Last.fm': ('LastFm', '🎧'), 'Security': ('Security', '🛡️'),
-    'Fun': ('Fun & Games', '🎮'), 'Economy': ('Misc', '💰'),
-    'Voice': ('Voicemaster', '🎙️'), 'Manipulation': ('Image & Meme Tools', '🎨'),
-    'Music': ('Music', '🎵'),
+    'General': 'UI_HOME', 'Information': 'UI_INFORMATION',
+    'Moderation': 'UI_MODERATION', 'Server': 'UI_SERVER', 'Utility': 'UI_UTILITY',
+    'Socials': 'UI_SOCIALS', 'Last.fm': None, 'Security': 'UI_SECURITY',
+    'Fun': 'UI_FUN', 'Economy': 'UI_ECONOMY', 'Voice': 'UI_VOICE',
+    'Manipulation': 'UI_MANIPULATION', 'Music': 'UI_MUSIC',
 }
 SOURCE_CATEGORY = {
     'Security': 'Security', 'Moderation': 'Moderation', 'Music': 'Music',
@@ -28,8 +26,8 @@ SOCIAL_COMMANDS = {'instagram', 'tiktok', 'twitter', 'twitch', 'youtube', 'pinte
 
 
 def _category_icon(name):
-    slot, fallback = CATEGORY_ICONS[name]
-    return E.CATEGORY.get(slot, fallback)
+    slot = CATEGORY_ICONS[name]
+    return getattr(E, slot) if slot else E.CATEGORY.get('LastFm', '🎧')
 
 
 def _target_category(source, group, root):
@@ -150,7 +148,7 @@ class CategorySelect(ui.Select):
         self.ctx = ctx
         categories = command_categories(ctx.bot)
         options = [discord.SelectOption(label='Home', description='Back to the overview', value='Home',
-                                        emoji='🏠', default=selected == 'Home')]
+                                        emoji=E.UI_HOME, default=selected == 'Home')]
         options.extend(discord.SelectOption(
             label=name, description=f'{_count(entries):,} commands',
             emoji=_category_icon(name), value=name, default=selected == name,
@@ -209,9 +207,9 @@ def category_view(ctx, name, page=0):
 def main_panel(ctx):
     categories = command_categories(ctx.bot)
     count = sum(_count(entries) for entries in categories.values())
-    details = (f'> ⌘ Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
-               f'> ▣ Commands · `{count:,}`\n> ◆ Modules · `{len(categories)}`\n'
-               f'> ❔ Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
+    details = (f'> {E.UI_PREFIX} Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
+               f'> {E.UI_COMMANDS} Commands · `{count:,}`\n> {E.UI_MODULES} Modules · `{len(categories)}`\n'
+               f'> {E.UI_HELP} Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*_intro(), sep(), _section(details, ctx.bot), sep(), _links(), sep(),
                                select_row(ctx), accent_colour=ACCENT))
@@ -292,9 +290,9 @@ def command_view(ctx, command):
     aliases = ' '.join(f'`{alias}`' for alias in command.aliases) or '`n/a`'
     parameters = ' '.join(f'`{name}`' for name in command.clean_params) or '`n/a`'
     permissions = command.extras.get('perm')
-    metadata = f'> ▰ Aliases · {aliases}\n> ☷ Parameters · {parameters}'
+    metadata = f'> {E.UI_ALIASES} Aliases · {aliases}\n> {E.UI_PARAMETERS} Parameters · {parameters}'
     if permissions and permissions != 'None':
-        metadata += f'\n> 🔒 Permissions · `{permissions}`'
+        metadata += f'\n> {E.UI_PERMISSIONS} Permissions · `{permissions}`'
     description = (command.help or command.description or 'No description available.').split('\n')[0][:500]
     category = _category_for(ctx.bot, command)
     usage = _usage(ctx, command).replace('```', '')[:900]
@@ -313,7 +311,7 @@ def command_view(ctx, command):
 
 class UsageHelpButton(ui.Button):
     def __init__(self, ctx):
-        super().__init__(label='Help', emoji=E.HELP, style=discord.ButtonStyle.secondary)
+        super().__init__(label='Help', emoji=E.UI_HELP, style=discord.ButtonStyle.secondary)
         self.ctx = ctx
 
     async def callback(self, interaction):
@@ -333,7 +331,7 @@ def usage_view(ctx, *, missing=None, invalid=False):
     usage = _usage(ctx, ctx.command).replace('`', '')[:1000]
     example = _example(ctx, ctx.command).replace('`', '')[:1000]
     view = OwnedHelpView(ctx)
-    view.add_item(ui.Container(ui.TextDisplay(f'{E.WARN} {lead}{message}\n**Usage** `{usage}`\n-# Example: `{example}`'),
+    view.add_item(ui.Container(ui.TextDisplay(f'{E.UI_WARNING} {lead}{message}\n**Usage** `{usage}`\n-# Example: `{example}`'),
                                sep(), ui.ActionRow(UsageHelpButton(ctx)), accent_colour=ACCENT))
     return view
 
