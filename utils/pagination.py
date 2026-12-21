@@ -46,11 +46,12 @@ class PageJump(ui.Modal, title='Jump to page'):
 
 class ResultsView(ui.LayoutView):
     def __init__(self, ctx, title, subtitle, entries, *, per_page=10, permission=None, colour=ACCENT,
-                 single_page_controls=True):
+                 single_page_controls=True, header=None, thumbnail=None):
         super().__init__(timeout=600)
         self.owner_id = ctx.author.id
         self.guild_id = ctx.guild.id
         self.title, self.subtitle, self.entries = title, subtitle, entries
+        self.header, self.thumbnail = header, thumbnail
         self.per_page, self.permission, self.colour = per_page, permission, colour
         self.single_page_controls = single_page_controls
         self.page = 0
@@ -103,7 +104,10 @@ class ResultsView(ui.LayoutView):
             await interaction.message.delete()
 
         prev.callback, nxt.callback, jump.callback, close.callback = previous, following, go, dismiss
-        children = [ui.TextDisplay(f'### {self.title}\n{self.subtitle}'), ui.Separator(), ui.TextDisplay(text)]
+        heading = ui.TextDisplay(self.header or f'### {self.title}\n{self.subtitle}')
+        if self.thumbnail:
+            heading = ui.Section(heading, accessory=ui.Thumbnail(media=self.thumbnail))
+        children = [heading, ui.Separator(), ui.TextDisplay(text)]
         if self.pages > 1 or self.single_page_controls:
             children.extend((ui.Separator(), ui.TextDisplay(f'-# Page {self.page + 1}/{self.pages}'),
                              ui.ActionRow(prev, nxt, jump, close)))

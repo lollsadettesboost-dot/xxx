@@ -79,6 +79,53 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(commands.NoPrivateMessage):
             await self.cog.cog_check(self.ctx)
 
+    async def test_owner_evidence_is_recorded_with_attachment_and_exported(self):
+        sid = await self.begin()
+        self.cog.queue_media = AsyncMock()
+        attachment = {'url': 'https://cdn.discordapp.com/attachments/1/2/screenshot.png',
+                      'filename': 'screenshot.png'}
+        self.ctx.message = NS(id=301, attachments=[NS(to_dict=lambda: attachment)])
+        await Capture.note.callback(self.cog, self.ctx, description='Private warning after pressing Next')
+        self.cog.queue_media.assert_awaited_once()
+        await Capture.stop.callback(self.cog, self.ctx)
+        with zipfile.ZipFile(await self.cog.archive(sid)) as archive:
+            event = json.loads(archive.read('events.json'))[0]
+            timeline = json.loads(archive.read('timeline.json'))
+        self.assertEqual(event['type'], 'evidence')
+        self.assertEqual(event['data']['attachments'], [attachment])
+        self.assertEqual(timeline[0]['association'], 'owner_provided')
+        self.assertIn('Private warning', timeline[0]['description'])
+
+    async def test_owner_evidence_requires_access_and_active_session(self):
+        sid = await self.begin()
+        self.ctx.message = NS(id=301, attachments=[])
+        self.access = False
+        await Capture.note.callback(self.cog, self.ctx, description='test')
+        self.assertEqual((await db.fetchone('SELECT event_count FROM capture_sessions WHERE id=?', sid))[0], 0)
+
+    async def test_evidence_screenshot_is_downloaded_into_export(self):
+        sid = await self.begin()
+        attachment = {'url': 'https://cdn.discordapp.com/attachments/1/2/screenshot.png', 'filename': 'screenshot.png'}
+        self.ctx.message = NS(id=301, attachments=[NS(to_dict=lambda: attachment)])
+        class Content:
+            async def iter_chunked(self, size): yield b'screenshot'
+        class Response:
+            status, content_length, content = 200, 10, Content()
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+        class Client:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            def get(self, requested, **kwargs): return Response()
+        with patch('cogs.capture.aiohttp.ClientSession', Client):
+            await Capture.note.callback(self.cog, self.ctx, description='Private warning')
+            await Capture.stop.callback(self.cog, self.ctx)
+            await Capture.export.callback(self.cog, self.ctx, sid)
+        with zipfile.ZipFile(self.owner.send.await_args.kwargs['file'].fp) as archive:
+            media = json.loads(archive.read('media.json'))
+            self.assertEqual(archive.read(media[0]['file']), b'screenshot')
+
     async def test_legacy_session_schema_migrates_without_losing_data(self):
         await db.execute('INSERT INTO capture_sessions (guild_id,channel_id,owner_id,target_id,started) VALUES (?,?,?,?,?)',
                          10, 11, 20, 40, 100)

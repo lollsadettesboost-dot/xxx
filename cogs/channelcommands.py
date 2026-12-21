@@ -103,19 +103,27 @@ class ChannelCommands(commands.Cog):
             return await ctx.send(view=error('I could not clone that channel.'))
         await ctx.send(view=success(f'Cloned {clone.mention}.'))
 
-    @commands.command(name='topic', extras={'perm': 'Manage Channels', 'usage': 'topic [text]'})
+    @commands.command(name='topic', extras={'perm': 'Manage Channels', 'usage': 'topic [text|--clear]'})
     @commands.guild_only()
     @commands.has_permissions(manage_channels=True)
     @commands.bot_has_permissions(manage_channels=True)
     async def topic(self, ctx, *, text: str = None):
-        """Set or clear the current channel topic."""
+        """Show, set or clear the current channel topic with --clear."""
         if not isinstance(ctx.channel, discord.TextChannel):
             return await ctx.send(view=error('This channel does not have a topic.'))
+        if text is None:
+            if not ctx.channel.topic:
+                return await ctx.send(view=error(f"{ctx.channel.mention} doesn't have a topic!"),
+                                      allowed_mentions=discord.AllowedMentions.none())
+            topic = discord.utils.escape_mentions(ctx.channel.topic[:1024])
+            return await ctx.send(view=box(ui.TextDisplay(f'### {ctx.channel.mention}\n{topic}')),
+                                  allowed_mentions=discord.AllowedMentions.none())
+        clear = text.strip() == '--clear'
         try:
-            await ctx.channel.edit(topic=text[:1024] if text else None, reason=f'Requested by {ctx.author}')
+            await ctx.channel.edit(topic=None if clear else text[:1024], reason=f'Requested by {ctx.author}')
         except discord.HTTPException:
             return await ctx.send(view=error('I could not update that topic.'))
-        await ctx.send(view=success('Channel topic updated.' if text else 'Channel topic cleared.'))
+        await ctx.send(view=success('Channel topic cleared.' if clear else 'Channel topic updated.'))
 
     @commands.command(name='rename', extras={'perm': 'Manage Channels', 'usage': 'rename [channel] <name>'})
     @commands.guild_only()

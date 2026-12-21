@@ -249,7 +249,13 @@ Il proprietario del bot può usare `,capture start <ID bot>` nel canale di prova
 
 La raccolta registra i dati grezzi dei messaggi pubblici del bot scelto, compresi componenti non riconosciuti dalla libreria, modifiche, cancellazioni e tue reazioni. Scarica emoji personalizzate, sticker e altri media accessibili dal CDN Discord. Nello ZIP, `events.json` contiene gli eventi, `timeline.json` collega i comandi alle risposte e indica quando il collegamento è soltanto probabile; `emojis.json` elenca nomi, ID e file delle emoji; `missing-media.json` segnala i file non recuperati. Un nuovo export di una sessione precedente prova anche a recuperare le emoji presenti nei vecchi eventi, ma non può ricostruire dati che non erano stati registrati.
 
-Discord non invia a Liability i clic sui pulsanti di altre applicazioni né le loro risposte private: esegui tu le interazioni e usa `capture mark` per annotarle. Il bot registra le tue reazioni ai messaggi catturati. Sono richiesti Message Content Intent e permessi per visualizzare il canale e la cronologia, sia per il proprietario sia per il bot.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d6b828e22a6de01886110591fd38720876464e45b0fe14638dcbf0b0ee0be4ab -->
+
+Discord non invia a Liability i clic sui pulsanti di altre applicazioni né le loro risposte private: esegui tu le interazioni e usa `capture mark` per annotarle. Per conservarne uno screenshot o descriverle, allega uno screenshot al comando `,capture note <descrizione>` durante la registrazione. La nota sarà indicata come materiale fornito dal proprietario; gli allegati sono soggetti ai limiti dei media. Il bot registra le tue reazioni ai messaggi catturati. Sono richiesti Message Content Intent e permessi per visualizzare il canale e la cronologia, sia per il proprietario sia per il bot.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

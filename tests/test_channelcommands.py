@@ -7,6 +7,22 @@ from cogs.channelcommands import ChannelCommands, NukeConfirm
 
 
 class ChannelCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_topic_without_text_is_read_only_and_clear_is_explicit(self):
+        channel = Mock(spec=discord.TextChannel)
+        channel.topic = None
+        channel.mention = '<#123>'
+        channel.edit = AsyncMock()
+        ctx = SimpleNamespace(channel=channel, author=SimpleNamespace(id=10), send=AsyncMock())
+        await ChannelCommands.topic.callback(ChannelCommands(), ctx)
+        channel.edit.assert_not_awaited()
+        self.assertIn("doesn't have a topic", str(ctx.send.await_args.kwargs['view'].to_components()))
+        channel.topic = 'A topic'
+        await ChannelCommands.topic.callback(ChannelCommands(), ctx)
+        channel.edit.assert_not_awaited()
+        self.assertIn('A topic', str(ctx.send.await_args.kwargs['view'].to_components()))
+        await ChannelCommands.topic.callback(ChannelCommands(), ctx, text='--clear')
+        self.assertIsNone(channel.edit.await_args.kwargs['topic'])
+
     async def test_nuke_waits_for_confirmation_and_clones_once(self):
         clone = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock(), send=AsyncMock())
         permissions = SimpleNamespace(manage_channels=True)

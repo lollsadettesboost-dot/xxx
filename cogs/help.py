@@ -375,6 +375,7 @@ class UsageHelpButton(ui.Button):
 def usage_view(ctx, *, missing=None, invalid=False):
     mention = getattr(getattr(ctx, 'author', None), 'mention', '')
     if missing:
+        missing = ctx.command.extras.get('missing_names', {}).get(missing, missing)
         name = discord.utils.escape_markdown(str(missing))
         message = f'You need to provide `{name}`.'
     elif invalid:
@@ -385,6 +386,12 @@ def usage_view(ctx, *, missing=None, invalid=False):
     usage = _brief_usage(ctx, ctx.command)
     example = _example(ctx, ctx.command).replace('`', '')[:1000]
     view = OwnedHelpView(ctx)
+    if ctx.command.extras.get('capture_usage'):
+        message = message.rstrip('.')
+        view.add_item(ui.Container(ui.TextDisplay(f'{E.UI_WARNING} {lead}{message}'), sep(),
+                                   ui.TextDisplay(f'> -# Usage · `{usage}`\n> -# Example · `{example}`'),
+                                   accent_colour=HELP_ACCENT))
+        return view
     view.add_item(ui.Container(ui.TextDisplay(f'{E.UI_WARNING} {lead}{message}\n**Usage** `{usage}`\n-# Example: `{example}`'),
                                sep(), ui.ActionRow(UsageHelpButton(ctx)), accent_colour=HELP_ACCENT))
     return view

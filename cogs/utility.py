@@ -569,22 +569,25 @@ class Utility(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(view_audit_log=True)
     @commands.bot_has_permissions(view_audit_log=True)
-    async def audit(self, ctx, amount: int = 10):
+    async def audit(self, ctx, amount: int = 20):
         """Show recent audit log entries."""
         lines = []
         try:
             async for en in ctx.guild.audit_logs(limit=max(1, min(amount, 25))):
                 action = str(en.action).split(".")[-1].replace("_", " ").title()
-                target = getattr(en.target, 'mention', None) or discord.utils.escape_mentions(discord.utils.escape_markdown(getattr(en.target, 'name', '') or ''))
                 target_id = getattr(en.target, 'id', None)
                 actor = en.user.mention if en.user else 'Unknown'
-                lines.append(f'`{len(lines) + 1:02}` **{action}** {target}'+
-                             (f' `{target_id}`' if target_id else '') +
-                             f'\n<t:{int(en.created_at.timestamp())}:R> by {actor}')
+                lines.append(f'`{len(lines) + 1}` {action} '+
+                             (f'`{target_id}`' if target_id else 'N/A') +
+                             f'\n-# <t:{int(en.created_at.timestamp())}:R> by {actor}')
         except discord.HTTPException:
             return await ctx.send(view=error('I could not load the audit log.'))
-        title = f'Audit log for {discord.utils.escape_markdown(ctx.guild.name)}'
-        await ctx.send(view=ResultsView(ctx, title, f'{len(lines)} entries', lines, per_page=5, permission='view_audit_log'),
+        title = f'Audit log for @ {discord.utils.escape_mentions(discord.utils.escape_markdown(ctx.guild.name))}'
+        icon = getattr(ctx.guild, 'icon', None)
+        entries = f'{len(lines)} entr{"y" if len(lines) == 1 else "ies"}'
+        await ctx.send(view=ResultsView(ctx, title, entries, lines, per_page=5, permission='view_audit_log',
+                                        header=f'-# {title}\n### {entries}',
+                                        thumbnail=str(icon.url) if icon else None),
                        allowed_mentions=discord.AllowedMentions.none())
 
     # ================= PROFILES & AVATARS =================

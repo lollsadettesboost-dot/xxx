@@ -100,6 +100,15 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         self.assertIn('Ban Members', contents(interaction.edit_original_response.await_args.kwargs['view']))
 
+    async def test_capture_usage_places_syntax_below_separator(self):
+        self.ctx.command.extras.update(capture_usage=True, missing_names={'user': 'member'},
+                                       usage='kick <member> [reason]', example='kick @user some text')
+        payload = contents(usage_view(self.ctx, missing='user'))
+        self.assertIn('You need to provide `member`', payload)
+        self.assertIn('Usage · `!kick (member) [reason]`', payload)
+        self.assertIn('Example · `!kick @user some text`', payload)
+        self.assertEqual(children(usage_view(self.ctx, missing='user'), UsageHelpButton), [])
+
     async def test_detail_toggles_and_navigation_use_valid_emoji(self):
         command = self.ctx.command
         command.extras['flags'] = {'--time <duration>': 'Unban automatically.'}

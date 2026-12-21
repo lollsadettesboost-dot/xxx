@@ -1,4 +1,5 @@
 import unittest
+import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,10 +8,27 @@ import discord
 from PIL import Image
 
 from cogs.serverstats import StatsView
+from cogs.utility import Utility
 from utils import emojis as E
 
 
 class CaptureVisualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_audit_uses_captured_layout_and_actual_entries(self):
+        calls = []
+        async def audit_logs(limit):
+            calls.append(limit)
+            yield SimpleNamespace(action='AuditLogAction.channel_delete', target=SimpleNamespace(id=55),
+                                  user=SimpleNamespace(mention='<@77>'),
+                                  created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))
+        guild = SimpleNamespace(id=1, name='Example', icon=None, audit_logs=audit_logs)
+        ctx = SimpleNamespace(guild=guild, author=SimpleNamespace(id=1), send=AsyncMock())
+        await Utility.audit.callback(Utility(None), ctx)
+        payload = str(ctx.send.await_args.kwargs['view'].to_components())
+        self.assertEqual(calls, [20])
+        self.assertIn('-# Audit log for @ Example', payload)
+        self.assertIn('### 1 entry', payload)
+        self.assertIn('`1` Channel Delete `55`', payload)
+        self.assertIn('Page 1/1', payload)
     async def test_stats_tabs_use_white_slots_and_reject_other_users(self):
         ctx = SimpleNamespace(author=SimpleNamespace(id=1), guild=SimpleNamespace(name='Example'))
         state = StatsView(None, ctx)
