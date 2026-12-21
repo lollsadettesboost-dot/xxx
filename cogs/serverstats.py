@@ -11,10 +11,12 @@ from utils import db
 from utils.ui import sep
 from utils.components import Owned
 from utils import statscard
+from utils import emojis as E
 from utils.rankcard import _avatar
 
 PERIODS = {"1D": ("1D (1 Day)", 1), "7D": ("7D (1 Week)", 7), "1M": ("1M (1 Month)", 30), "3M": ("3M (3 Months)", 90)}
-TABS = [("messages", "💬"), ("overview", "🔲"), ("activity", "📈"), ("membership", "👥")]
+TABS = [("messages", "UI_STATS_CARD"), ("overview", "UI_STATS_OVERVIEW"),
+        ("activity", "UI_STATS_GRAPH"), ("membership", "UI_STATS_MEMBERS")]
 
 
 def day(offset=0):
@@ -36,7 +38,7 @@ class StatsView(Owned):
         sel.callback = self.guard(pick)
         r = ui.ActionRow()
         for t, emoji in TABS:
-            b = ui.Button(emoji=emoji, style=discord.ButtonStyle.primary if t == self.tab else discord.ButtonStyle.secondary, disabled=self.busy)
+            b = ui.Button(emoji=getattr(E, emoji), style=discord.ButtonStyle.primary if t == self.tab else discord.ButtonStyle.secondary, disabled=self.busy)
 
             def mk(t):
                 async def cb(i):

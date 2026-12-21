@@ -45,12 +45,14 @@ class PageJump(ui.Modal, title='Jump to page'):
 
 
 class ResultsView(ui.LayoutView):
-    def __init__(self, ctx, title, subtitle, entries, *, per_page=10, permission=None, colour=ACCENT):
+    def __init__(self, ctx, title, subtitle, entries, *, per_page=10, permission=None, colour=ACCENT,
+                 single_page_controls=True):
         super().__init__(timeout=600)
         self.owner_id = ctx.author.id
         self.guild_id = ctx.guild.id
         self.title, self.subtitle, self.entries = title, subtitle, entries
         self.per_page, self.permission, self.colour = per_page, permission, colour
+        self.single_page_controls = single_page_controls
         self.page = 0
         self.pages = max(1, math.ceil(len(entries) / per_page))
         self.render()
@@ -71,7 +73,7 @@ class ResultsView(ui.LayoutView):
         text = '\n'.join(self.entries[first:first + self.per_page]) or 'No entries.'
         prev = ui.Button(emoji=E.UI_PREVIOUS, style=discord.ButtonStyle.secondary, disabled=self.page == 0)
         nxt = ui.Button(emoji=E.UI_NEXT, style=discord.ButtonStyle.secondary, disabled=self.page + 1 >= self.pages)
-        jump = ui.Button(emoji=E.UI_RETURN, style=discord.ButtonStyle.secondary, disabled=self.pages == 1)
+        jump = ui.Button(emoji=E.UI_PAGE_JUMP, style=discord.ButtonStyle.secondary, disabled=self.pages == 1)
         close = ui.Button(emoji=E.UI_CLOSE, style=discord.ButtonStyle.danger)
 
         async def move(interaction, step):
@@ -101,7 +103,8 @@ class ResultsView(ui.LayoutView):
             await interaction.message.delete()
 
         prev.callback, nxt.callback, jump.callback, close.callback = previous, following, go, dismiss
-        self.add_item(ui.Container(ui.TextDisplay(f'### {self.title}\n{self.subtitle}'), ui.Separator(),
-                                   ui.TextDisplay(text), ui.Separator(),
-                                   ui.TextDisplay(f'-# Page {self.page + 1}/{self.pages}'),
-                                   ui.ActionRow(prev, nxt, jump, close), accent_colour=self.colour))
+        children = [ui.TextDisplay(f'### {self.title}\n{self.subtitle}'), ui.Separator(), ui.TextDisplay(text)]
+        if self.pages > 1 or self.single_page_controls:
+            children.extend((ui.Separator(), ui.TextDisplay(f'-# Page {self.page + 1}/{self.pages}'),
+                             ui.ActionRow(prev, nxt, jump, close)))
+        self.add_item(ui.Container(*children, accent_colour=self.colour))

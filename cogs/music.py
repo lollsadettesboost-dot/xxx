@@ -13,7 +13,7 @@ from cogs.help import show_usage
 from utils import db, timeparse
 from utils.music_presets import MUSIC_EQ
 from utils import emojis as E
-from utils.ui import sep, error, success, ACCENT, WHITE
+from utils.ui import sep, error, success, neutral_box, ACCENT, WHITE
 from utils.components import panel, TextModal
 
 LAVALINK_URI = os.getenv("LAVALINK_URI", "http://localhost:2333")
@@ -845,7 +845,9 @@ class Music(commands.Cog):
         """Show the current song."""
         p: wavelink.Player = ctx.voice_client
         if not p or not p.current:
-            return await ctx.send(view=error("Nothing is playing right now."))
+            mention = getattr(ctx.author, 'mention', '')
+            return await ctx.send(view=neutral_box(ui.TextDisplay(f'{E.UI_WARNING} {mention} · Nothing is playing.')),
+                                  allowed_mentions=discord.AllowedMentions.none())
         v, f = self.np_view(p, p.current)
         await ctx.send(view=v, file=f) if f else await ctx.send(view=v)
 

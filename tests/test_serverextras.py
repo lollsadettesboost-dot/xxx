@@ -58,3 +58,20 @@ class ServerExtrasTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.guild.active_threads = AsyncMock(side_effect=discord.Forbidden(response, 'denied'))
         await ServerExtras.threadcount.callback(self.cog, self.ctx)
         self.assertIn("Couldn't fetch active threads", self.content())
+
+    async def test_roles_and_emojis_page_without_truncation_or_mentions(self):
+        guild = self.ctx.guild
+        guild.name = 'Test'
+        guild.roles = [SimpleNamespace(id=n, mention=f'<@&{n}>', position=n, is_default=lambda: False)
+                       for n in range(1, 13)]
+        await ServerExtras.rolelist.callback(self.cog, self.ctx)
+        view = self.ctx.send.await_args.kwargs['view']
+        self.assertEqual(view.pages, 2)
+        self.assertIn('<@&12>', self.content())
+        self.assertFalse(self.ctx.send.await_args.kwargs['allowed_mentions'].roles)
+        guild.emoji_limit = 50
+        guild.emojis = [SimpleNamespace(id=100, name='test', url='https://cdn.discordapp.com/emojis/100.png')]
+        await ServerExtras.emojilist.callback(self.cog, self.ctx)
+        self.assertIn('1 of 50 emojis', self.content())
+        self.assertIn('`100`', self.content())
+        self.assertFalse(any(isinstance(x, discord.ui.Button) for x in self.ctx.send.await_args.kwargs['view'].walk_children()))

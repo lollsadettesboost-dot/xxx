@@ -70,6 +70,41 @@ class ImageSearchView(ui.LayoutView):
         await interaction.response.defer()
         await interaction.message.delete()
 
+
+class BibleView(ui.LayoutView):
+    """A passage and an owned control for another random verse."""
+    def __init__(self, cog, owner_id, data):
+        super().__init__(timeout=300)
+        self.cog, self.owner_id = cog, owner_id
+        title = discord.utils.escape_mentions(discord.utils.escape_markdown(str(data.get('reference') or 'Bible')[:200]))
+        content = discord.utils.escape_mentions(str(data.get('text') or '')[:3000])
+        translation = discord.utils.escape_mentions(discord.utils.escape_markdown(str(data.get('translation_name') or '')[:100]))
+        passage = f'### {title}\n{content}' + (f'\n-# {translation}' if translation else '')
+        another = ui.Button(label='Another verse', style=discord.ButtonStyle.secondary)
+        another.callback = self.another
+        buttons = [another]
+        verses = data.get('verses')
+        verse = verses[0] if isinstance(verses, list) and verses and isinstance(verses[0], dict) else {}
+        if isinstance(verse.get('book_name'), str) and isinstance(verse.get('chapter'), int):
+            chapter = quote(f"{verse['book_name']} {verse['chapter']}", safe='')
+            buttons.append(ui.Button(label='Chapter', url=f'https://www.biblegateway.com/passage/?search={chapter}',
+                                     style=discord.ButtonStyle.link))
+        self.add_item(ui.Container(ui.TextDisplay(passage), sep(), ui.ActionRow(*buttons), accent_colour=ACCENT))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    async def another(self, interaction):
+        await interaction.response.defer()
+        data = await self.cog.get_object('https://bible-api.com/', {'random': 'verse'})
+        if not data.get('text'):
+            return await interaction.followup.send('A verse is unavailable right now.', ephemeral=True)
+        await interaction.message.edit(view=BibleView(self.cog, self.owner_id, data),
+                                       allowed_mentions=discord.AllowedMentions.none())
+
 LOL_REGIONS = {'na1': 'americas', 'br1': 'americas', 'la1': 'americas', 'la2': 'americas',
                'euw1': 'europe', 'eun1': 'europe', 'tr1': 'europe', 'ru': 'europe', 'me1': 'europe',
                'kr': 'asia', 'jp1': 'asia', 'oc1': 'sea', 'ph2': 'sea', 'sg2': 'sea',
@@ -174,11 +209,16 @@ class ExternalTools(commands.Cog):
         await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='bible')
-    async def bible(self, ctx, *, reference: str):
-        """Look up a Bible passage by reference."""
-        data = await self.get_object(f'https://bible-api.com/{quote(reference[:200], safe="")}')
-        title = str(data.get('reference') or 'Bible')[:200]
-        await self.text(ctx, title, data.get('text'))
+    async def bible(self, ctx, *, reference: str = None):
+        """Look up a Bible passage, or show a random verse."""
+        if reference:
+            data = await self.get_object(f'https://bible-api.com/{quote(reference[:200], safe="")}')
+        else:
+            data = await self.get_object('https://bible-api.com/', {'random': 'verse'})
+        if not data.get('text'):
+            return await ctx.send(view=error('The service did not return a result.'))
+        owner_id = getattr(getattr(ctx, 'author', None), 'id', None)
+        await ctx.send(view=BibleView(self, owner_id, data), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='quran')
     async def quran(self, ctx, reference: str):
@@ -531,10 +571,32 @@ class ExternalTools(commands.Cog):
         def first_value(source, key):
             items = source.get(key)
             return str(items[0].get('value', 'Unknown')) if isinstance(items, list) and items and isinstance(items[0], dict) else 'Unknown'
-        name = first_value(area, 'areaName') + ', ' + first_value(area, 'country')
-        description = (f"{first_value(current, 'weatherDesc')}\nTemperature: {current.get('temp_C', '?')}°C / {current.get('temp_F', '?')}°F"
-                       f"\nHumidity: {current.get('humidity', '?')}% · Wind: {current.get('windspeedKmph', '?')} km/h")
-        await self.text(ctx, 'Weather in ' + discord.utils.escape_markdown(name[:150]), description)
+        def safe(value):
+            value = '?' if value is None or value == '' else value
+            return discord.utils.escape_mentions(discord.utils.escape_markdown(str(value)[:100]))
+
+        location = safe(first_value(area, 'areaName'))
+        region = safe(first_value(area, 'region'))
+        country = safe(first_value(area, 'country'))
+        condition = safe(first_value(current, 'weatherDesc'))
+        text = (f'### {condition} in {location}\n-# {region}, {country}\n'
+                f"## {safe(current.get('temp_C'))}°C · {safe(current.get('temp_F'))}°F")
+        if current.get('FeelsLikeC') is not None:
+            text += f"\nFeels like `{safe(current.get('FeelsLikeC'))}°C`"
+        days = data.get('weather') if isinstance(data.get('weather'), list) else []
+        today = days[0] if days and isinstance(days[0], dict) else {}
+        if today.get('mintempC') is not None and today.get('maxtempC') is not None:
+            text += f"\n**Today** `{safe(today['mintempC'])}°C` to `{safe(today['maxtempC'])}°C`"
+        text += (f"\n**Wind** `{safe(current.get('windspeedKmph'))} km/h` · "
+                 f"**Humidity** `{safe(current.get('humidity'))}%`")
+        if current.get('visibility') is not None:
+            text += f" · **Visibility** `{safe(current['visibility'])} km`"
+        astronomy = today.get('astronomy') if isinstance(today.get('astronomy'), list) else []
+        sun = astronomy[0] if astronomy and isinstance(astronomy[0], dict) else {}
+        if sun.get('sunrise') and sun.get('sunset'):
+            text += f"\n**Sunrise** `{safe(sun['sunrise'])}` · **Sunset** `{safe(sun['sunset'])}`"
+        text += '\n-# From [wttr.in](https://wttr.in/)'
+        await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='urban', aliases=['urbandictionary'], extras={'usage': 'urban <word>'})
     async def urban(self, ctx, *, word: str):

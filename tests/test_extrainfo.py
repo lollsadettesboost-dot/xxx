@@ -15,6 +15,7 @@ class ExtraInfoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('1420070400000', str(self.ctx.send.await_args.kwargs['view'].to_components()))
         await ExtraInfo.color.callback(self.cog, self.ctx, '#FF0080')
         self.assertIn('255, 0, 128', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        self.assertIn('**HSL**', str(self.ctx.send.await_args.kwargs['view'].to_components()))
         await ExtraInfo.color.callback(self.cog, self.ctx, '#invalid')
         self.assertIn('six-digit', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
@@ -58,6 +59,18 @@ class ExtraInfoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('2 enabled', text)
         self.assertIn('Community', text)
         self.assertIn('News', text)
+
+    async def test_guild_shows_icon_and_preserves_server_details(self):
+        self.ctx.guild = SimpleNamespace(id=789, name='Example', vanity_url_code=None, features=['COMMUNITY'],
+                                         nsfw_level='default', preferred_locale='en-US',
+                                         icon=SimpleNamespace(url='https://example.com/icon.png'))
+        await ExtraInfo.guild.callback(self.cog, self.ctx)
+        sent = self.ctx.send.await_args.kwargs
+        text = str(sent['view'].to_components())
+        self.assertIn('https://example.com/icon.png', text)
+        self.assertIn('`789`', text)
+        self.assertIn('COMMUNITY', text)
+        self.assertFalse(sent['allowed_mentions'].everyone)
 
     async def test_member_search_and_admin_listing(self):
         permissions = SimpleNamespace(administrator=True, kick_members=True, ban_members=True)
