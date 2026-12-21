@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, patch
 
 import discord
 from cogs.videoscraper import VideoScraper, VideoScraperPanel, parse_interval, video_urls
+from utils.public_fetch import TemporaryFetchError
+from utils.video_store import StoreUnavailable
 from utils import db
 
 
@@ -107,9 +109,24 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         fetch.assert_not_awaited()
         self.target.send.assert_not_awaited()
 
+    async def test_verification_fetches_bot_member_when_not_cached(self):
+        self.guild.me = None
+        self.cog.bot.user = self.me
+        self.guild.fetch_member.side_effect = [self.actor, self.me]
+        self.assertTrue(await self.cog.source_access(self.source, self.actor.id))
+        self.assertEqual([call.args[0] for call in self.guild.fetch_member.await_args_list], [5, 6])
+
     async def test_access_revocation_during_download_prevents_reposting(self):
         async def fetch(*args, **kwargs):
             self.allowed = False
+            return b'synthetic'
+        with patch('cogs.videoscraper.fetch_public', fetch):
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (0, 0))
+        self.target.send.assert_not_awaited()
+
+    async def test_source_removed_during_download_prevents_reposting(self):
+        async def fetch(*args, **kwargs):
+            await db.execute('DELETE FROM video_scraper_sources WHERE guild_id=? AND channel_id=?', 1, 12)
             return b'synthetic'
         with patch('cogs.videoscraper.fetch_public', fetch):
             self.assertEqual(await self.cog.run_scraper(1, force=True), (0, 0))
@@ -148,11 +165,44 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         self.allowed = False
         await verify.callback(interaction)
         self.assertEqual(await db.fetchone('SELECT operator_id FROM video_scraper_sources WHERE guild_id=?', 1), (0,))
+        self.assertIn('View Channel and Read Message History', str(interaction.followup.send.await_args.kwargs['view'].to_components()))
         self.allowed = True
         await verify.callback(interaction)
         self.assertEqual(await db.fetchone('SELECT operator_id FROM video_scraper_sources WHERE guild_id=?', 1), (5,))
         with patch('cogs.videoscraper.fetch_public', AsyncMock(return_value=b'synthetic')):
             self.assertEqual(await self.cog.run_scraper(1, force=True), (1, 0))
+
+    async def test_run_now_explains_unverified_imported_sources(self):
+        await db.execute('UPDATE video_scraper_sources SET operator_id=0 WHERE guild_id=?', 1)
+        ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
+        await VideoScraper.run.callback(self.cog, ctx)
+        text = str(ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('Verify Sources', text)
+        self.assertIn('skipped or failed **1**', text)
+
+    async def test_transient_download_failure_retries_without_advancing_cursor(self):
+        with patch('cogs.videoscraper.fetch_public', AsyncMock(side_effect=[TemporaryFetchError('temporary'), b'synthetic'])):
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (0, 1))
+            self.assertIsNone((await db.fetchone('SELECT cursor FROM video_scraper_sources WHERE guild_id=?', 1))[0])
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (1, 0))
+
+    async def test_transient_failure_in_one_source_does_not_block_another(self):
+        second = SimpleNamespace(id=13, guild=self.guild, permissions_for=self.source.permissions_for,
+                                 fetch_message=AsyncMock())
+        async def history(limit, after, oldest_first):
+            yield message(20, ['https://cdn.example/other.mp4'])
+        second.history = history
+        self.cog.bot.get_channel = lambda channel_id: self.source if channel_id == 12 else second
+        await db.execute('INSERT INTO video_scraper_sources (guild_id,channel_id,operator_id) VALUES (?,?,?)', 1, 13, 5)
+        async def fetch(url, **kwargs):
+            if 'other' not in url:
+                raise OSError('temporary')
+            return b'synthetic'
+        with patch('cogs.videoscraper.random.shuffle', lambda rows: None), \
+             patch('cogs.videoscraper.fetch_public', fetch):
+            self.assertEqual(await self.cog.run_scraper(1, force=True), (1, 1))
+        self.assertIsNone((await db.fetchone('SELECT cursor FROM video_scraper_sources WHERE guild_id=? AND channel_id=?', 1, 12))[0])
+        self.assertEqual((await db.fetchone('SELECT cursor FROM video_scraper_sources WHERE guild_id=? AND channel_id=?', 1, 13))[0], 20)
 
     async def test_cursor_progresses_after_a_full_nonvideo_page(self):
         self.items = [message(i) for i in range(1, 2001)] + [message(2001, ['https://cdn.example/last.mp4'])]
@@ -249,6 +299,21 @@ class VideoScraperTests(unittest.IsolatedAsyncioTestCase):
         await modal.on_submit(submit)
         self.assertEqual((await self.cog.config(1))[6], 'New title')
         self.assertIn('New title', str(original.edit.await_args.kwargs['view'].to_components()))
+
+    async def test_panel_reports_storage_outage_without_changing_page(self):
+        self.guild.name, self.guild.icon = 'Server', None
+        self.actor.guild_permissions = discord.Permissions(administrator=True)
+        ctx = SimpleNamespace(guild=self.guild, author=self.actor, send=AsyncMock())
+        panel = VideoScraperPanel(ctx, self.cog)
+        view = await panel.view()
+        appearance = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Appearance')
+        interaction = SimpleNamespace(user=self.actor, guild_id=1,
+                                      response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()))
+        with patch.object(self.cog, 'config', AsyncMock(side_effect=StoreUnavailable('unavailable'))):
+            await appearance.callback(interaction)
+        self.assertEqual(panel.page, 'main')
+        self.assertTrue(interaction.response.send_message.await_args.kwargs['ephemeral'])
+        interaction.response.edit_message.assert_not_awaited()
 
     async def test_source_resolution_falls_back_to_discord_and_still_checks_access(self):
         self.cog.bot.get_channel = lambda _: None

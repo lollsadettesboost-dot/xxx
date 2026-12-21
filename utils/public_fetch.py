@@ -6,6 +6,10 @@ from urllib.parse import urljoin, urlsplit
 import aiohttp
 
 
+class TemporaryFetchError(ValueError):
+    """A public endpoint is temporarily unavailable or rate limited."""
+
+
 def is_public(address):
     try:
         ip = ipaddress.ip_address(address.split('%', 1)[0])
@@ -64,6 +68,8 @@ async def fetch_public(url, limit=8_000_000, user_agent=None):
                             raise ValueError('The image URL redirected without a destination.')
                         url = urljoin(url, location)
                         continue
+                    if response.status == 429 or response.status >= 500:
+                        raise TemporaryFetchError('The image could not be downloaded.')
                     if response.status >= 400:
                         raise ValueError('The image could not be downloaded.')
                     if response.content_length is not None and response.content_length > limit:

@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands
 from utils.checks import NotAntinukeAdmin, CommandDisabledHere, IgnoredCommandUser, ModerationCommandDisabled
 from utils.ui import error
+from utils.video_store import StoreUnavailable
 from cogs.help import show_usage
 
 
@@ -14,6 +15,8 @@ class Errors(commands.Cog):
     @commands.Cog.listener()
     async def on_command_error(self, ctx, err):
         err = getattr(err, "original", err)
+        if isinstance(err, StoreUnavailable):
+            return await ctx.send(view=error(str(err)))
         if isinstance(err, commands.CommandNotFound):
             return
         if isinstance(err, (IgnoredCommandUser, ModerationCommandDisabled)):

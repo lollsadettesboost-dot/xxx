@@ -5,7 +5,21 @@
 2. Railway -> **New Project** -> **Deploy from GitHub repo** -> scegli il repo.
 3. Nel servizio apri **Variables** e aggiungi **`TOKEN`** = il token del bot. Fine: il resto e' opzionale.
 4. Developer Portal -> **Bot** -> attiva **Server Members Intent** e **Message Content Intent** (senza, il bot si ferma con un errore chiaro nei log).
-5. **Consigliato:** nel servizio -> **Settings -> Volumes -> Add Volume**, mount path `/data`. Il bot lo rileva da solo e salva li' database ed emoji; senza volume i dati si azzerano a ogni deploy.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:440990aa92f14b7db09a11b0d0d28e8d64bd7a5bc8925710b0c94d053d457582 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c465aa0324b71ba4ed8d83bda2949b29c6dc6d6f40e8cefa7a472bda71cd09fb -->
+
+5. **Consigliato:** nel servizio -> **Settings -> Volumes -> Add Volume**, mount path `/data`. Il bot lo rileva e salva lì SQLite ed emoji; senza volume questi dati possono andare persi a ogni deploy.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+Per `config`, imposta `DATABASE_URL` su PostgreSQL con permessi di creazione tabelle: configurazione, sorgenti verificate e cursori vengono salvati in tabelle Liability separate e sopravvivono ai deploy. Le sorgenti importate vanno verificate da un amministratore con accesso ai canali; anche il bot deve poterli leggere. Senza PostgreSQL, `config` usa SQLite e richiede il volume persistente. Se PostgreSQL non è raggiungibile, `config` non ripiega su una copia locale obsoleta. La pubblicazione su Discord e il salvataggio del cursore sono operazioni separate: un'interruzione tra le due può causare un duplicato.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Il link d'invito ("Invite Me") viene generato da solo a partire dal token. Variabili opzionali: vedi `.env.example`.
 
