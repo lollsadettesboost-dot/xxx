@@ -52,7 +52,13 @@ Da sapere:
 
 <!-- coderabbit-ai-generated-section:v1:e0a286640a9d4402b1210d1a3f791e998bc808f5435625f7fb956bc21b427dc5 -->
 
-- Le emoji dell’interfaccia mancanti vengono caricate all’avvio anche se il bot ha già una configurazione, quando `AUTO_SYNC_EMOJIS=true`. Gli slot già configurati vengono mantenuti; i riferimenti sono salvati in `data/emojis.json`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:57e04c28c5864c34172c4742fd52ff919c0760cd5d76c5b64b2ae222c6f73eed -->
+
+- Con `AUTO_SYNC_EMOJIS=true`, all’avvio gli slot elencati in `emoji_images/white-slots.json` vengono associati alle versioni bianche caricate come nuove emoji dell’applicazione. Le emoji originali non vengono eliminate e i messaggi già inviati mantengono i loro ID. Se il caricamento fallisce, lo slot mantiene il riferimento esistente e l’errore appare nei log. Gli altri slot già configurati vengono mantenuti; i riferimenti sono salvati in `data/emojis.json`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 - Owner commands: `,emojis sync` (folder dobara upload), `,emojis add <slot>` + image attach (ek slot badlo), `,emojis slots`, `,emojis list`, `,emojis reload`.

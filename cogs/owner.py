@@ -102,6 +102,61 @@ class EmojiTools(commands.Cog):
             if path and _os.path.exists(path):
                 _os.unlink(path)
 
+    @staticmethod
+    def _white_slots():
+        """Packaged emoji that have a recolored version."""
+        try:
+            with open(_os.path.join(EMOJI_DIR, "white-slots.json")) as file:
+                values = _json.load(file)
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                raise ValueError("expected a list of slots")
+            return set(values) & set(E.all_slots())
+        except FileNotFoundError:
+            return set()
+        except (OSError, ValueError) as ex:
+            raise EmojiRenameError(f"cannot read white emoji manifest: {ex}") from ex
+
+    @staticmethod
+    def _white_name(slot):
+        name = f"liability_w_{slot}"
+        if len(name) > 32:
+            raise EmojiRenameError(f"white emoji name too long: {slot}")
+        return name
+
+    async def sync_white_slots(self):
+        """Point recolored slots at white application emojis without deleting old ones."""
+        async with self._sync_lock:
+            slots = self._white_slots()
+            saved = self._load(strict=True)
+            live = await self.bot.fetch_application_emojis()
+            by_name = {}
+            for emoji in live:
+                by_name.setdefault(emoji.name.casefold(), []).append(emoji)
+            uploaded, failed = 0, []
+            for slot in sorted(slots):
+                name = self._white_name(slot)
+                matches = by_name.get(name.casefold(), [])
+                if len(matches) > 1:
+                    failed.append(f"{slot}: ambiguous name")
+                    continue
+                if matches:
+                    emoji = matches[0]
+                else:
+                    try:
+                        with open(_os.path.join(EMOJI_DIR, f"{slot}.png"), "rb") as file:
+                            data = file.read()
+                        emoji = await self.bot.create_application_emoji(name=name, image=data)
+                    except (OSError, _discord.HTTPException):
+                        failed.append(f"{slot}: upload failed")
+                        continue
+                    by_name[name.casefold()] = [emoji]
+                    uploaded += 1
+                # Save each slot after upload so an interruption cannot orphan all progress.
+                saved[slot] = str(emoji)
+                self._save(saved)
+                E.reload()
+            return uploaded, failed
+
     async def _existing(self):
         """Fetch application emojis and reconcile saved references by ID."""
         saved = self._load(strict=True)
@@ -118,11 +173,15 @@ class EmojiTools(commands.Cog):
                     changed = True
         # Rebuild missing slot references from the existing application emojis.
         # Ambiguous names are left alone rather than choosing a different image.
+        white_slots = self._white_slots()
         for slot in E.all_slots():
             if slot in saved:
                 continue
-            name = f"liability_{slot}"[:32]
+            name = self._white_name(slot) if slot in white_slots else f"liability_{slot}"[:32]
             matches = [emoji for emoji in emojis if emoji.name.lower() == name]
+            if not matches and slot in white_slots:
+                name = f"liability_{slot}"[:32]
+                matches = [emoji for emoji in emojis if emoji.name.lower() == name]
             if len(matches) == 1:
                 saved[slot] = str(matches[0])
                 changed = True
@@ -278,13 +337,16 @@ class EmojiTools(commands.Cog):
             except EmojiRenameError as ex:
                 return 0, [f"rename: {ex}"]
             d = self._load()
+            white_slots = self._white_slots()
             sem, done = _asyncio.Semaphore(4), 0
 
             async def one(slot, fn):
                 nonlocal done
                 name = f"liability_{slot}"[:32]
-                if not force and slot in E.UI_SLOTS and slot in d:
-                    return  # Preserve a manually selected interface emoji.
+                if not force and slot in d and (slot in E.UI_SLOTS or
+                                                   (slot in white_slots and d[slot].startswith(
+                                                       (f"<:{self._white_name(slot)}:", f"<a:{self._white_name(slot)}:")))):
+                    return  # Keep interface overrides and recolored references.
                 if not force and name in existing:
                     d[slot] = str(existing[name])  # pehle se hai - bas json mein jod do
                     return
@@ -386,7 +448,13 @@ class EmojiTools(commands.Cog):
     async def emojis_sync(self, ctx, mode: str = ""):
         """emoji_images/ ki nayi files upload karo (naam = slot naam). `emojis sync force` se sab dobara upload."""
         async with ctx.typing():
-            done, bad = await self.sync_folder(force=mode.lower() == "force")
+            if mode.lower() == "force":
+                done, bad = await self.sync_folder(force=True)
+            else:
+                done, bad = await self.sync_white_slots()
+                other_count, other_bad = await self.sync_folder()
+                done += other_count
+                bad.extend(other_bad)
         await ctx.send(view=success(f"Uploaded **{done}** emojis." + ("\n**Failed:** " + ", ".join(bad[:6]) if bad else "")))
 
     @commands.Cog.listener()
@@ -396,7 +464,9 @@ class EmojiTools(commands.Cog):
             async with self._sync_lock:
                 existing = await self._existing()
                 had_saved_map = _os.path.exists("data/emojis.json")
-                await self._refresh_help(existing)
+                # White assets use a new ID; preserve earlier messages and old images.
+                if "help" not in self._white_slots():
+                    await self._refresh_help(existing)
         except (_discord.HTTPException, OSError) as ex:
             print(f"[emojis] rename fetch failed: {ex}")
             return
@@ -408,6 +478,10 @@ class EmojiTools(commands.Cog):
         if not self._ui_sync_attempted:
             self._ui_sync_attempted = True
             try:
+                white_count, white_failed = await self.sync_white_slots()
+                if white_count or white_failed:
+                    print(f"[emojis] white sync: {white_count} uploaded" +
+                          (f", failed: {white_failed}" if white_failed else ""))
                 count, failed = await self.sync_ui_slots()
                 if count or failed:
                     print(f"[emojis] interface sync: {count} uploaded" + (f", failed: {failed}" if failed else ""))

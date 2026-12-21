@@ -387,6 +387,113 @@ class EmojiRenameTests(unittest.IsolatedAsyncioTestCase):
         existing.delete.assert_not_awaited()
         self.bot.create_application_emoji.assert_not_awaited()
 
+    async def test_packaged_white_icons_and_distinct_progress_pieces(self):
+        assets = Path(__file__).resolve().parent.parent / 'emoji_images'
+        import json
+        slots = json.loads((assets / 'white-slots.json').read_text())
+        self.assertEqual(len(slots), len(set(slots)))
+        for slot in slots:
+            self.assertIn(slot, E.all_slots())
+            self.assertLessEqual(len(self.tools._white_name(slot)), 32)
+            with Image.open(assets / f'{slot}.png') as im:
+                for r, g, b, alpha in im.convert('RGBA').getdata():
+                    if alpha:
+                        self.assertEqual((r, g), (g, b), slot)
+        for suffix in ('mid', 'right'):
+            with Image.open(assets / f'bar_{suffix}_empty.png') as empty:
+                self.assertIn(0, empty.getchannel('A').getdata())
+                self.assertGreater(empty.getchannel('A').getextrema()[1], 0)
+
+    async def test_white_sync_reuses_or_uploads_without_deleting_existing(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/white-slots.json').write_text('["ui_vm_lock", "ui_vm_hide"]')
+        for slot in ('ui_vm_lock', 'ui_vm_hide'):
+            Path(f'emoji_images/{slot}.png').write_bytes(self.image_bytes('white'))
+        old = FakeEmoji('liability_ui_vm_lock', 123)
+        white = FakeEmoji('liability_w_ui_vm_hide', 456)
+        self.tools._save({'ui_vm_lock': str(old)})
+        live = [old, white]
+        self.bot.fetch_application_emojis = AsyncMock(side_effect=lambda: list(live))
+
+        async def create(*, name, image):
+            emoji = FakeEmoji(name, 789)
+            live.append(emoji)
+            return emoji
+
+        self.bot.create_application_emoji.side_effect = create
+        self.assertEqual(await self.tools.sync_white_slots(), (1, []))
+        self.assertEqual(self.tools._load(), {'ui_vm_lock': '<:liability_w_ui_vm_lock:789>',
+                                               'ui_vm_hide': str(white)})
+        self.assertEqual(await self.tools.sync_white_slots(), (0, []))
+        self.bot.create_application_emoji.assert_awaited_once()
+        old.delete.assert_not_awaited()
+        white.delete.assert_not_awaited()
+
+    async def test_first_start_does_not_upload_recolored_non_ui_twice(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/white-slots.json').write_text('["tick"]')
+        Path('emoji_images/tick.png').write_bytes(self.image_bytes('white'))
+        live = []
+        self.bot.fetch_application_emojis = AsyncMock(side_effect=lambda: list(live))
+
+        async def create(*, name, image):
+            emoji = FakeEmoji(name, 123)
+            live.append(emoji)
+            return emoji
+
+        self.bot.create_application_emoji.side_effect = create
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
+            await self.tools.on_ready()
+        self.bot.create_application_emoji.assert_awaited_once()
+        self.assertEqual(self.tools._load()['tick'], '<:liability_w_tick:123>')
+
+    async def test_white_sync_failure_keeps_old_reference_and_retries(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/white-slots.json').write_text('["ui_vm_lock"]')
+        Path('emoji_images/ui_vm_lock.png').write_bytes(self.image_bytes('white'))
+        old = FakeEmoji('liability_ui_vm_lock', 123)
+        self.tools._save({'ui_vm_lock': str(old)})
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[old])
+        self.bot.create_application_emoji.side_effect = discord.HTTPException(
+            SimpleNamespace(status=400, reason='Bad Request'), 'upload rejected')
+        count, errors = await self.tools.sync_white_slots()
+        self.assertEqual(count, 0)
+        self.assertIn('ui_vm_lock', errors[0])
+        self.assertEqual(self.tools._load()['ui_vm_lock'], str(old))
+        old.delete.assert_not_awaited()
+
+    async def test_white_sync_recovers_saved_map_from_discord(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/white-slots.json').write_text('["ui_vm_lock"]')
+        old = FakeEmoji('liability_ui_vm_lock', 123)
+        white = FakeEmoji('liability_w_ui_vm_lock', 456)
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[old, white])
+        await self.tools._existing()
+        self.assertEqual(self.tools._load()['ui_vm_lock'], str(white))
+        old.delete.assert_not_awaited()
+
+    async def test_ambiguous_white_emoji_does_not_replace_original(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/white-slots.json').write_text('["ui_vm_lock"]')
+        old = FakeEmoji('liability_ui_vm_lock', 123)
+        self.tools._save({'ui_vm_lock': str(old)})
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[
+            old, FakeEmoji('liability_w_ui_vm_lock', 456), FakeEmoji('liability_w_ui_vm_lock', 789)])
+        count, errors = await self.tools.sync_white_slots()
+        self.assertEqual(count, 0)
+        self.assertIn('ambiguous', errors[0])
+        self.assertEqual(self.tools._load()['ui_vm_lock'], str(old))
+        old.delete.assert_not_awaited()
+
+    async def test_white_startup_respects_auto_sync_setting(self):
+        os.mkdir('emoji_images')
+        Path('emoji_images/white-slots.json').write_text('["help", "ui_vm_lock"]')
+        Path('emoji_images/help.png').write_bytes(self.image_bytes('white'))
+        self.bot.fetch_application_emojis = AsyncMock(return_value=[])
+        with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'false'}):
+            await self.tools.on_ready()
+        self.bot.create_application_emoji.assert_not_awaited()
+
 
 if __name__ == '__main__':
     unittest.main()
