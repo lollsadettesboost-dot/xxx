@@ -11,6 +11,7 @@ UI_PREFIX = "⌘"
 UI_COMMANDS = "▣"
 UI_HELP = "❔"
 UI_HOME = "🏠"
+UI_GRID = "🔲"
 UI_INFORMATION = "ℹ️"
 UI_MODERATION = "🔨"
 UI_SERVER = "⚙️"
@@ -124,7 +125,7 @@ _ATTRS = {
 
 UI_SLOTS = {
     "ui_modules": "UI_MODULES", "ui_prefix": "UI_PREFIX", "ui_commands": "UI_COMMANDS",
-    "ui_help": "UI_HELP", "ui_home": "UI_HOME", "ui_information": "UI_INFORMATION",
+    "ui_help": "UI_HELP", "ui_home": "UI_HOME", "ui_grid": "UI_GRID", "ui_information": "UI_INFORMATION",
     "ui_moderation": "UI_MODERATION", "ui_server": "UI_SERVER", "ui_utility": "UI_UTILITY",
     "ui_socials": "UI_SOCIALS", "ui_permissions": "UI_PERMISSIONS", "ui_parameters": "UI_PARAMETERS",
     "ui_warning": "UI_WARNING", "ui_aliases": "UI_ALIASES", "ui_manipulation": "UI_MANIPULATION",

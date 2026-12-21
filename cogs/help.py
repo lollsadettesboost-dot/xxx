@@ -9,7 +9,7 @@ from utils.catalog import CATEGORIES
 from utils.ui import ACCENT, DOCS_URL, INVITE_URL, SUPPORT_URL, sep
 
 
-DESCRIPTION = "Explore commands for managing your server and community."
+DESCRIPTION = "Experience the ultimate Discord bot designed for seamless management and community engagement."
 CATEGORY_ICONS = {
     'General': 'UI_HOME', 'Information': 'UI_INFORMATION',
     'Moderation': 'UI_MODERATION', 'Server': 'UI_SERVER', 'Utility': 'UI_UTILITY',
@@ -139,7 +139,7 @@ def _section(text, bot):
 
 
 def _intro():
-    return [banner('liability'), ui.TextDisplay(f'# liability\n{DESCRIPTION}')]
+    return [banner('help'), ui.TextDisplay(f'# liability\n{DESCRIPTION}\n-# Developed by l')]
 
 
 def _links():
@@ -163,7 +163,7 @@ class CategorySelect(ui.Select):
         self.ctx = ctx
         categories = command_categories(ctx.bot)
         options = [discord.SelectOption(label='Home', description='Back to the overview', value='Home',
-                                        emoji=E.UI_HOME, default=selected == 'Home')]
+                                        emoji=E.UI_GRID, default=selected == 'Home')]
         options.extend(discord.SelectOption(
             label=name, description=f'{_count(entries):,} commands',
             emoji=_category_icon(name), value=name, default=selected == name,
@@ -213,7 +213,7 @@ def category_view(ctx, name, page=0):
         children.extend([ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
                          ui.ActionRow(CategoryPageButton(ctx, name, page, -1, len(pages)),
                                       CategoryPageButton(ctx, name, page, 1, len(pages)))])
-    children.extend([sep(), _links(), sep(), select_row(ctx, name)])
+    children.extend([sep(), _links(), sep(), select_row(ctx, name), ui.ActionRow(SearchButton(ctx))])
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*children, accent_colour=ACCENT))
     return view
@@ -222,12 +222,12 @@ def category_view(ctx, name, page=0):
 def main_panel(ctx):
     categories = command_categories(ctx.bot)
     count = sum(_count(entries) for entries in categories.values())
-    details = (f'> {E.UI_PREFIX} Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
-               f'> {E.UI_COMMANDS} Commands · `{count:,}`\n> {E.UI_MODULES} Modules · `{len(categories)}`\n'
-               f'> {E.UI_HELP} Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
+    details = (f'> Prefix · `{discord.utils.escape_markdown(_prefix(ctx))}`\n'
+               f'> Commands · `{count:,}`\n> Modules · `{len(categories)}`\n'
+               f'> Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*_intro(), sep(), _section(details, ctx.bot), sep(), _links(), sep(),
-                               select_row(ctx), ui.ActionRow(SearchButton(ctx)), accent_colour=ACCENT))
+                               select_row(ctx), accent_colour=ACCENT))
     return view
 
 

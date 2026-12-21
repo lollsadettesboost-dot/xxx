@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 
 from cogs.errors import Errors
-from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, DetailToggle, UsageHelpButton,
+from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, CommandSearch, DetailToggle, SearchButton, UsageHelpButton,
                        category_view, command_categories, command_view, main_panel, show_usage, usage_view)
 from utils.ui import ACCENT, error, success
 from utils import emojis as E
@@ -57,7 +57,10 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('liability', payload)
         self.assertIn('Commands · `3`', payload)
         self.assertIn('Prefix · `!`', payload)
-        self.assertIn('attachment://banner_liability.png', payload)
+        self.assertIn('attachment://banner_help.png', payload)
+        self.assertIn('Developed by l', payload)
+        self.assertIn('Experience the ultimate Discord bot', payload)
+        self.assertEqual(len(children(panel, SearchButton)), 0)
         self.assertEqual(panel.children[0].accent_colour, ACCENT)
         select = children(panel, CategorySelect)[0]
         self.assertLessEqual(len(select.options), 25)
@@ -69,6 +72,12 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
             'Home', 'General', 'Information', 'Moderation', 'Server', 'Utility', 'Socials',
             'Last.fm', 'Security', 'Fun', 'Economy', 'Voice', 'Manipulation', 'Music'])
         self.assertEqual(sum(len(v) for v in command_categories(self.bot).values()), 2)
+
+    async def test_search_remains_available_from_categories(self):
+        button = children(category_view(self.ctx, 'Moderation'), SearchButton)[0]
+        interaction = SimpleNamespace(response=SimpleNamespace(send_modal=AsyncMock()))
+        await button.callback(interaction)
+        self.assertIsInstance(interaction.response.send_modal.await_args.args[0], CommandSearch)
 
     async def test_missing_argument_card_and_private_help_button(self):
         parameter = self.ctx.command.clean_params['user']
@@ -148,10 +157,10 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         with patch.multiple(E, **values):
             panel = main_panel(self.ctx)
             for attr in ('UI_PREFIX', 'UI_COMMANDS', 'UI_MODULES', 'UI_HELP'):
-                self.assertIn(values[attr], contents(panel))
+                self.assertNotIn(values[attr], contents(panel))
             options = {option.value: str(option.emoji) for option in children(panel, CategorySelect)[0].options}
             for category, attr in {
-                'Home': 'UI_HOME', 'General': 'UI_HOME', 'Information': 'UI_INFORMATION',
+                'Home': 'UI_GRID', 'General': 'UI_HOME', 'Information': 'UI_INFORMATION',
                 'Moderation': 'UI_MODERATION', 'Server': 'UI_SERVER', 'Utility': 'UI_UTILITY',
                 'Socials': 'UI_SOCIALS', 'Security': 'UI_SECURITY', 'Fun': 'UI_FUN',
                 'Economy': 'UI_ECONOMY', 'Voice': 'UI_VOICE', 'Manipulation': 'UI_MANIPULATION',
