@@ -1,9 +1,9 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import discord
-from cogs.channelcommands import ChannelCommands
+from cogs.channelcommands import ChannelCommands, NukeConfirm
 
 
 class ChannelCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -11,16 +11,23 @@ class ChannelCommandTests(unittest.IsolatedAsyncioTestCase):
         clone = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock(), send=AsyncMock())
         permissions = SimpleNamespace(manage_channels=True)
         channel = SimpleNamespace(position=4, clone=AsyncMock(return_value=clone), delete=AsyncMock(), permissions_for=Mock(return_value=permissions))
-        ctx = SimpleNamespace(channel=channel)
+        ctx = SimpleNamespace(channel=channel, author=SimpleNamespace(id=10), guild=SimpleNamespace(id=20), send=AsyncMock())
         cog = ChannelCommands()
-        with patch('cogs.channelcommands.send_confirm', new=AsyncMock()) as confirmation:
-            await ChannelCommands.nuke.callback(cog, ctx)
+        await ChannelCommands.nuke.callback(cog, ctx)
         channel.clone.assert_not_awaited()
-        callback = confirmation.await_args.args[3]
-        interaction = SimpleNamespace(user=SimpleNamespace(), response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        view = ctx.send.await_args.kwargs['view']
+        self.assertIsInstance(view, NukeConfirm)
+        self.assertEqual(view.timeout, 600)
+        self.assertIn('message history deleted', str(view.to_components()))
+        self.assertEqual(view.confirm.style, discord.ButtonStyle.danger)
+        interaction = SimpleNamespace(user=SimpleNamespace(id=10), guild_id=20, response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
                                       followup=SimpleNamespace(send=AsyncMock()))
-        await callback(interaction)
-        await callback(interaction)
+        self.assertTrue(await view.interaction_check(interaction))
+        outsider = SimpleNamespace(user=SimpleNamespace(id=11), guild_id=20,
+                                   response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(outsider))
+        await view.confirm.callback(interaction)
+        await view.confirm.callback(interaction)
         channel.clone.assert_awaited_once()
         clone.edit.assert_awaited_once()
         channel.delete.assert_awaited_once()
@@ -33,10 +40,31 @@ class ChannelCommandTests(unittest.IsolatedAsyncioTestCase):
         clone = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock(), send=AsyncMock())
         channel = SimpleNamespace(position=4, clone=AsyncMock(return_value=clone), delete=AsyncMock(side_effect=failure),
                                   permissions_for=Mock(return_value=SimpleNamespace(manage_channels=True)))
-        with patch('cogs.channelcommands.send_confirm', new=AsyncMock()) as confirmation:
-            await ChannelCommands.nuke.callback(ChannelCommands(), SimpleNamespace(channel=channel))
-        interaction = SimpleNamespace(user=SimpleNamespace(), response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
-        await confirmation.await_args.args[3](interaction)
+        ctx = SimpleNamespace(channel=channel, author=SimpleNamespace(id=10), guild=SimpleNamespace(id=20), send=AsyncMock())
+        await ChannelCommands.nuke.callback(ChannelCommands(), ctx)
+        view = ctx.send.await_args.kwargs['view']
+        interaction = SimpleNamespace(user=SimpleNamespace(id=10), guild_id=20, response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        await view.confirm.callback(interaction)
         clone.delete.assert_awaited_once()
         clone.send.assert_not_awaited()
         self.assertIn('original remains', interaction.followup.send.await_args.args[0])
+
+    async def test_cancel_and_expiry_do_not_replace_channel(self):
+        channel = SimpleNamespace(clone=AsyncMock())
+        message = SimpleNamespace(edit=AsyncMock())
+        ctx = SimpleNamespace(channel=channel, author=SimpleNamespace(id=10), guild=SimpleNamespace(id=20),
+                              send=AsyncMock(return_value=message))
+        await ChannelCommands.nuke.callback(ChannelCommands(), ctx)
+        view = ctx.send.await_args.kwargs['view']
+        await view.on_timeout()
+        self.assertTrue(view.confirm.disabled)
+        self.assertTrue(view.cancel.disabled)
+        message.edit.assert_awaited_once_with(view=view)
+        channel.clone.assert_not_awaited()
+
+        await ChannelCommands.nuke.callback(ChannelCommands(), ctx)
+        view = ctx.send.await_args.kwargs['view']
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        await view.cancel.callback(interaction)
+        self.assertIn('cancelled', str(interaction.response.edit_message.await_args.kwargs['view'].to_components()))
+        channel.clone.assert_not_awaited()

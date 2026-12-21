@@ -1,11 +1,47 @@
 """Additional channel management commands."""
 import re
+import time
 
 import discord
 from discord.ext import commands
+from discord import ui
 
-from utils.components import send_confirm
-from utils.ui import error, success
+from utils.ui import box, error, success
+
+
+class NukeConfirm(ui.LayoutView):
+    def __init__(self, ctx, on_confirm):
+        super().__init__(timeout=600)
+        self.owner_id, self.guild_id = ctx.author.id, ctx.guild.id
+        self.message = None
+        self.confirm = ui.Button(label='Nuke', style=discord.ButtonStyle.danger)
+        self.cancel = ui.Button(label='Cancel', style=discord.ButtonStyle.secondary)
+        self.confirm.callback = on_confirm
+        self.cancel.callback = self.cancelled
+        expiry = int(time.time()) + 600
+        self.add_item(ui.Container(
+            ui.TextDisplay('### Are you sure?\nAre you sure that you want to **nuke this channel**?\n'
+                           '-# The channel will be replaced and its message history deleted.'),
+            ui.Separator(), ui.ActionRow(self.confirm, self.cancel),
+            ui.TextDisplay(f'-# Closes <t:{expiry}:R>'), accent_colour=0xED4245))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    async def cancelled(self, interaction):
+        self.stop()
+        await interaction.response.edit_message(view=box(ui.TextDisplay('Channel replacement cancelled.')))
+
+    async def on_timeout(self):
+        self.confirm.disabled = self.cancel.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
 
 class ChannelCommands(commands.Cog):
@@ -138,7 +174,8 @@ class ChannelCommands(commands.Cog):
             except discord.HTTPException:
                 pass
 
-        await send_confirm(ctx, 'Replace this channel with a clone? Its message history will be deleted.', 'Replace', confirm)
+        view = NukeConfirm(ctx, confirm)
+        view.message = await ctx.send(view=view)
 
 
 async def setup(bot):
