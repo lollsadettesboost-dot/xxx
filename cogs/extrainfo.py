@@ -1,5 +1,6 @@
 """Additional server, member and formatting information."""
 import asyncio
+import colorsys
 import datetime
 import re
 import unicodedata
@@ -8,7 +9,7 @@ import discord
 from discord import ui
 from discord.ext import commands
 
-from utils.ui import error, neutral_box
+from utils.ui import box, error, neutral_box, sep
 from utils.pagination import ResultsView
 
 
@@ -132,8 +133,12 @@ class ExtraInfo(commands.Cog):
         if not re.fullmatch(r'[0-9a-fA-F]{6}', value):
             return await ctx.send(view=error('Enter a six-digit hexadecimal colour.'))
         number = int(value, 16)
+        red, green, blue = number >> 16, (number >> 8) & 255, number & 255
+        hue, lightness, saturation = colorsys.rgb_to_hls(red / 255, green / 255, blue / 255)
         content = (f'### Colour · #{value.upper()}\n**Hex** `#{value.upper()}`\n'
-                   f'**RGB** `{number >> 16}, {(number >> 8) & 255}, {number & 255}`\n**Decimal** `{number}`')
+                   f'**RGB** `{red}, {green}, {blue}`\n'
+                   f'**HSL** `{round(hue * 360)}°, {round(saturation * 100)}%, {round(lightness * 100)}%`\n'
+                   f'**Decimal** `{number}`')
         view = ui.LayoutView(timeout=None)
         view.add_item(ui.Container(ui.TextDisplay(content), accent_colour=number))
         await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
@@ -424,11 +429,16 @@ class ExtraInfo(commands.Cog):
         guild = ctx.guild
         vanity = f'discord.gg/{guild.vanity_url_code}' if guild.vanity_url_code else 'None'
         features = ', '.join(guild.features[:5]) or 'None'
-        await display(ctx, discord.utils.escape_markdown(guild.name),
-                      f'**Server ID** `{guild.id}`\n**Vanity** {vanity}\n**Features** {features}\n'
-                      f'**NSFW level** {guild.nsfw_level}\n**Locale** {guild.preferred_locale}\n'
-                      f'**Partnered** {"Yes" if "PARTNERED" in guild.features else "No"} · '
-                      f'**Verified** {"Yes" if "VERIFIED" in guild.features else "No"}')
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(guild.name))
+        parts = [ui.TextDisplay(f'## {name}')]
+        if guild.icon:
+            parts.extend((ui.MediaGallery(discord.MediaGalleryItem(media=str(guild.icon.url))), sep()))
+        parts.append(ui.TextDisplay(
+            f'**Server ID** `{guild.id}`\n**Vanity** {vanity}\n**Features** {features}\n'
+            f'**NSFW level** {guild.nsfw_level}\n**Locale** {guild.preferred_locale}\n'
+            f'**Partnered** {"Yes" if "PARTNERED" in guild.features else "No"} · '
+            f'**Verified** {"Yes" if "VERIFIED" in guild.features else "No"}'))
+        await ctx.send(view=box(*parts), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='guildstats')
     @commands.guild_only()

@@ -12,7 +12,7 @@ import aiohttp
 import discord
 from discord import ui
 from discord.ext import commands
-from cogs.help import show_usage
+from cogs.help import show_usage, COMMUNITY_URL
 from utils import db
 from utils import emojis as E
 from utils.ui import success, error, box, neutral_box, sep, link_row, info_view, SUPPORT_URL, INVITE_URL, VOTE_URL, WHITE, ACCENT
@@ -57,9 +57,6 @@ def info_embed(title, thumb=None):
     return e
 
 
-DEVELOPER_ID = int(os.getenv("DEVELOPER_ID") or "1530518544905928827")  # credits page only; empty value falls back to default
-
-
 def _mem_mib():
     try:
         with open("/proc/self/status") as f:
@@ -99,20 +96,20 @@ class AboutView(Owned):
         if page == "about":
             count = sum(1 for _ in bot.walk_commands())
             parts.append(ui.Section(ui.TextDisplay(
-                f"## {discord.utils.escape_markdown(bot.user.name)}\nDeveloped and maintained by <@{DEVELOPER_ID}>\n"
+                f"## {discord.utils.escape_markdown(bot.user.name)}\nDeveloped and maintained by [l]({COMMUNITY_URL})\n"
                 f"-# `{count:,}` registered commands"), accessory=ui.Thumbnail(media=bot.user.display_avatar.url)))
             parts += [sep(), ui.TextDisplay(
-                f"### Bot\n👥 **Members across servers** `{users:,}`\n🗄️ **Servers** `{len(bot.guilds):,}`\n"
-                f"🎂 **Created** <t:{int(bot.user.created_at.timestamp())}:R>\n\n"
-                f"### System\n📶 **Latency** `{round(bot.latency * 1000)}ms`\n"
-                f"🚀 **Launched** <t:{int(self.cog.started)}:R> (`{up}`)"),
+                f"### Bot\n{E.UI_INFO_USERS} **Members across servers** `{users:,}`\n{E.UI_INFO_SERVERS} **Servers** `{len(bot.guilds):,}`\n"
+                f"{E.UI_INFO_CREATED} **Created** <t:{int(bot.user.created_at.timestamp())}:R>\n\n"
+                f"### System\n{E.UI_INFO_LATENCY} **Latency** `{round(bot.latency * 1000)}ms`\n"
+                f"{E.UI_INFO_LAUNCHED} **Launched** <t:{int(self.cog.started)}:R> (`{up}`)"),
                 sep(), ui.TextDisplay(f"-# discord.py `{discord.__version__}` · Python `{platform.python_version()}`")]
         elif page == "instances":
             parts.append(ui.TextDisplay(f"**1 instance · {mem:,.2f} MiB total**\n"
                                         f"> **Instance 1** · shard 0\n> Servers `{len(bot.guilds):,}` · Users `{users:,}` · Memory\n"
                                         f"> `{mem:,.2f} MiB` · Ping `{round(bot.latency * 1000)}ms` · updated `1` seconds ago"))
         else:
-            parts += [sep(), ui.TextDisplay(f"**Team Members**\n• **Developer:** <@{DEVELOPER_ID}>")]
+            parts += [sep(), ui.TextDisplay(f"**Team Members**\n• **Developer:** [l]({COMMUNITY_URL})")]
         parts += [sep(), ui.ActionRow(sel), link_row(("Invite Me", INVITE_URL, None), ("Support", SUPPORT_URL, None))]
         v = ui.LayoutView(timeout=300)
         v.add_item(ui.Container(*parts, accent_colour=ACCENT))
@@ -349,13 +346,17 @@ class ChannelInfoView(ui.LayoutView):
         name = discord.utils.escape_mentions(discord.utils.escape_markdown(channel.name))
         category = discord.utils.escape_mentions(discord.utils.escape_markdown(channel.category.name)) if channel.category else 'None'
         kind = readable_enum(channel.type)
-        heading = (f'## {"🔊 " if self.voice else "#"}{name}\n-# {kind} · '
+        heading = (f'## {"" if self.voice else "#"}{name}\n-# {kind} · '
                    f'Created {fmt(channel.created_at, "D")}, {fmt(channel.created_at, "R")}')
         details = f'**Category** {category}\n**Position** `{channel.position}`\n**ID** `{channel.id}`'
         settings = 'No additional settings.'
         summary = kind
         if isinstance(channel, discord.TextChannel):
             summary = f'Slowmode {channel.slowmode_delay}s · {"age-restricted" if channel.is_nsfw() else "not age-restricted"}'
+            heading = (f'### <#{channel.id}> **{kind} channel** in `{category}`\n'
+                       f'**Created** {fmt(channel.created_at, "D")} — {fmt(channel.created_at, "R")}\n'
+                       f'**Slowmode** `{channel.slowmode_delay or "off"}` · '
+                       f'**Age restricted** `{"yes" if channel.is_nsfw() else "no"}`')
             topic = discord.utils.escape_mentions(channel.topic or 'No topic')[:1024]
             settings = f'**Slowmode** `{channel.slowmode_delay}s`\n**Age-restricted** {"Yes" if channel.is_nsfw() else "No"}\n**Topic** {topic}'
         if self.voice:
@@ -370,7 +371,7 @@ class ChannelInfoView(ui.LayoutView):
         access = (f'**View channel** {"Yes" if perms.view_channel else "No"}\n'
                   f'**Send messages** {"Yes" if perms.send_messages else "No"}\n'
                   f'**Connect to voice** {"Yes" if perms.connect else "No"}')
-        children = [ui.TextDisplay(heading), sep(), self._section('Details', f'Category · {category}', details), sep(),
+        children = [ui.TextDisplay(heading), sep(), self._section('Details', f'#{name} · Category · {category}', details), sep(),
                     self._section('Settings' if not self.voice else 'Voice', summary, settings), sep(),
                     self._section('Your access', 'Your effective channel permissions', access), sep(),
                     ui.TextDisplay(f'-# ID `{channel.id}`')]
@@ -473,8 +474,20 @@ class Utility(commands.Cog):
         bots = sum(m.bot for m in g.members)
         title = discord.utils.escape_mentions(discord.utils.escape_markdown(g.name))
         complete = getattr(g, 'chunked', False)
-        breakdown = f'👤 **Humans** `{g.member_count - bots:,}`\n🤖 **Bots** `{bots:,}`' if complete else f'🤖 **Cached bots** `{bots:,}`\n-# Member cache is incomplete.'
-        await ctx.send(view=neutral_box(ui.TextDisplay(f'### Members in {title}\n👥 **Total** `{g.member_count:,}`\n{breakdown}')),
+        total = g.member_count
+        breakdown = (f'{E.UI_MEMBERS} **Humans** `{max(0, total - bots):,}` · {E.UI_BOTS} **Bots** `{bots:,}`'
+                     if complete and total is not None else
+                     f'{E.UI_BOTS} **Cached bots** `{bots:,}`\n-# '
+                     + ('Total member count is unavailable.' if complete else 'Member cache is incomplete.'))
+        intents = getattr(getattr(ctx, 'bot', None), 'intents', None)
+        if complete and getattr(intents, 'presences', False):
+            online = sum(member.status != discord.Status.offline for member in g.members)
+            breakdown += f'\n{E.UI_ONLINE} `{online:,}` online · `{len(g.members) - online:,}` offline'
+        total_text = f'{total:,}' if total is not None else 'Unknown'
+        content = f'# `{total_text}`\n-# members in **{title}**\n{breakdown}'
+        icon = getattr(g, 'icon', None)
+        body = ui.Section(ui.TextDisplay(content), accessory=ui.Thumbnail(media=str(icon.url))) if icon else ui.TextDisplay(content)
+        await ctx.send(view=neutral_box(body),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="boostcount", aliases=["boosts"], extras={"perm": "None"})
@@ -534,7 +547,8 @@ class Utility(commands.Cog):
         """Show a user's banner."""
         user = await self.bot.fetch_user((user or ctx.author).id)
         if not user.banner:
-            return await ctx.send(view=error(f"**{user.name}** has no banner."))
+            return await ctx.send(view=UserCard(ctx, self.bot, user, page='banner'),
+                                  allowed_mentions=discord.AllowedMentions.none())
         await ctx.send(view=UserCard(ctx, self.bot, user, page='banner', banner_url=str(user.banner.with_size(1024).url)),
                        allowed_mentions=discord.AllowedMentions.none())
 
@@ -628,17 +642,20 @@ class Utility(commands.Cog):
         invite = INVITE_URL
         if invite.rstrip("/") == "https://discord.com":  # .env mein INVITE_URL na ho to bot ID se link banao
             invite = f"https://discord.com/oauth2/authorize?client_id={self.bot.user.id}&permissions=8&scope=bot"
-        e = discord.Embed(color=WHITE, description=f"- Invite **{name}** to your server\n- Join our [Support server]({SUPPORT_URL})")
-        e.set_author(name=f"Invite {name}", icon_url=self.bot.user.display_avatar.url)
-        v = ui.View(timeout=None)
-        v.add_item(ui.Button(label="Invite Now", url=invite, style=discord.ButtonStyle.link))
-        v.add_item(ui.Button(label="Support", url=SUPPORT_URL, style=discord.ButtonStyle.link))
-        await ctx.send(embed=e, view=v)
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(name))
+        body = ui.Section(ui.TextDisplay(f'**{name}**\n> Invite **{name}** to your server'),
+                          accessory=ui.Thumbnail(media=str(self.bot.user.display_avatar.url)))
+        await ctx.send(view=box(body, sep(), link_row(("Invite Now", invite, None), ("Support", SUPPORT_URL, None))),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="vote", extras={"perm": "None"})
     async def vote(self, ctx):
         """Vote for the bot."""
-        await ctx.send(view=box(ui.TextDisplay(f"Support **{self.bot.user.name}** by voting on top.gg!"), link_row(("Vote Now", VOTE_URL, E.VOTE))))
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(self.bot.user.name))
+        body = ui.Section(ui.TextDisplay(f'**{name}**\nVote for **{name}** on top.gg to support the bot!'),
+                          accessory=ui.Thumbnail(media=str(self.bot.user.display_avatar.url)))
+        await ctx.send(view=box(body, sep(), link_row(("Vote Now", VOTE_URL, None))),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="report", extras={"perm": "None", "usage": "report <issue>"})
     @commands.cooldown(1, 120, commands.BucketType.user)

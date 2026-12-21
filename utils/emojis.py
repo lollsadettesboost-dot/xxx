@@ -49,6 +49,20 @@ UI_CLOSE = "✖️"
 UI_BANNER = "🖼️"
 UI_USER = "ℹ️"
 UI_AVATAR = "👤"
+UI_PAGE_JUMP = "▤"
+UI_STATS_CARD = "▣"
+UI_STATS_OVERVIEW = "▦"
+UI_STATS_GRAPH = "▥"
+UI_STATS_MEMBERS = "♟"
+UI_INFO_USERS = "♟"
+UI_INFO_SERVERS = "▣"
+UI_INFO_CREATED = "◷"
+UI_INFO_LATENCY = "▤"
+UI_INFO_LAUNCHED = "◷"
+UI_ONLINE = "●"
+UI_MEMBERS = "○"
+UI_BOTS = "▣"
+UI_SEPARATOR = " · "
 PREMIUM = "💎"
 VOTE = "🗳️"
 LINK = "🔗"
@@ -159,6 +173,13 @@ UI_SLOTS = {
     "ui_setup_used": "UI_SETUP_USED",
     "ui_roleplay_back": "UI_ROLEPLAY_BACK", "ui_roleplay_denied": "UI_ROLEPLAY_DENIED",
     "ui_banner": "UI_BANNER", "ui_user": "UI_USER", "ui_avatar": "UI_AVATAR",
+    "ui_page_jump": "UI_PAGE_JUMP", "ui_stats_card": "UI_STATS_CARD",
+    "ui_stats_overview": "UI_STATS_OVERVIEW", "ui_stats_graph": "UI_STATS_GRAPH",
+    "ui_stats_members": "UI_STATS_MEMBERS", "ui_info_users": "UI_INFO_USERS",
+    "ui_info_servers": "UI_INFO_SERVERS", "ui_info_created": "UI_INFO_CREATED",
+    "ui_info_latency": "UI_INFO_LATENCY", "ui_info_launched": "UI_INFO_LAUNCHED",
+    "ui_online": "UI_ONLINE", "ui_members": "UI_MEMBERS", "ui_bots": "UI_BOTS",
+    "ui_separator": "UI_SEPARATOR",
 }
 _ATTRS.update(UI_SLOTS)
 

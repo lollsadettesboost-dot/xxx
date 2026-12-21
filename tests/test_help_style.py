@@ -201,5 +201,5 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(values['UI_WARNING'], contents(usage))
             self.assertEqual(str(children(usage, UsageHelpButton)[0].emoji), values['UI_HELP'])
             buttons = children(command_view(self.ctx, self.ctx.command), discord.ui.Button)
-            for attr in ('UI_PREVIOUS', 'UI_NEXT', 'UI_RETURN', 'UI_CLOSE'):
+            for attr in ('UI_PREVIOUS', 'UI_NEXT', 'UI_PAGE_JUMP', 'UI_CLOSE'):
                 self.assertIn(values[attr], [str(button.emoji) for button in buttons])

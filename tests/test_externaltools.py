@@ -50,6 +50,22 @@ class ExternalToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('2%3A255', self.cog.get_json.await_args.args[0])
         self.assertIn('Verse', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
+    async def test_random_bible_verse_button_fetches_and_updates(self):
+        self.ctx.author = SimpleNamespace(id=7)
+        self.cog.get_object = AsyncMock(side_effect=[
+            {'reference': 'John 1:1', 'text': 'First', 'verses': [{'book_name': 'John', 'chapter': 1}]},
+            {'reference': 'John 1:2', 'text': 'Second'},
+        ])
+        await ExternalTools.bible.callback(self.cog, self.ctx)
+        view = self.ctx.send.await_args.kwargs['view']
+        self.assertIn('biblegateway.com', str(view.to_components()))
+        denied = SimpleNamespace(user=SimpleNamespace(id=8), response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(denied))
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()),
+                                      message=SimpleNamespace(edit=AsyncMock()))
+        await view.another(interaction)
+        self.assertIn('Second', str(interaction.message.edit.await_args.kwargs['view'].to_components()))
+
     async def test_fortnite_key_and_kick_live_result(self):
         self.cog.get_object = AsyncMock(return_value={'data': {'account': {'name': 'Player'}, 'stats': {'all': {'overall': {'wins': 7, 'kd': 2, 'matches': 8}}}}})
         with patch.dict('os.environ', {'FORTNITE_API_KEY': 'synthetic'}, clear=False):
@@ -133,6 +149,12 @@ class ExternalToolTests(unittest.IsolatedAsyncioTestCase):
                                                     'nearest_area': [{'areaName': [{'value': 'London'}], 'country': [{'value': 'UK'}]}]})
         await ExternalTools.weather.callback(self.cog, self.ctx, city='London')
         self.assertIn('12°C', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        self.cog.get_json.return_value['current_condition'][0]['temp_C'] = 0
+        self.cog.get_json.return_value['current_condition'][0]['FeelsLikeC'] = 0
+        await ExternalTools.weather.callback(self.cog, self.ctx, city='London')
+        text = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('0°C', text)
+        self.assertIn('Feels like `0°C`', text)
         self.cog.post_json = AsyncMock(return_value={'data': [{'id': 123, 'name': 'Builder'}]})
         await ExternalTools.roblox.callback(self.cog, self.ctx, 'Builder')
         self.assertIn('roblox.com/users/123/profile', str(self.ctx.send.await_args.kwargs['view'].to_components()))

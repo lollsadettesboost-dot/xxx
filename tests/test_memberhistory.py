@@ -67,3 +67,15 @@ class MemberHistoryTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.on_member_remove(member)
         await db.execute('INSERT INTO guilds(guild_id,prefix) VALUES (?,?)', 11, '!')
         self.assertEqual(await db.fetchone('SELECT COUNT(*) FROM member_leaves'), (0,))
+
+    async def test_avatar_history_opt_out_survives_cog_reload_and_can_resume(self):
+        await self.cog.record(1, None, 'avatar', 'first', 10)
+        await MemberHistory.avatarhistory_off.callback(self.cog, self.ctx)
+        await self.cog.record(1, None, 'avatar', 'ignored', 10)
+        await self.cog.cog_load()
+        await self.cog.record(1, None, 'avatar', 'still ignored', 10)
+        self.assertEqual(await db.fetchall("SELECT value FROM identity_history WHERE kind='avatar'"), [('first',)])
+        await MemberHistory.avatarhistory_on.callback(self.cog, self.ctx)
+        await self.cog.record(1, None, 'avatar', 'second', 10)
+        self.assertEqual(await db.fetchall("SELECT value FROM identity_history WHERE kind='avatar' ORDER BY id"),
+                         [('first',), ('second',)])

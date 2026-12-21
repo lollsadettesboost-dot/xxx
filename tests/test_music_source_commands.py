@@ -25,6 +25,14 @@ class SourceMusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Current', output)
         self.ctx.send.assert_awaited_once()
 
+    async def test_nowplaying_empty_response_does_not_ping(self):
+        self.ctx.author = SimpleNamespace(mention='<@3>')
+        self.ctx.voice_client = None
+        await Music.nowplaying.callback(self.cog, self.ctx)
+        sent = self.ctx.send.await_args.kwargs
+        self.assertIn('Nothing is playing.', str(sent['view'].to_components()))
+        self.assertFalse(sent['allowed_mentions'].users)
+
     async def test_relative_seek_clamps_to_track_and_restart(self):
         await Music.forward.callback(self.cog, self.ctx, 10)
         self.player.seek.assert_awaited_with(90000)

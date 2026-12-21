@@ -295,7 +295,7 @@ class SearchButton(ui.Button):
 
 class CommandJumpButton(ui.Button):
     def __init__(self, ctx, pages, page):
-        super().__init__(emoji=E.UI_RETURN, style=discord.ButtonStyle.secondary)
+        super().__init__(emoji=E.UI_PAGE_JUMP, style=discord.ButtonStyle.secondary)
         self.ctx, self.pages, self.page = ctx, pages, page
 
     async def callback(self, interaction):

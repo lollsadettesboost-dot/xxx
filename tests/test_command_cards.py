@@ -46,7 +46,7 @@ class CommandCardTests(unittest.IsolatedAsyncioTestCase):
         denied.response.send_modal = AsyncMock()
         self.assertTrue(await view.interaction_check(denied))
         controls = [item for item in view.walk_children() if isinstance(item, discord.ui.Button)]
-        self.assertEqual(str(controls[2].emoji), str(E.UI_RETURN))
+        self.assertEqual(str(controls[2].emoji), str(E.UI_PAGE_JUMP))
         await controls[1].callback(denied)
         self.assertIn('`110`', str(view.to_components()))
         self.assertNotIn('`100`', str(view.to_components()))
@@ -119,6 +119,31 @@ class CommandCardTests(unittest.IsolatedAsyncioTestCase):
         self.guild.chunked = True
         await Utility.membercount.callback(Utility(SimpleNamespace()), self.ctx)
         self.assertIn('`99`', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_membercount_only_shows_presence_with_intent(self):
+        self.guild.member_count = 2
+        self.guild.members = [SimpleNamespace(bot=False, status=discord.Status.online),
+                              SimpleNamespace(bot=True, status=discord.Status.offline)]
+        self.guild.chunked = True
+        self.ctx.bot = SimpleNamespace(intents=SimpleNamespace(presences=False))
+        await Utility.membercount.callback(Utility(SimpleNamespace()), self.ctx)
+        self.assertNotIn(' online', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        self.ctx.bot.intents.presences = True
+        await Utility.membercount.callback(Utility(SimpleNamespace()), self.ctx)
+        output = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('`1` online', output)
+        self.assertIn('`1` offline', output)
+
+    async def test_missing_banner_keeps_avatar_and_info_controls(self):
+        asset = SimpleNamespace(with_size=lambda _: SimpleNamespace(url='https://example.com/avatar.png'))
+        user = SimpleNamespace(id=5, name='test', display_name='test', display_avatar=asset, banner=None)
+        bot = SimpleNamespace(fetch_user=AsyncMock(return_value=user))
+        await Utility.banner.callback(Utility(bot), self.ctx)
+        view = self.ctx.send.await_args.kwargs['view']
+        labels = [x.label for x in view.walk_children() if isinstance(x, discord.ui.Button)]
+        self.assertEqual(labels, ['Avatar', 'User info'])
+        denied = SimpleNamespace(user=SimpleNamespace(id=6), response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(denied))
 
     async def test_permissions_use_real_enabled_flags_and_page_them(self):
         member = SimpleNamespace(name='Example', guild_permissions=[('kick_members', True), ('ban_members', False)])

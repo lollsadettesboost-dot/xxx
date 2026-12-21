@@ -75,10 +75,29 @@ class MoreInfo(commands.Cog):
         await self.send(ctx, 'Channel Permissions', ', '.join(permissions) or 'None.')
 
     @commands.command(name='boomer')
+    @commands.guild_only()
     async def boomer(self, ctx):
-        choices = ('Back in my day we walked to school uphill both ways.', 'Kids these days and their newfangled gadgets.',
-                   'Is this thing a Facebook?', 'Ok boomer.')
-        await self.send(ctx, 'Boomer', random.choice(choices))
+        """Find the oldest human Discord account in this server."""
+        if not ctx.guild.chunked:
+            try:
+                await ctx.guild.chunk(cache=True)
+            except (discord.HTTPException, discord.ClientException, TimeoutError):
+                return await ctx.send(view=error("Couldn't load the server's members."))
+        members = [member for member in ctx.guild.members if not member.bot]
+        if not members:
+            return await ctx.send(view=error('No members found.'))
+        oldest = min(members, key=lambda member: member.created_at)
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(oldest.display_name))
+        guild = discord.utils.escape_mentions(discord.utils.escape_markdown(ctx.guild.name))
+        text = (f'### The boomer of {guild}\n{oldest.mention} · {name}\n'
+                f'**Account made** {discord.utils.format_dt(oldest.created_at, "D")} — '
+                f'{discord.utils.format_dt(oldest.created_at, "R")}')
+        if oldest.joined_at:
+            text += f'\n**Joined here** {discord.utils.format_dt(oldest.joined_at, "R")}'
+        avatar = getattr(oldest, 'display_avatar', None)
+        content = (ui.Section(ui.TextDisplay(text), accessory=ui.Thumbnail(media=str(avatar.url)))
+                   if avatar else ui.TextDisplay(text))
+        await ctx.send(view=box(content), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='randomhex')
     async def randomhex(self, ctx):

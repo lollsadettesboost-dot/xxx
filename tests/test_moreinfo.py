@@ -25,3 +25,15 @@ class MoreInfoTests(unittest.IsolatedAsyncioTestCase):
         await MoreInfo.identify.callback(MoreInfo(None), ctx, user)
         ctx.send.assert_awaited_once()
         self.assertIn('123', str(ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_boomer_uses_oldest_human_after_loading_members(self):
+        def member(year, uid, bot=False):
+            return SimpleNamespace(id=uid, bot=bot, display_name=f'Member {uid}', mention=f'<@{uid}>',
+                                   created_at=datetime.datetime(year, 1, 1, tzinfo=datetime.timezone.utc), joined_at=None)
+        guild = SimpleNamespace(name='Example', chunked=False, chunk=AsyncMock(),
+                                members=[member(2016, 1), member(2015, 2), member(2010, 3, True)])
+        ctx = SimpleNamespace(guild=guild, send=AsyncMock())
+        await MoreInfo.boomer.callback(MoreInfo(None), ctx)
+        guild.chunk.assert_awaited_once_with(cache=True)
+        self.assertIn('<@2>', str(ctx.send.await_args.kwargs['view'].to_components()))
+        self.assertFalse(ctx.send.await_args.kwargs['allowed_mentions'].users)

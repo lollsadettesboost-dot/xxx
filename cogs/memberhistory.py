@@ -19,6 +19,7 @@ class MemberHistory(commands.Cog):
           CREATE TABLE IF NOT EXISTS identity_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
               guild_id INTEGER, kind TEXT NOT NULL, value TEXT NOT NULL, created INTEGER NOT NULL);
           CREATE INDEX IF NOT EXISTS identity_history_user ON identity_history(user_id, kind, id);
+          CREATE TABLE IF NOT EXISTS avatar_history_settings (user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS member_leaves (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, created INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS member_role_snapshots (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
               role_ids TEXT NOT NULL, PRIMARY KEY(guild_id, user_id));
@@ -31,6 +32,11 @@ class MemberHistory(commands.Cog):
 
     async def record(self, user_id, guild_id, kind, value, limit):
         async with db.transaction() as connection:
+            if kind == 'avatar':
+                async with connection.execute('SELECT enabled FROM avatar_history_settings WHERE user_id=?', (user_id,)) as cursor:
+                    setting = await cursor.fetchone()
+                if setting and not setting[0]:
+                    return
             await connection.execute('INSERT INTO identity_history (user_id,guild_id,kind,value,created) VALUES (?,?,?,?,?)',
                                      (user_id, guild_id, kind, value, int(time.time())))
             if guild_id is None:
@@ -79,14 +85,36 @@ class MemberHistory(commands.Cog):
         await ctx.send(view=box(ui.TextDisplay('### Name History\n' + ('\n'.join(lines) or 'No changes recorded yet.'))),
                        allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name='avatarhistory')
+    @commands.group(name='avatarhistory', invoke_without_command=True, case_insensitive=True)
     @commands.guild_only()
     async def avatarhistory(self, ctx, user: discord.User = None):
         user = user or ctx.author
         rows = await db.fetchall("SELECT value,created FROM identity_history WHERE user_id=? AND kind='avatar' AND guild_id IS NULL ORDER BY id DESC LIMIT 10", user.id)
+        setting = await db.fetchone('SELECT enabled FROM avatar_history_settings WHERE user_id=?', user.id)
+        if not rows and setting and not setting[0]:
+            prefix = getattr(ctx, 'clean_prefix', None) or getattr(ctx, 'prefix', ',')
+            message = (f'Avatar history is off. Turn it on with `{prefix}avatarhistory on`.'
+                       if user.id == ctx.author.id else 'Avatar history is off for this user.')
+            return await ctx.send(view=error(message))
         lines = [f'[{i}. Avatar]({url}) — <t:{created}:R>' for i, (url, created) in enumerate(rows, 1)]
         await ctx.send(view=box(ui.TextDisplay('### Avatar History\n' + ('\n'.join(lines) or 'No changes recorded yet.'))),
                        allowed_mentions=discord.AllowedMentions.none())
+
+    @avatarhistory.command(name='on')
+    @commands.guild_only()
+    async def avatarhistory_on(self, ctx):
+        """Enable recording your avatar changes."""
+        await db.execute('INSERT INTO avatar_history_settings(user_id,enabled) VALUES (?,1) '
+                         'ON CONFLICT(user_id) DO UPDATE SET enabled=1', ctx.author.id)
+        await ctx.send(view=success('Avatar history is on. Liability will save your avatar when it changes.'))
+
+    @avatarhistory.command(name='off')
+    @commands.guild_only()
+    async def avatarhistory_off(self, ctx):
+        """Stop recording your avatar changes; existing history is retained."""
+        await db.execute('INSERT INTO avatar_history_settings(user_id,enabled) VALUES (?,0) '
+                         'ON CONFLICT(user_id) DO UPDATE SET enabled=0', ctx.author.id)
+        await ctx.send(view=success('Avatar history is off. Existing history is retained.'))
 
     @commands.command(name='clearnames')
     @commands.guild_only()

@@ -7,6 +7,8 @@ from discord import ui
 from discord.ext import commands
 
 from utils import db
+from utils import emojis as E
+from utils.pagination import ResultsView
 from utils.ui import box, error
 
 
@@ -26,7 +28,16 @@ class ServerExtras(commands.Cog):
     @commands.command(name='emojilist')
     async def emojilist(self, ctx):
         """List the server's custom emojis."""
-        await self.display(ctx, 'Server Emojis', ' '.join(str(e) for e in ctx.guild.emojis) or 'No custom emojis.')
+        guild = ctx.guild
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(guild.name))
+        entries = [f'`{index:02}` {emoji} **{discord.utils.escape_markdown(emoji.name)}**'
+                   f'{E.UI_SEPARATOR}[`{emoji.id}`]({emoji.url})'
+                   for index, emoji in enumerate(guild.emojis, 1)]
+        count = (f'{len(entries)} of {guild.emoji_limit} emojis' if len(entries) <= guild.emoji_limit else
+                 f'{len(entries)} emojis · {guild.emoji_limit} slots per type')
+        await ctx.send(view=ResultsView(ctx, f'Emojis in {name}', count, entries,
+                                       single_page_controls=False),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='stickerlist')
     async def stickerlist(self, ctx):
@@ -47,7 +58,11 @@ class ServerExtras(commands.Cog):
     async def rolelist(self, ctx):
         """List roles by position."""
         roles = sorted((r for r in ctx.guild.roles if not r.is_default()), key=lambda r: r.position, reverse=True)
-        await self.display(ctx, 'Roles', ', '.join(discord.utils.escape_markdown(r.name) for r in roles) or 'No roles.')
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(ctx.guild.name))
+        entries = [f'`{index:02}` {role.mention}{E.UI_SEPARATOR}`{role.id}`'
+                   for index, role in enumerate(roles, 1)]
+        await ctx.send(view=ResultsView(ctx, f'Roles in {name}', f'{len(roles)} roles', entries),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='textchannels')
     async def textchannels(self, ctx):
