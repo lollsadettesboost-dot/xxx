@@ -211,5 +211,31 @@ kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, c
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:02ba6382290b25c8334a4ac52c267e54d6840212b7f84a6b3e6b36d694e2639c -->
+
+### Capture di messaggi e layout
+
+Il proprietario del bot può usare `,capture start <ID bot>` nel canale in cui vuole raccogliere le risposte. Esegui tu i comandi del bot osservato e usa `,capture mark <comando o azione>` prima di ogni prova. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5ef3573f8986494df1e12c76e078afc29b6deb9d65f6ac3f47c6fef9afb92113 -->
+
+`,capture status` mostra lo stato e `,capture list` elenca le sessioni recenti; `,capture stop` interrompe
+
+<!-- /coderabbit-ai-generated:v1 --> e `,capture resume [ID]` riprende nella stessa stanza. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e0cf84918795a5d93bbf71a79cd9cc15057111ec151ee6f50974c98d36b6ca93 -->
+
+`,capture export [ID]` invia al proprietario uno ZIP in DM dopo aver fermato la sessione
+
+<!-- /coderabbit-ai-generated:v1 -->; `,capture delete [ID]` elimina una raccolta fermata dopo conferma.
+
+La raccolta contiene i messaggi visibili dopo l'avvio, le loro modifiche e cancellazioni, gli embed, i componenti e i media accessibili dal CDN Discord. Il bot non preme pulsanti di altre applicazioni e non può vedere risposte private ad altri utenti. Puoi registrare i cambiamenti pubblici mentre interagisci personalmente. Sono richiesti Message Content Intent e permessi per visualizzare il canale e la cronologia, sia per il proprietario sia per il bot.
+
+Le sessioni si fermano a 2.000 eventi o 2 MB di dati JSON; i media sono limitati a 2 MB ciascuno e 4 MB complessivi. Lo ZIP segnala i media non salvati. I dati sono nel database SQLite del bot: su Railway occorre un volume persistente per conservarli dopo un deploy. Il database e lo ZIP possono contenere testo e URL dei messaggi catturati.
+
 ## Emojis
 `utils/emojis.py` mein apne custom emoji IDs daalo.
+
+<!-- /coderabbit-ai-generated:v1 -->
