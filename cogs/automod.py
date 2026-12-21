@@ -182,6 +182,33 @@ class Automod(commands.Cog):
         s = AutomodSetup(ctx, await self.cfg(ctx.guild.id, fresh=True))
         await ctx.send(view=s.start())
 
+    @automod.command(name="config", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def am_config(self, ctx):
+        """Show the configured automod modules and optional filters."""
+        cfg = await self.cfg(ctx.guild.id, fresh=True)
+        source = self.bot.get_cog("SourceFilter")
+        filters = source.configs.get(ctx.guild.id) if source else None
+        filter_names = ("links", "invites", "caps", "spam", "mentions", "emojispam", "nsfwlinks")
+        active = [name for name in filter_names if filters and filters.get(name)]
+        if filters and filters.get("words"):
+            active.append("words")
+        if not cfg and not active:
+            mention = ctx.author.mention
+            return await ctx.send(view=panel(ui.TextDisplay(f"{E.UI_WARNING} {mention} · No filters are currently configured."), timeout=None),
+                                  allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[ctx.author]))
+        lines = []
+        if cfg:
+            names = [MODULES.get(key, (key,))[0] for key in cfg['modules']]
+            lines.extend((f"**AutoMod:** {'On' if cfg['enabled'] else 'Off'}",
+                          f"**Modules:** {', '.join(names) or 'None'}",
+                          f"**Punishment:** {cfg['punishment']}"))
+        if filters and (active or filters.get('enabled')):
+            lines.extend((f"**Additional filters:** {'On' if filters.get('enabled') else 'Off'}",
+                          f"**Filters:** {', '.join(active) or 'None'}"))
+        await ctx.send(view=panel(ui.TextDisplay('### AutoMod Configuration\n' + '\n'.join(lines)), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
+
     @automod.command(name="enable", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def am_enable(self, ctx):

@@ -33,6 +33,9 @@ class ExtensionLoadingTests(unittest.TestCase):
                     assert bot.get_command('rr').name == 'rr'
                     assert bot.get_command('ar').name == 'ar'
                     assert bot.get_command('pin').name == 'pinterest'
+                    assert bot.get_command('s').name == 'snipe'
+                    assert bot.get_command('next').name == 'skip'
+                    assert bot.get_command('automod config') is not None
                     for name in ('moderation', 'channel list', 'autorole off', 'logging off',
                                  'welcome off', 'goodbye off', 'pingonjoin', 'server restore',
                                  'massdmstop', 'db read', 'db readsqlite', 'db legacy', 'db importlegacy', 'db restore', 'leaveguild'):

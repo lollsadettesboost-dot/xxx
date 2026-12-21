@@ -110,6 +110,98 @@ class AboutView(Owned):
         return v
 
 
+class UserCard(ui.LayoutView):
+    """User information and image pages with private navigation."""
+    def __init__(self, ctx, bot, user, page='info', *, banner_url=None, expanded=()):
+        super().__init__(timeout=600)
+        self.ctx, self.bot, self.user = ctx, bot, user
+        self.page, self.banner_url, self.expanded = page, banner_url, set(expanded)
+        self.add_item(self._container())
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.ctx.author.id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    def _section(self, label, summary, body):
+        opened = label in self.expanded
+        control = ui.Button(emoji='🔽' if opened else '▶️', style=discord.ButtonStyle.secondary)
+
+        async def toggle(interaction):
+            expanded = set(self.expanded)
+            expanded.symmetric_difference_update({label})
+            await interaction.response.edit_message(view=UserCard(self.ctx, self.bot, self.user,
+                                                                    expanded=expanded))
+        control.callback = toggle
+        text = f'**{label}**\n-# {summary}' + (f'\n{body}' if opened else '')
+        return ui.Section(ui.TextDisplay(text[:3500]), accessory=control)
+
+    def _button(self, label, page):
+        control = ui.Button(label=label, style=discord.ButtonStyle.secondary)
+
+        async def navigate(interaction):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            banner_url = None
+            if page == 'banner':
+                try:
+                    user = await self.bot.fetch_user(self.user.id)
+                    banner_url = str(user.banner.with_size(1024).url) if user.banner else None
+                except discord.HTTPException:
+                    return await interaction.edit_original_response(view=error('Could not load the banner.'))
+            await interaction.edit_original_response(view=UserCard(self.ctx, self.bot, self.user, page, banner_url=banner_url),
+                                                     allowed_mentions=discord.AllowedMentions.none())
+        control.callback = navigate
+        return control
+
+    def _container(self):
+        user = self.user
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(user.display_name))[:150]
+        avatar = str(user.display_avatar.with_size(1024).url)
+        if self.page != 'info':
+            image_url = avatar if self.page == 'avatar' else self.banner_url
+            title = 'Avatar' if self.page == 'avatar' else 'Banner'
+            if image_url:
+                children = [ui.TextDisplay(f'# {name}\'s {title}'),
+                            ui.MediaGallery(discord.MediaGalleryItem(media=image_url)), sep()]
+            else:
+                children = [ui.TextDisplay(f'{E.UI_WARNING} **{name}** has no banner.'), sep()]
+            controls = []
+            if self.page != 'avatar':
+                controls.append(self._button('Avatar', 'avatar'))
+            if self.page != 'banner':
+                controls.append(self._button('Banner', 'banner'))
+            controls.append(self._button('User info', 'info'))
+            if image_url:
+                controls.append(ui.Button(label='Download', url=image_url, style=discord.ButtonStyle.link))
+            children.append(ui.ActionRow(*controls))
+            return ui.Container(*children, accent_colour=ACCENT)
+
+        created = f'{fmt(user.created_at, "D")} — {fmt(user.created_at, "R")}'
+        text = f'# {name}\n[{discord.utils.escape_markdown(str(user))}](https://discord.com/users/{user.id})\n**Created** {created}'
+        member = user if isinstance(user, discord.Member) else None
+        if member and member.joined_at:
+            text += f'\n**Joined** {fmt(member.joined_at, "D")} — {fmt(member.joined_at, "R")}'
+        roles = list(reversed(member.roles[1:])) if member else []
+        role_text = ' '.join(role.mention for role in roles[:40]) or 'None'
+        about = f"**Bot:** {'Yes' if user.bot else 'No'}"
+        if member:
+            key = [p.replace('_', ' ').title() for p, enabled in member.guild_permissions
+                   if enabled and p in ('administrator', 'manage_guild', 'ban_members', 'kick_members', 'manage_roles', 'manage_channels')]
+            if key:
+                about += '\n**Key Permissions:** ' + ', '.join(key)
+            if member.premium_since:
+                about += f'\n**Boosting Since:** {fmt(member.premium_since, "R")}'
+        children = [ui.Section(ui.TextDisplay(text), accessory=ui.Thumbnail(media=avatar)), sep(),
+                    self._section('Roles', f'{len(roles)} roles', role_text), sep(),
+                    self._section('About', 'More about this user', about), sep(),
+                    self._section('Assets', 'Full-size images', 'Use the buttons below to view the avatar or banner.'), sep(),
+                    ui.TextDisplay(f'-# ID `{user.id}`'),
+                    ui.ActionRow(self._button('Avatar', 'avatar'), self._button('Banner', 'banner'),
+                                 ui.Button(label='Profile', url=f'https://discord.com/users/{user.id}', style=discord.ButtonStyle.link))]
+        return ui.Container(*children, accent_colour=ACCENT)
+
+
 class Utility(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -160,21 +252,7 @@ class Utility(commands.Cog):
     async def userinfo(self, ctx, user: discord.Member | discord.User = None):
         """View information about a user."""
         user = user or ctx.author
-        e = info_embed(str(user), user.display_avatar.url)
-        e.add_field(name="ID", value=f"`{user.id}`")
-        e.add_field(name="Created", value=fmt(user.created_at, "R"))
-        if isinstance(user, discord.Member):
-            e.add_field(name="Joined", value=fmt(user.joined_at, "R") if user.joined_at else "Unknown")
-            roles = [r.mention for r in reversed(user.roles[1:])]
-            e.add_field(name=f"Roles [{len(roles)}]", value=" ".join(roles[:20]) or "None", inline=False)
-            if user.premium_since:
-                e.add_field(name="Boosting Since", value=fmt(user.premium_since, "R"))
-            key = [p.replace("_", " ").title() for p, v in user.guild_permissions
-                   if v and p in ("administrator", "manage_guild", "ban_members", "kick_members", "manage_roles", "manage_channels")]
-            if key:
-                e.add_field(name="Key Permissions", value=", ".join(key), inline=False)
-        e.add_field(name="Bot", value="Yes" if user.bot else "No")
-        await ctx.send(embed=e)
+        await ctx.send(view=UserCard(ctx, self.bot, user), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="channelinfo", aliases=["ci"], extras={"perm": "None", "usage": "channelinfo [#channel]"})
     @commands.guild_only()
@@ -282,7 +360,8 @@ class Utility(commands.Cog):
     async def avatar(self, ctx, user: discord.Member | discord.User = None):
         """Show a user's avatar."""
         user = user or ctx.author
-        await self._image(ctx, f"{user.name}'s Avatar", user.display_avatar.with_size(1024).url)
+        await ctx.send(view=UserCard(ctx, self.bot, user, page='avatar'),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="banner", extras={"perm": "None", "usage": "banner [@user]"})
     async def banner(self, ctx, user: discord.User = None):

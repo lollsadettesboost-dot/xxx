@@ -244,7 +244,7 @@ class CommandNavButton(ui.Button):
 
 class CommandCloseButton(ui.Button):
     def __init__(self):
-        super().__init__(emoji='✕', style=discord.ButtonStyle.danger)
+        super().__init__(emoji='✖️', style=discord.ButtonStyle.danger)
 
     async def callback(self, interaction):
         await interaction.response.defer()
@@ -277,14 +277,28 @@ class SearchButton(ui.Button):
 
 class HomeButton(ui.Button):
     def __init__(self, ctx):
-        super().__init__(emoji='☰', style=discord.ButtonStyle.secondary)
+        super().__init__(emoji='📋', style=discord.ButtonStyle.secondary)
         self.ctx = ctx
 
     async def callback(self, interaction):
         await interaction.response.edit_message(view=main_panel(self.ctx))
 
 
-def command_view(ctx, command):
+class DetailToggle(ui.Button):
+    def __init__(self, ctx, command, section, usage_open, flags_open):
+        is_open = usage_open if section == 'usage' else flags_open
+        super().__init__(emoji='🔽' if is_open else '▶️', style=discord.ButtonStyle.secondary)
+        self.ctx, self.command, self.section = ctx, command, section
+        self.usage_open, self.flags_open = usage_open, flags_open
+
+    async def callback(self, interaction):
+        usage_open = not self.usage_open if self.section == 'usage' else self.usage_open
+        flags_open = not self.flags_open if self.section == 'flags' else self.flags_open
+        await interaction.response.edit_message(view=command_view(self.ctx, self.command,
+                                                                   usage_open=usage_open, flags_open=flags_open))
+
+
+def command_view(ctx, command, *, usage_open=True, flags_open=False):
     pages = _command_pages(command)
     page = pages.index(command)
     aliases = ' '.join(f'`{alias}`' for alias in command.aliases) or '`n/a`'
@@ -297,11 +311,21 @@ def command_view(ctx, command):
     category = _category_for(ctx.bot, command)
     usage = _usage(ctx, command).replace('```', '')[:900]
     example = _example(ctx, command).replace('```', '')[:900]
+    usage_text = '**Usage**\n-# Syntax and an example'
+    if usage_open:
+        usage_text += f'\n```\nSyntax: {usage}\nExample: {example}\n```'
+    sections = [ui.Section(ui.TextDisplay(usage_text), accessory=DetailToggle(ctx, command, 'usage', usage_open, flags_open))]
+    flags = command.extras.get('flags') or {}
+    if flags:
+        flag_text = f'**Flags**\n-# {len(flags)} flag{"s" if len(flags) != 1 else ""} you can add'
+        if flags_open:
+            flag_text += '\n' + '\n'.join(f'> `{name}` {description}' for name, description in flags.items())
+        sections += [sep(), ui.Section(ui.TextDisplay(flag_text[:3500]),
+                                       accessory=DetailToggle(ctx, command, 'flags', usage_open, flags_open))]
     view = OwnedHelpView(ctx)
     view.add_item(ui.Container(
         ui.TextDisplay(f'# {command.qualified_name}\n{description}\n-# {category}'),
-        sep(), _section(metadata[:2000], ctx.bot), sep(),
-        ui.TextDisplay(f'**Usage**\n-# Syntax and an example\n```\nSyntax: {usage}\nExample: {example}\n```'),
+        sep(), _section(metadata[:2000], ctx.bot), sep(), *sections,
         sep(), ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
         ui.ActionRow(CommandNavButton(ctx, pages, page, -1), CommandNavButton(ctx, pages, page, 1),
                      HomeButton(ctx), CommandCloseButton(), SearchButton(ctx)), accent_colour=ACCENT,
@@ -315,7 +339,8 @@ class UsageHelpButton(ui.Button):
         self.ctx = ctx
 
     async def callback(self, interaction):
-        await interaction.response.send_message(view=command_view(self.ctx, self.ctx.command), ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.edit_original_response(view=command_view(self.ctx, self.ctx.command))
 
 
 def usage_view(ctx, *, missing=None, invalid=False):

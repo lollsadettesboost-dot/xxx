@@ -126,7 +126,17 @@ Da sapere:
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:caa1a079aa7aaf45fb1bb9b1412fa680d7d6830784fc2cb0193cda8d349a4d74 -->
+
 ## Phase 2: Moderation
+
+- `s` mostra gli ultimi messaggi eliminati; per saltare un brano usa `skip` o `next`.
+- `ban <utente> [motivo] --time <durata>` programma lo sban; una durata va espressa ad esempio come `7d` o `2h`. Gli errori di salvataggio vengono segnalati.
+- `automod config` mostra le configurazioni salvate di AutoMod e dei filtri aggiuntivi.
+
+<!-- /coderabbit-ai-generated:v1 -->
 kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, clearwarn, purge, cleanup, snipe, editsnipe, ghostping, lock, unlock, hide, unhide, slowmode, nick, ar, rr, role add/remove, rolecreate, roledelete, roleinfo, roleicon, list (boosters/bots/bans/roles/inrole), autorole, channel (create/rename/move/topic), delete (channel/role/emoji)
 
 ## Phase 1 mein kya hai
