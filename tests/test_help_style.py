@@ -7,7 +7,7 @@ from discord.ext import commands
 
 from cogs.errors import Errors
 from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, DetailToggle, UsageHelpButton,
-                       category_view, command_categories, command_view, main_panel, show_usage)
+                       category_view, command_categories, command_view, main_panel, show_usage, usage_view)
 from utils.ui import ACCENT, error, success
 from utils import emojis as E
 
@@ -77,7 +77,7 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         view = self.ctx.send.await_args.kwargs['view']
         payload = contents(view)
         self.assertIn('<@42> · You need to provide `user`', payload)
-        self.assertIn('**Usage** `!ban <@user> [reason]`', payload)
+        self.assertIn('**Usage** `!ban (user) [reason]`', payload)
         self.assertIn('Example:', payload)
         button = children(view, UsageHelpButton)[0]
         interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock())
@@ -98,6 +98,10 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         emojis = [str(item.emoji) for item in view.walk_children() if isinstance(item, discord.ui.Button)]
         self.assertNotIn('☰', emojis)
         self.assertNotIn('✕', emojis)
+        row = next(item for item in view.walk_children() if isinstance(item, discord.ui.ActionRow))
+        self.assertEqual(len(row.children), 4)
+        usage = contents(usage_view(self.ctx, missing='user'))
+        self.assertIn('!ban (user) [reason] [--flags]', usage)
 
     async def test_bad_arguments_and_manual_usage_remain_actionable(self):
         self.ctx.cog = None
@@ -162,3 +166,6 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
             usage = self.ctx.send.await_args.kwargs['view']
             self.assertIn(values['UI_WARNING'], contents(usage))
             self.assertEqual(str(children(usage, UsageHelpButton)[0].emoji), values['UI_HELP'])
+            buttons = children(command_view(self.ctx, self.ctx.command), discord.ui.Button)
+            for attr in ('UI_PREVIOUS', 'UI_NEXT', 'UI_RETURN', 'UI_CLOSE'):
+                self.assertIn(values[attr], [str(button.emoji) for button in buttons])

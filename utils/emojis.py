@@ -26,6 +26,15 @@ UI_VOICE = "🎙️"
 UI_ECONOMY = "💰"
 UI_FUN = "🎮"
 UI_SECURITY = "🛡️"
+UI_PREVIOUS = "◀️"
+UI_NEXT = "▶️"
+UI_EXPAND = "▶️"
+UI_COLLAPSE = "🔽"
+UI_RETURN = "📋"
+UI_CLOSE = "✖️"
+UI_BANNER = "🖼️"
+UI_USER = "ℹ️"
+UI_AVATAR = "👤"
 PREMIUM = "💎"
 VOTE = "🗳️"
 LINK = "🔗"
@@ -121,6 +130,9 @@ UI_SLOTS = {
     "ui_warning": "UI_WARNING", "ui_aliases": "UI_ALIASES", "ui_manipulation": "UI_MANIPULATION",
     "ui_music": "UI_MUSIC", "ui_voice": "UI_VOICE", "ui_economy": "UI_ECONOMY",
     "ui_fun": "UI_FUN", "ui_security": "UI_SECURITY",
+    "ui_previous": "UI_PREVIOUS", "ui_next": "UI_NEXT", "ui_expand": "UI_EXPAND",
+    "ui_collapse": "UI_COLLAPSE", "ui_return": "UI_RETURN", "ui_close": "UI_CLOSE",
+    "ui_banner": "UI_BANNER", "ui_user": "UI_USER", "ui_avatar": "UI_AVATAR",
 }
 _ATTRS.update(UI_SLOTS)
 

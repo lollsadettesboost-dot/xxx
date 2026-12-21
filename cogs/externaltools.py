@@ -6,7 +6,7 @@ import json
 import os
 import random
 import re
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import aiohttp
 import discord
@@ -16,7 +16,59 @@ from discord import ui
 from discord.ext import commands
 
 from utils.public_fetch import fetch_public
-from utils.ui import ACCENT, box, error
+from utils import emojis as E
+from utils.ui import ACCENT, box, error, sep
+
+LANGUAGES = {'afrikaans': 'af', 'albanian': 'sq', 'arabic': 'ar', 'bengali': 'bn', 'bulgarian': 'bg',
+             'catalan': 'ca', 'chinese': 'zh', 'croatian': 'hr', 'czech': 'cs', 'danish': 'da',
+             'dutch': 'nl', 'english': 'en', 'estonian': 'et', 'filipino': 'tl', 'finnish': 'fi',
+             'french': 'fr', 'german': 'de', 'greek': 'el', 'hebrew': 'he', 'hindi': 'hi',
+             'hungarian': 'hu', 'icelandic': 'is', 'indonesian': 'id', 'italian': 'it',
+             'japanese': 'ja', 'korean': 'ko', 'latvian': 'lv', 'lithuanian': 'lt', 'malay': 'ms',
+             'norwegian': 'no', 'persian': 'fa', 'polish': 'pl', 'portuguese': 'pt', 'romanian': 'ro',
+             'russian': 'ru', 'serbian': 'sr', 'slovak': 'sk', 'slovenian': 'sl', 'spanish': 'es',
+             'swahili': 'sw', 'swedish': 'sv', 'tamil': 'ta', 'thai': 'th', 'turkish': 'tr',
+             'ukrainian': 'uk', 'urdu': 'ur', 'vietnamese': 'vi'}
+
+
+class ImageSearchView(ui.LayoutView):
+    def __init__(self, owner_id, query, urls, index=0):
+        super().__init__(timeout=300)
+        self.owner_id, self.query, self.urls, self.index = owner_id, query, urls, index
+        title = discord.utils.escape_mentions(discord.utils.escape_markdown(query[:150]))
+        controls = ui.ActionRow()
+        for step, emoji in ((-1, E.UI_PREVIOUS), (1, E.UI_NEXT)):
+            control = ui.Button(emoji=emoji, style=discord.ButtonStyle.secondary,
+                                disabled=not 0 <= index + step < len(urls))
+            async def turn(interaction, direction=step):
+                await interaction.response.edit_message(view=ImageSearchView(owner_id, query, urls, index + direction))
+            control.callback = turn
+            controls.add_item(control)
+        listing = ui.Button(emoji=E.UI_RETURN, style=discord.ButtonStyle.secondary)
+        listing.callback = self.show_list
+        close = ui.Button(emoji=E.UI_CLOSE, style=discord.ButtonStyle.danger)
+        close.callback = self.close
+        controls.add_item(listing)
+        controls.add_item(close)
+        self.add_item(ui.Container(ui.TextDisplay(f'### Image result {index + 1} for: {title}'),
+                                   ui.MediaGallery(discord.MediaGalleryItem(media=urls[index])),
+                                   ui.TextDisplay(f'-# Page {index + 1} of {len(urls)} · DuckDuckGo'),
+                                   controls, accent_colour=ACCENT))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message('This menu belongs to the person who searched.', ephemeral=True)
+            return False
+        return True
+
+    async def show_list(self, interaction):
+        text = '\n'.join(f'[{index}]({url.replace(")", "%29")})' for index, url in enumerate(self.urls, 1))
+        await interaction.response.send_message(view=box(ui.TextDisplay(f'### Image results\n{text}')), ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+
+    async def close(self, interaction):
+        await interaction.response.defer()
+        await interaction.message.delete()
 
 LOL_REGIONS = {'na1': 'americas', 'br1': 'americas', 'la1': 'americas', 'la2': 'americas',
                'euw1': 'europe', 'eun1': 'europe', 'tr1': 'europe', 'ru': 'europe', 'me1': 'europe',
@@ -350,11 +402,24 @@ class ExternalTools(commands.Cog):
     @commands.command(name='translate', extras={'usage': 'translate <language> <text>'})
     async def translate(self, ctx, language: str, *, text: str):
         """Translate English text into another language."""
-        if not re.fullmatch(r'[a-zA-Z-]{2,16}', language):
-            return await ctx.send(view=error('Enter a valid language code.'))
-        data = await self.get_object('https://api.mymemory.translated.net/get', {'q': text[:2000], 'langpair': f'en|{language}'})
+        await self.translate_text(ctx, language, text)
+
+    async def translate_text(self, ctx, language, text):
+        value = language.strip().lower()
+        code = LANGUAGES.get(value, value)
+        if not re.fullmatch(r'[a-z]{2}(?:-[a-z]{2,4})?', code):
+            return await ctx.send(view=error('That language is not supported. Use a language name or code.'))
+        data = await self.get_object('https://api.mymemory.translated.net/get', {'q': text[:2000], 'langpair': f'en|{code}'})
+        if data.get('responseStatus', 200) != 200:
+            return await ctx.send(view=error('The translation service could not translate that text.'))
         result = data.get('responseData') if isinstance(data.get('responseData'), dict) else {}
-        await self.text(ctx, 'Translation', result.get('translatedText'))
+        translated = result.get('translatedText')
+        if not isinstance(translated, str) or not translated.strip():
+            return await ctx.send(view=error('The translation service did not return a result.'))
+        label = next((name for name, lang in LANGUAGES.items() if lang == code), code)
+        rendered = discord.utils.escape_mentions(translated[:3000])
+        await ctx.send(view=box(ui.TextDisplay(rendered), sep(), ui.TextDisplay(f'-# 🌐 english to {label}')),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='crypto', extras={'usage': 'crypto <coin>'})
     async def crypto(self, ctx, coin: str):
@@ -393,10 +458,41 @@ class ExternalTools(commands.Cog):
         status = data.get('status') if isinstance(data.get('status'), dict) else {}
         await self.text(ctx, 'Discord Status', status.get('description'))
 
-    @commands.command(name='google', extras={'usage': 'google <query>'})
+    @commands.group(name='google', invoke_without_command=True, case_insensitive=True, extras={'usage': 'google <query>'})
     async def google(self, ctx, *, query: str):
         """Create a Google search link."""
         await self.text(ctx, 'Search', 'https://www.google.com/search?' + urlencode({'q': query}))
+
+    @google.command(name='translate', extras={'usage': 'google translate <language> <text>'})
+    async def google_translate(self, ctx, language: str, *, text: str):
+        """Translate English text into the chosen language."""
+        await self.translate_text(ctx, language, text)
+
+    @google.command(name='image', aliases=['images'], extras={'usage': 'google image <query>'})
+    async def google_image(self, ctx, *, query: str):
+        """Search for images and browse the results."""
+        misc = ctx.bot.get_cog('Misc')
+        if not misc:
+            return await ctx.send(view=error('Image search is currently unavailable.'))
+        try:
+            results = await misc.ddg_images(query[:200])
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
+            return await ctx.send(view=error('Image search is currently unavailable.'))
+        urls = []
+        for url in results:
+            if not isinstance(url, str) or len(url) > 512:
+                continue
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                continue
+            if parsed.scheme == 'https' and parsed.hostname and not parsed.username and not parsed.password and url not in urls:
+                urls.append(url)
+            if len(urls) == 5:
+                break
+        if not urls:
+            return await ctx.send(view=error('No images found.'))
+        await ctx.send(view=ImageSearchView(ctx.author.id, query, urls), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='soundcloud', aliases=['sc'], extras={'usage': 'soundcloud <query>'})
     async def soundcloud(self, ctx, *, query: str):

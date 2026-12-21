@@ -97,7 +97,21 @@ Da sapere:
 - giveaway start/edit/end/reroll (🎉 react to join), voicemaster (Join to Create + control buttons), selfrole setup/config/reset, autopost (Male/Female/Anime/Banners), liveleaderboard
 - Autopost images: data/autopost/<category>.txt mein image URLs daalo (Anime bina list ke bhi chalta hai)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3165458b7ec23582c41bf40d21b5bde78f18fad75f1a77f304da8866b18ec157 -->
+
+## Command updates
+
+- `autoreact` opens a setup panel; `autoreact add <keyword> <emoji>` also saves a reaction. Managing reactions requires Manage Server.
+- `google image <query>` searches with DuckDuckGo and lets the requester browse up to five results. `google translate <language> <text>` and `translate` use MyMemory with English as the source language.
+- `afk` toggles your AFK status; `afk <reason>` sets or updates it. The Clear AFK button only clears its own active session.
+- `247` shows the saved voice channel. Use `247 on`, `247 <channel>` or `247 off` to change it; Lavalink is not required.
+- `ticket` lists available subcommands. Advanced tickets support staff-only reopen and confirmed archive/delete; `ticket panel` manages additional panels with Administrator permission.
+
 ## Phase 5: Tickets, Staff, Suggestions, Feedback, Automation
+
+<!-- /coderabbit-ai-generated:v1 -->
 - ticket setup (Container builder / Embed, panel type, log channel, ticket category), panelsend, claim, close, rename, transfer, adduser, removeuser, transcript (HTML file DM + log), reset
 - category add (questions up to 5) / remove / list, supportrole add / remove / list
 - staff setup / enable / disable / reset / apply (Accept/Reject buttons + DM)

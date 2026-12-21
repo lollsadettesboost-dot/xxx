@@ -7,8 +7,9 @@ import discord
 from discord import ui
 
 from cogs.automod import Automod
+from cogs.misc import Misc
 from cogs.moderation import Moderation, SnipeView
-from cogs.utility import Utility
+from cogs.utility import Utility, info_view
 
 
 def payload(view):
@@ -93,5 +94,43 @@ class VisualRegressionTests(unittest.IsolatedAsyncioTestCase):
         interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
         await controls[1].callback(interaction)
         self.assertIn('**Bot:** No', payload(interaction.response.edit_message.await_args.kwargs['view']))
+        self.assertFalse(interaction.response.edit_message.await_args.kwargs['allowed_mentions'].roles)
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        await controls[2].callback(interaction)
+        expanded = interaction.response.edit_message.await_args.kwargs['view']
+        labels = [item.label for item in expanded.walk_children() if isinstance(item, ui.Button)]
+        self.assertIn('Avatar', labels)
+        self.assertIn('Banner', labels)
+        self.assertIn('Profile', labels)
         other = SimpleNamespace(user=SimpleNamespace(id=99), response=SimpleNamespace(send_message=AsyncMock()))
         self.assertFalse(await view.interaction_check(other))
+
+    async def test_information_and_image_cards_keep_their_content(self):
+        embed = discord.Embed(title='Server', description='Description', url='https://example.com', color=0x123456)
+        embed.set_thumbnail(url='https://example.com/icon.png')
+        embed.set_image(url='https://example.com/banner.png')
+        embed.add_field(name='Owner', value='<@42>')
+        embed.add_field(name='Members', value='123')
+        view = info_view(embed)
+        card = payload(view)
+        for value in ('Server', 'Description', 'Owner', '<@42>', 'Members', '123', 'icon.png', 'banner.png'):
+            self.assertIn(value, card)
+        self.assertIn('[Server](https://example.com)', card)
+        self.assertEqual(view.children[0].accent_colour.value, 0x123456)
+        ctx = SimpleNamespace(send=AsyncMock())
+        await Utility(SimpleNamespace())._image(ctx, 'Banner', 'https://example.com/banner.png')
+        card = payload(ctx.send.await_args.kwargs['view'])
+        self.assertIn('Download', card)
+        self.assertIn('https://example.com/banner.png', card)
+
+    async def test_github_information_uses_shared_card_and_keeps_link(self):
+        cog = Misc(SimpleNamespace())
+        cog.jget = AsyncMock(return_value={'login': 'example', 'name': 'Example', 'html_url': 'https://github.com/example',
+                                           'bio': 'Profile', 'public_repos': 2, 'followers': 3, 'following': 4,
+                                           'avatar_url': 'https://example.com/avatar.png'})
+        ctx = SimpleNamespace(send=AsyncMock())
+        await Misc.github.callback(cog, ctx, target='example')
+        card = payload(ctx.send.await_args.kwargs['view'])
+        for value in ('Example', 'https://github.com/example', 'Profile', 'Repos', 'Followers', 'Following'):
+            self.assertIn(value, card)
+        self.assertFalse(ctx.send.await_args.kwargs['allowed_mentions'].everyone)

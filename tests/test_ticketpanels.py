@@ -75,6 +75,79 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.cog.known_channels.add(200)
         self.cog.active_channels.add(200)
 
+    async def test_ticket_reopen_requires_staff_and_uses_advanced_restore(self):
+        await self.add_open_ticket()
+        await db.execute('UPDATE tickets SET open=0 WHERE channel_id=?', 200)
+        await db.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=?', 200)
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        await Tickets.t_reopen.callback(self.tickets, ctx)
+        self.assertIn('Only support staff', str(ctx.send.await_args.kwargs['view'].to_components()))
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        ctx.author = staff
+        await Tickets.t_reopen.callback(self.tickets, ctx)
+        self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200), (1,))
+        self.assertEqual(await db.fetchone('SELECT closed FROM ticket_panel_tickets WHERE channel_id=?', 200), (0,))
+        self.assertIn('reopened', str(ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_ticket_delete_requires_staff_confirmation(self):
+        await self.add_open_ticket()
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=staff, send=AsyncMock())
+        await Tickets.t_delete.callback(self.tickets, ctx)
+        view = ctx.send.await_args.kwargs['view']
+        button = next(item for item in view.walk_children() if isinstance(item, discord.ui.Button) and item.label == 'Confirm Delete')
+        denied = SimpleNamespace(user=self.owner, response=SimpleNamespace(send_message=AsyncMock()))
+        with patch.object(self.cog, 'delete_ticket', new=AsyncMock()) as delete:
+            await button.callback(denied)
+            delete.assert_not_awaited()
+            confirmation = SimpleNamespace(user=staff, guild_id=1, channel_id=200, channel=self.channel,
+                                           response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+            await button.callback(confirmation)
+            delete.assert_awaited_once_with(self.channel, staff)
+
+    async def test_unclaim_requires_support_and_updates_the_ticket(self):
+        await self.add_open_ticket()
+        await db.execute('UPDATE tickets SET claimed_by=? WHERE channel_id=?', 7, 200)
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        await Tickets.t_unclaim.callback(self.tickets, ctx)
+        self.assertEqual(await db.fetchone('SELECT claimed_by FROM tickets WHERE channel_id=?', 200), (7,))
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        ctx.author = staff
+        await Tickets.t_unclaim.callback(self.tickets, ctx)
+        self.assertEqual(await db.fetchone('SELECT claimed_by FROM tickets WHERE channel_id=?', 200), (None,))
+
+    async def test_ticket_claim_transfer_requires_target_to_be_support(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,category_id) VALUES (?,?,?,?,NULL)',
+                         200, 1, 2, 6)
+        target = Member(8, self.guild)
+        target.mention = '<@8>'
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=staff, send=AsyncMock())
+        await Tickets.t_transfer.callback(self.tickets, ctx, target)
+        self.channel.set_permissions.assert_not_awaited()
+        self.assertIn('Choose a support staff member', str(ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_ticket_move_keeps_overwrites_and_stats_use_recorded_rows(self):
+        await self.add_open_ticket()
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        category = SimpleNamespace(guild=self.guild, name='Support', permissions_for=lambda _: SimpleNamespace(view_channel=True))
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=staff, send=AsyncMock())
+        await Tickets.t_move.callback(self.tickets, ctx, category=category)
+        self.channel.edit.assert_awaited_once()
+        self.assertFalse(self.channel.edit.await_args.kwargs['sync_permissions'])
+        await Tickets.t_stats.callback(self.tickets, ctx)
+        text = str(ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('Open:** 1', text)
+        self.assertIn('Closed:** 0', text)
+
     async def test_concurrent_openers_create_only_one_ticket_and_share_number(self):
         i1 = SimpleNamespace(guild=self.guild, user=self.owner, followup=SimpleNamespace(send=AsyncMock()))
         i2 = SimpleNamespace(guild=self.guild, user=self.owner, followup=SimpleNamespace(send=AsyncMock()))

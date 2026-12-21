@@ -1,13 +1,107 @@
 import asyncio
 import re
+import sqlite3
 import discord
 from discord import ui
 from discord.ext import commands
 from cogs.help import show_usage
 from utils import db
 from utils import emojis as E
-from utils.ui import error
-from utils.components import button, row, panel, Owned
+from utils.ui import ACCENT, error, sep
+from utils.components import button, row, panel, Owned, TextModal
+
+
+class AutoReactView(ui.LayoutView):
+    def __init__(self, cog, ctx, page='info'):
+        super().__init__(timeout=600)
+        self.cog, self.ctx, self.page = cog, ctx, page
+        entries = cog.reacts.get(ctx.guild.id, {})
+        if page == 'info':
+            text = (f'{ctx.author.mention} · This server has {len(entries)} autoreact(s).'
+                    if entries else f'{ctx.author.mention} · This server has no autoreacts. Add one with `autoreact add`.')
+            setup = ui.Button(label='Set up', emoji=E.UI_SERVER, style=discord.ButtonStyle.secondary)
+            setup.callback = self.setup
+            parts = [ui.Section(ui.TextDisplay(text), accessory=setup)]
+        elif page == 'confirm':
+            confirm = ui.Button(label='Confirm', style=discord.ButtonStyle.danger)
+            confirm.callback = self.clear
+            cancel = ui.Button(label='Cancel', style=discord.ButtonStyle.secondary)
+            cancel.callback = self.back_manage
+            parts = [ui.TextDisplay('Clear all autoreacts for this server?'), sep(), ui.ActionRow(confirm, cancel)]
+        else:
+            lines = [f'`{discord.utils.escape_markdown(k)}` → {v}' for k, v in entries.items()]
+            body = '\n'.join(lines)[:3000] or '-# Nothing configured yet.'
+            controls = ui.ActionRow()
+            for label, callback, style, emoji in (
+                ('Back', self.back, discord.ButtonStyle.secondary, E.UI_PREVIOUS),
+                ('Home', self.home, discord.ButtonStyle.secondary, E.UI_HOME),
+                ('Add', self.add, discord.ButtonStyle.success, None),
+                ('Clear all', self.confirm, discord.ButtonStyle.danger, None),
+            ):
+                control = ui.Button(label=label, style=style, emoji=emoji)
+                control.callback = callback
+                controls.add_item(control)
+            parts = [ui.TextDisplay('### Auto reactions'), sep(), ui.TextDisplay(f'**Entries**\n{body}'), sep(), controls]
+        self.add_item(ui.Container(*parts, accent_colour=ACCENT))
+
+    async def interaction_check(self, interaction):
+        if (interaction.user.id != self.ctx.author.id or interaction.guild_id != self.ctx.guild.id or
+                not interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message('Manage Server permission is required for this panel.', ephemeral=True)
+            return False
+        return True
+
+    async def setup(self, interaction):
+        await interaction.response.send_message(view=AutoReactView(self.cog, self.ctx, 'manage'), ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+
+    async def back(self, interaction):
+        await interaction.response.edit_message(view=AutoReactView(self.cog, self.ctx), allowed_mentions=discord.AllowedMentions.none())
+
+    async def back_manage(self, interaction):
+        await interaction.response.edit_message(view=AutoReactView(self.cog, self.ctx, 'manage'), allowed_mentions=discord.AllowedMentions.none())
+
+    async def home(self, interaction):
+        from cogs.help import main_panel
+        await interaction.response.edit_message(view=main_panel(self.ctx), allowed_mentions=discord.AllowedMentions.none())
+
+    async def confirm(self, interaction):
+        await interaction.response.edit_message(view=AutoReactView(self.cog, self.ctx, 'confirm'))
+
+    async def clear(self, interaction):
+        await interaction.response.defer()
+        try:
+            async with self.cog.react_lock:
+                await db.execute('DELETE FROM autoreacts WHERE guild_id=?', self.ctx.guild.id)
+                self.cog.reacts.pop(self.ctx.guild.id, None)
+        except sqlite3.Error:
+            return await interaction.followup.send('Could not clear autoreacts. Please try again.', ephemeral=True)
+        await interaction.edit_original_response(view=AutoReactView(self.cog, self.ctx, 'manage'),
+                                                 allowed_mentions=discord.AllowedMentions.none())
+
+    async def add(self, interaction):
+        async def submit(i, values):
+            if not await self.interaction_check(i):
+                return
+            keyword, emoji = (value.strip() for value in values)
+            if not keyword or len(keyword) > 100 or not emoji or len(emoji) > 100:
+                return await i.response.send_message('Enter a keyword and an emoji.', ephemeral=True)
+            await i.response.defer()
+            try:
+                await self.ctx.message.add_reaction(emoji)
+            except discord.HTTPException:
+                return await i.followup.send('I could not use that emoji.', ephemeral=True)
+            try:
+                async with self.cog.react_lock:
+                    await db.execute('INSERT OR REPLACE INTO autoreacts VALUES (?, ?, ?)', i.guild_id, keyword.lower(), emoji)
+                    self.cog.reacts.setdefault(i.guild_id, {})[keyword.lower()] = emoji
+            except sqlite3.Error:
+                return await i.followup.send('Could not save the autoreact. Please try again.', ephemeral=True)
+            await i.edit_original_response(view=AutoReactView(self.cog, self.ctx, 'manage'),
+                                           allowed_mentions=discord.AllowedMentions.none())
+        await interaction.response.send_modal(TextModal('Add Auto Reaction',
+                                              [('Keyword', None, False, True, None, 100),
+                                               ('Emoji', None, False, True, None, 100)], submit))
 
 
 class Automation(commands.Cog):
@@ -17,6 +111,7 @@ class Automation(commands.Cog):
         self.phrase_responders = {}  # guild -> {trigger: (response, exact)}
         self.reaction_triggers = {}  # guild -> [(trigger, emoji)]
         self.trigger_lock = asyncio.Lock()
+        self.react_lock = asyncio.Lock()
         self.stickies = {}  # channel -> (guild, content, message)
         self.sticky_locks = {}
 
@@ -191,9 +286,9 @@ class Automation(commands.Cog):
     @commands.group(name="autoreact", invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
     async def autoreact(self, ctx):
         """Auto-react to message keywords."""
-        await ctx.invoke(self.bot.get_command("help"), command="autoreact")
+        await ctx.send(view=AutoReactView(self, ctx), allowed_mentions=discord.AllowedMentions.none())
 
-    @autoreact.command(name="create", extras={"perm": "Manage Server", "usage": "autoreact create <keyword> <emoji>"})
+    @autoreact.command(name="create", aliases=["add"], extras={"perm": "Manage Server", "usage": "autoreact create <keyword> <emoji>"})
     @commands.has_permissions(manage_guild=True)
     async def re_create(self, ctx, keyword: str, emoji: str):
         """Create an autoreact."""
@@ -202,27 +297,34 @@ class Automation(commands.Cog):
             await ctx.message.add_reaction(emoji)  # check ki emoji valid hai
         except discord.HTTPException:
             return await show_usage(ctx)
-        await db.execute("INSERT OR REPLACE INTO autoreacts VALUES (?, ?, ?)", ctx.guild.id, keyword, emoji)
-        self.reacts.setdefault(ctx.guild.id, {})[keyword] = emoji
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoreact `{keyword}` created with {emoji}."), timeout=None))
+        async with self.react_lock:
+            await db.execute("INSERT OR REPLACE INTO autoreacts VALUES (?, ?, ?)", ctx.guild.id, keyword, emoji)
+            self.reacts.setdefault(ctx.guild.id, {})[keyword] = emoji
+        safe = discord.utils.escape_mentions(discord.utils.escape_markdown(keyword))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoreact `{safe}` created with {emoji}."), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @autoreact.command(name="remove", extras={"perm": "Manage Server", "usage": "autoreact remove <keyword>"})
     @commands.has_permissions(manage_guild=True)
     async def re_remove(self, ctx, keyword: str):
         """Remove an autoreact."""
         keyword = keyword.lower()
-        if keyword not in self.reacts.get(ctx.guild.id, {}):
-            return await ctx.send(view=error(f"No autoreact named `{keyword}`."))
-        await db.execute("DELETE FROM autoreacts WHERE guild_id=? AND keyword=?", ctx.guild.id, keyword)
-        self.reacts[ctx.guild.id].pop(keyword, None)
-        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoreact `{keyword}` removed."), timeout=None))
+        async with self.react_lock:
+            if keyword not in self.reacts.get(ctx.guild.id, {}):
+                return await ctx.send(view=error(f"No autoreact named `{keyword}`."))
+            await db.execute("DELETE FROM autoreacts WHERE guild_id=? AND keyword=?", ctx.guild.id, keyword)
+            self.reacts[ctx.guild.id].pop(keyword, None)
+        safe = discord.utils.escape_mentions(discord.utils.escape_markdown(keyword))
+        await ctx.send(view=panel(ui.TextDisplay(f"{E.TICK} · autoreact `{safe}` removed."), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @autoreact.command(name="list", extras={"perm": "None"})
     async def re_list(self, ctx):
         """List autoreacts."""
         items = self.reacts.get(ctx.guild.id, {})
-        body = "\n".join(f"`{n}.` **{k}** → {v}" for n, (k, v) in enumerate(items.items(), 1))
-        await ctx.send(view=panel(ui.TextDisplay(f"### Autoreacts\n{body or 'No autoreacts configured for this server.'}"), timeout=None))
+        body = "\n".join(f"`{n}.` **{discord.utils.escape_markdown(k)}** → {v}" for n, (k, v) in enumerate(items.items(), 1))
+        await ctx.send(view=panel(ui.TextDisplay(f"### Autoreacts\n{body[:3500] or 'No autoreacts configured for this server.'}"), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------- sticky messages
     @commands.command(name="sticky", extras={"perm": "Manage Messages", "usage": "sticky <message|off>"})

@@ -1,3 +1,4 @@
+import re
 import discord
 from discord import ui
 from discord.ext import commands
@@ -84,8 +85,22 @@ def _count(commands_):
 
 
 def _usage(ctx, cmd):
-    usage = cmd.extras.get('usage') or f'{cmd.qualified_name} {cmd.signature}'.strip()
+    usage = cmd.extras.get('usage')
+    if not usage and isinstance(cmd, commands.Group):
+        names = sorted(child.name for child in cmd.commands if _visible(child))
+        if names:
+            usage = f'{cmd.qualified_name} ({" | ".join(names)})'
+    usage = usage or f'{cmd.qualified_name} {cmd.signature}'.strip()
     return f'{_prefix(ctx)}{usage}'
+
+
+def _brief_usage(ctx, cmd):
+    """Keep the usage card compact while the details show the full syntax."""
+    usage = _usage(ctx, cmd).replace('`', '')
+    usage = re.sub(r'<[@#]?([A-Za-z_][A-Za-z0-9_ -]*)>', r'(\1)', usage)
+    if cmd.extras.get('flags'):
+        usage = re.sub(r'\s*\[--[^\]]+\]', '', usage).rstrip() + ' [--flags]'
+    return usage[:1000]
 
 
 def _example(ctx, cmd):
@@ -180,7 +195,7 @@ def _category_pages(entries):
 
 class CategoryPageButton(ui.Button):
     def __init__(self, ctx, category, page, step, total):
-        super().__init__(emoji='◀️' if step < 0 else '▶️', style=discord.ButtonStyle.secondary,
+        super().__init__(emoji=E.UI_PREVIOUS if step < 0 else E.UI_NEXT, style=discord.ButtonStyle.secondary,
                          disabled=page + step < 0 or page + step >= total)
         self.ctx, self.category, self.page = ctx, category, page + step
 
@@ -212,7 +227,7 @@ def main_panel(ctx):
                f'> {E.UI_HELP} Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*_intro(), sep(), _section(details, ctx.bot), sep(), _links(), sep(),
-                               select_row(ctx), accent_colour=ACCENT))
+                               select_row(ctx), ui.ActionRow(SearchButton(ctx)), accent_colour=ACCENT))
     return view
 
 
@@ -234,7 +249,7 @@ def _category_for(bot, command):
 
 class CommandNavButton(ui.Button):
     def __init__(self, ctx, pages, page, step):
-        super().__init__(emoji='◀️' if step < 0 else '▶️', style=discord.ButtonStyle.secondary,
+        super().__init__(emoji=E.UI_PREVIOUS if step < 0 else E.UI_NEXT, style=discord.ButtonStyle.secondary,
                          disabled=page + step < 0 or page + step >= len(pages))
         self.ctx, self.pages, self.page = ctx, pages, page + step
 
@@ -244,7 +259,7 @@ class CommandNavButton(ui.Button):
 
 class CommandCloseButton(ui.Button):
     def __init__(self):
-        super().__init__(emoji='✖️', style=discord.ButtonStyle.danger)
+        super().__init__(emoji=E.UI_CLOSE, style=discord.ButtonStyle.danger)
 
     async def callback(self, interaction):
         await interaction.response.defer()
@@ -277,7 +292,7 @@ class SearchButton(ui.Button):
 
 class HomeButton(ui.Button):
     def __init__(self, ctx):
-        super().__init__(emoji='📋', style=discord.ButtonStyle.secondary)
+        super().__init__(emoji=E.UI_RETURN, style=discord.ButtonStyle.secondary)
         self.ctx = ctx
 
     async def callback(self, interaction):
@@ -287,7 +302,7 @@ class HomeButton(ui.Button):
 class DetailToggle(ui.Button):
     def __init__(self, ctx, command, section, usage_open, flags_open):
         is_open = usage_open if section == 'usage' else flags_open
-        super().__init__(emoji='🔽' if is_open else '▶️', style=discord.ButtonStyle.secondary)
+        super().__init__(emoji=E.UI_COLLAPSE if is_open else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
         self.ctx, self.command, self.section = ctx, command, section
         self.usage_open, self.flags_open = usage_open, flags_open
 
@@ -328,7 +343,7 @@ def command_view(ctx, command, *, usage_open=True, flags_open=False):
         sep(), _section(metadata[:2000], ctx.bot), sep(), *sections,
         sep(), ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
         ui.ActionRow(CommandNavButton(ctx, pages, page, -1), CommandNavButton(ctx, pages, page, 1),
-                     HomeButton(ctx), CommandCloseButton(), SearchButton(ctx)), accent_colour=ACCENT,
+                     HomeButton(ctx), CommandCloseButton()), accent_colour=ACCENT,
     ))
     return view
 
@@ -353,7 +368,7 @@ def usage_view(ctx, *, missing=None, invalid=False):
     else:
         message = 'Please check the command usage.'
     lead = f'{mention} · ' if mention else ''
-    usage = _usage(ctx, ctx.command).replace('`', '')[:1000]
+    usage = _brief_usage(ctx, ctx.command)
     example = _example(ctx, ctx.command).replace('`', '')[:1000]
     view = OwnedHelpView(ctx)
     view.add_item(ui.Container(ui.TextDisplay(f'{E.UI_WARNING} {lead}{message}\n**Usage** `{usage}`\n-# Example: `{example}`'),

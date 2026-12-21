@@ -56,7 +56,7 @@ class StayVoiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_enable_persists_and_joins_without_music_player(self):
         with patch('cogs.music.wavelink.Pool.connect', new=AsyncMock()) as connect:
-            await Music.stay.callback(self.cog, self.ctx)
+            await Music.stay.callback(self.cog, self.ctx, target='on')
         connect.assert_not_awaited()
         self.guild.change_voice_state.assert_awaited_once_with(channel=self.channel, self_deaf=True)
         self.assertEqual(await db.fetchone('SELECT stay,stay_channel FROM music_settings WHERE guild_id=?', 1),
@@ -64,7 +64,7 @@ class StayVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('enabled', str(self.ctx.send.await_args.kwargs['view'].to_components()))
 
     async def test_restore_and_return_after_move_without_lavalink(self):
-        await Music.stay.callback(self.cog, self.ctx)
+        await Music.stay.callback(self.cog, self.ctx, target='on')
         self.guild.change_voice_state.reset_mock()
         self.cog.settings.clear()
         for guild_id, style, stay, channel_id, fair in await db.fetchall('SELECT * FROM music_settings'):
@@ -81,7 +81,7 @@ class StayVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.guild.change_voice_state.assert_awaited_once_with(channel=self.channel, self_deaf=True)
 
     async def test_off_leaves_voice_only_and_cancels_return(self):
-        await Music.stay.callback(self.cog, self.ctx)
+        await Music.stay.callback(self.cog, self.ctx, target='on')
         self.guild.me.voice = SimpleNamespace(channel=self.channel)
         self.guild.change_voice_state.reset_mock()
         self.cog.schedule_stay_return(self.guild)
@@ -102,6 +102,9 @@ class StayVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.guild.change_voice_state.assert_not_awaited()
 
     async def test_channel_permissions_and_status(self):
+        await Music.stay.callback(self.cog, self.ctx)
+        self.assertIn('No 24/7 voice channel is set', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        self.guild.change_voice_state.assert_not_awaited()
         self.channel.permissions_for.side_effect = lambda member: self.allow if member is self.guild.me else SimpleNamespace(view_channel=False, connect=False)
         await Music.stay.callback(self.cog, self.ctx, target=str(self.channel.id))
         self.guild.change_voice_state.assert_not_awaited()

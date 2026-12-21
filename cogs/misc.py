@@ -6,6 +6,8 @@ import random
 import asyncio
 import datetime
 import urllib.parse
+import weakref
+import sqlite3
 from zoneinfo import available_timezones
 from utils.timezones import normalize_zone, timezone_for
 import aiohttp
@@ -15,11 +17,8 @@ from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db, timeparse
 from utils import emojis as E
-from utils.ui import error, success, box, ACCENT, WHITE
+from utils.ui import error, success, box, info_view, ACCENT, WHITE
 from utils.components import panel
-
-AFK_BLUE = 0x8FD3F4
-
 
 def human_dur(secs):
     """21 seconds / 3 minutes / 2 hours and 5 minutes / 1 day and 3 hours"""
@@ -67,11 +66,45 @@ def zone_for(text):
     return None
 
 
+class AfkView(ui.LayoutView):
+    def __init__(self, cog, ctx, reason, since, token):
+        super().__init__(timeout=600)
+        self.cog, self.guild_id, self.user_id = cog, ctx.guild.id, ctx.author.id
+        self.reason, self.since, self.token = reason, since, token
+        clean = discord.utils.escape_mentions(reason.replace('`', 'ˋ'))
+        control = ui.Button(label='Clear AFK', emoji=E.UI_CLOSE, style=discord.ButtonStyle.secondary)
+        control.callback = self.clear_afk
+        self.add_item(ui.Container(ui.TextDisplay(f"{E.TICK} {ctx.author.mention} · **You're now AFK** with the status: `{clean}`"),
+                                   ui.Separator(), ui.ActionRow(control), accent_colour=ACCENT))
+
+    async def clear_afk(self, interaction):
+        if interaction.guild_id != self.guild_id or interaction.user.id != self.user_id:
+            return await interaction.response.send_message('This control belongs to the user who set AFK.', ephemeral=True)
+        await interaction.response.defer()
+        key = (self.guild_id, self.user_id)
+        try:
+            async with self.cog.afk_lock(key):
+                if self.cog.afk.get(key) != (self.reason, self.since) or self.cog._afk_versions.get(key) is not self.token:
+                    return await interaction.followup.send('This AFK session is no longer active.', ephemeral=True)
+                await db.execute('DELETE FROM afk WHERE guild_id=? AND user_id=?', *key)
+                self.cog.afk.pop(key, None)
+                self.cog._afk_versions.pop(key, None)
+        except sqlite3.Error:
+            return await interaction.followup.send('Could not clear AFK. Please try again.', ephemeral=True)
+        await interaction.edit_original_response(view=box(ui.TextDisplay("You're **no longer AFK**.")),
+                                                 allowed_mentions=discord.AllowedMentions.none())
+
+
 class Misc(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.session = None
         self.afk = {}  # (guild, user) -> (reason, since)
+        self._afk_locks = weakref.WeakValueDictionary()
+        self._afk_versions = {}
+
+    def afk_lock(self, key):
+        return self._afk_locks.setdefault(key, asyncio.Lock())
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), headers=UA)
@@ -184,24 +217,42 @@ class Misc(commands.Cog):
     # ================= AFK =================
     @commands.command(name="afk", extras={"perm": "None", "usage": "afk [reason]"})
     @commands.guild_only()
-    async def afk_cmd(self, ctx, *, reason: str = "AFK"):
+    async def afk_cmd(self, ctx, *, reason: str = None):
         """Set yourself as AFK."""
-        now = int(time.time())
-        self.afk[(ctx.guild.id, ctx.author.id)] = (reason[:200], now)
-        await db.execute("INSERT OR REPLACE INTO afk VALUES (?, ?, ?, ?)", ctx.guild.id, ctx.author.id, reason[:200], now)
-        await ctx.send(embed=discord.Embed(color=AFK_BLUE, description=f"{ctx.author.mention}: You're now AFK with the status: **{reason[:200]}**"),
-                       allowed_mentions=discord.AllowedMentions.none())
+        key = (ctx.guild.id, ctx.author.id)
+        async with self.afk_lock(key):
+            if reason is None and key in self.afk:
+                await db.execute('DELETE FROM afk WHERE guild_id=? AND user_id=?', *key)
+                self.afk.pop(key, None)
+                self._afk_versions.pop(key, None)
+                return await ctx.send(view=box(ui.TextDisplay("You're **no longer AFK**.")),
+                                      allowed_mentions=discord.AllowedMentions.none())
+            now = int(time.time())
+            reason = (reason or 'AFK')[:200]
+            await db.execute("INSERT OR REPLACE INTO afk VALUES (?, ?, ?, ?)", *key, reason, now)
+            self.afk[key] = (reason, now)
+            token = self._afk_versions[key] = object()
+        await ctx.send(view=AfkView(self, ctx, reason, now, token), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.Cog.listener()
     async def on_message(self, m: discord.Message):
         if not m.guild or m.author.bot:
             return
         key = (m.guild.id, m.author.id)
-        if key in self.afk and not m.content.lower().lstrip(",").startswith("afk"):
-            _, since = self.afk.pop(key)
-            await db.execute("DELETE FROM afk WHERE guild_id=? AND user_id=?", *key)
+        context = await self.bot.get_context(m)
+        is_afk_command = bool(context and context.command and context.command.qualified_name == 'afk')
+        async with self.afk_lock(key):
+            existing = self.afk.get(key)
+            if existing and not is_afk_command:
+                await db.execute("DELETE FROM afk WHERE guild_id=? AND user_id=?", *key)
+                self.afk.pop(key, None)
+                self._afk_versions.pop(key, None)
+            else:
+                existing = None
+        if existing:
+            _, since = existing
             try:
-                await m.reply(embed=discord.Embed(color=WHITE, description=f"{m.author.mention}: Welcome back, you were away for **{human_dur(time.time() - since)}**"),
+                await m.reply(view=box(ui.TextDisplay(f"{m.author.mention} · Welcome back, you were away for **{human_dur(time.time() - since)}**")),
                               delete_after=10, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
@@ -450,7 +501,7 @@ class Misc(commands.Cog):
             e.add_field(name="Followers", value=f"{d['followers']:,}")
             e.add_field(name="Following", value=f"{d['following']:,}")
             e.set_thumbnail(url=d["avatar_url"])
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="imdb", aliases=["movie"], extras={"perm": "None", "usage": "imdb <title>"})
     async def imdb(self, ctx, *, title: str):
@@ -466,7 +517,7 @@ class Misc(commands.Cog):
                 e.add_field(name=k.replace("imdbRating", "⭐ IMDb"), value=d[k][:1024])
         if d.get("Poster", "N/A") != "N/A":
             e.set_thumbnail(url=d["Poster"])
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="screenshot", aliases=["ss"], extras={"perm": "None", "usage": "screenshot <url>"})
     @commands.cooldown(1, 10, commands.BucketType.user)
@@ -495,12 +546,17 @@ class Misc(commands.Cog):
         await ctx.send(view=box(ui.TextDisplay("### YouTube Results\n" + "\n".join(f"`{n}.` [{t.title[:70]}]({t.uri}) — {t.author}" for n, t in enumerate(items, 1)))))
 
     async def ddg_images(self, query):
-        html = await self.tget("https://duckduckgo.com/", params={"q": query, "iax": "images", "ia": "images"})
+        headers = {"User-Agent": "Mozilla/5.0"}
+        html = await self.tget("https://duckduckgo.com/", params={"q": query, "iax": "images", "ia": "images"}, headers=headers)
         m = re.search(r"vqd=['\"]?([\d-]+)", html)
         if not m:
             return []
-        d = await self.jget("https://duckduckgo.com/i.js", params={"q": query, "vqd": m.group(1), "o": "json", "p": "1"}, headers={**UA, "Referer": "https://duckduckgo.com/"})
-        return [x["image"] for x in (d or {}).get("results", []) if x.get("image", "").startswith("http")]
+        d = await self.jget("https://duckduckgo.com/i.js", params={"q": query, "vqd": m.group(1), "o": "json", "p": "1"}, headers={**headers, "Referer": "https://duckduckgo.com/"})
+        items = d.get('results') if isinstance(d, dict) else None
+        if not isinstance(items, list):
+            return []
+        return [item['image'] for item in items if isinstance(item, dict) and isinstance(item.get('image'), str)
+                and item['image'].startswith('http')]
 
     async def gallery(self, ctx, title, urls):
         if not urls:

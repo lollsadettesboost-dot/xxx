@@ -43,6 +43,28 @@ def error(text: str) -> ui.LayoutView:
     return box(ui.TextDisplay(f"{E.CROSS} · {text}"))
 
 
+def info_view(embed: discord.Embed) -> ui.LayoutView:
+    """Render a standard information card while retaining its data and links."""
+    title = discord.utils.escape_markdown(embed.title or '')
+    heading = f'# [{title}]({embed.url})' if title and embed.url else f'# {title}' if title else ''
+    if embed.description:
+        heading += f'\n{embed.description}'
+    chunks = [heading[i:i + 3500] for i in range(0, len(heading), 3500)] or ['Information']
+    first = ui.TextDisplay(chunks.pop(0))
+    children = [ui.Section(first, accessory=ui.Thumbnail(media=embed.thumbnail.url)) if embed.thumbnail.url else first]
+    children.extend(ui.TextDisplay(chunk) for chunk in chunks)
+    fields = [f'**{field.name}**\n{field.value}' for field in embed.fields]
+    if fields:
+        children.append(sep())
+        text = '\n'.join(fields)
+        children.extend(ui.TextDisplay(text[i:i + 3500]) for i in range(0, len(text), 3500))
+    if embed.image.url:
+        children.extend((sep(), ui.MediaGallery(discord.MediaGalleryItem(media=embed.image.url))))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(*children, accent_colour=embed.colour or ACCENT))
+    return view
+
+
 def spaced(title: str) -> str:
     """'FEEDBACK' -> spaced heading. Lamba title ho to gap apne aap kam hota hai taaki letters neeche wrap na hon."""
     t = title.upper()
