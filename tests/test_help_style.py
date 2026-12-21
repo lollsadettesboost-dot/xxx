@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 
 from cogs.errors import Errors
-from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, UsageHelpButton,
+from cogs.help import (CategorySelect, CommandCloseButton, CommandNavButton, DetailToggle, UsageHelpButton,
                        category_view, command_categories, command_view, main_panel, show_usage)
 from utils.ui import ACCENT, error, success
 from utils import emojis as E
@@ -80,10 +80,24 @@ class HelpStyleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('**Usage** `!ban <@user> [reason]`', payload)
         self.assertIn('Example:', payload)
         button = children(view, UsageHelpButton)[0]
-        interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock())
         await button.callback(interaction)
-        self.assertTrue(interaction.response.send_message.await_args.kwargs['ephemeral'])
-        self.assertIn('Ban Members', contents(interaction.response.send_message.await_args.kwargs['view']))
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertIn('Ban Members', contents(interaction.edit_original_response.await_args.kwargs['view']))
+
+    async def test_detail_toggles_and_navigation_use_valid_emoji(self):
+        command = self.ctx.command
+        command.extras['flags'] = {'--time <duration>': 'Unban automatically.'}
+        view = command_view(self.ctx, command)
+        toggles = children(view, DetailToggle)
+        self.assertEqual(len(toggles), 2)
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        await toggles[1].callback(interaction)
+        self.assertIn('`--time <duration>` Unban automatically.',
+                      contents(interaction.response.edit_message.await_args.kwargs['view']))
+        emojis = [str(item.emoji) for item in view.walk_children() if isinstance(item, discord.ui.Button)]
+        self.assertNotIn('☰', emojis)
+        self.assertNotIn('✕', emojis)
 
     async def test_bad_arguments_and_manual_usage_remain_actionable(self):
         self.ctx.cog = None

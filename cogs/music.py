@@ -876,7 +876,7 @@ class Music(commands.Cog):
         body = '\n'.join(tline(track, index) for index, track in enumerate(reversed(items[-10:]), 1))
         await ctx.send(view=panel(ui.TextDisplay(f'### Recently Played\n{body}'), timeout=None))
 
-    @commands.command(name="skip", aliases=["s", "next"], extras={"perm": "None"})
+    @commands.command(name="skip", aliases=["next"], extras={"perm": "None"})
     async def skip(self, ctx):
         """Skip the current song."""
         if p := await self.get_player(ctx, connect=False):

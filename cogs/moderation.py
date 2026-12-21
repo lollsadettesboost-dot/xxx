@@ -4,6 +4,8 @@ import logging
 import asyncio
 import re
 import weakref
+import uuid
+from collections import deque
 import discord
 from discord import ui
 from discord.ext import commands, tasks
@@ -13,6 +15,65 @@ from utils import emojis as E
 from utils.ui import success, error, box, warning_moderator
 
 MAX_TIMEOUT = 28 * 86400
+SNIPE_LIMIT = 10
+
+
+def _snipe_quote(content):
+    text = discord.utils.escape_mentions((content or '*No text*')[:1500])
+    return '\n'.join(f'> {line}' for line in text.splitlines()) or '> *No text*'
+
+
+class SnipeView(ui.LayoutView):
+    def __init__(self, ctx, cog, edited=False, index=0):
+        super().__init__(timeout=300)
+        self.ctx, self.cog, self.edited, self.index = ctx, cog, edited, index
+        history = self._history()
+        if not history:
+            self.add_item(ui.Container(ui.TextDisplay('There is nothing to snipe.'), accent_colour=0xFFFFFF))
+            return
+        self.index = min(index, len(history) - 1)
+        entry = history[self.index]
+        before = entry[0]
+        after = entry[1] if edited else None
+        timestamp = entry[2] if edited else entry[1]
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(before.author.display_name))[:150]
+        text = f'## {name}\n{_snipe_quote(before.content)}'
+        if edited:
+            text += f'\n-# Now\n{_snipe_quote(after.content)}'
+        avatar = before.author.display_avatar.url
+        children = [ui.Section(ui.TextDisplay(text), accessory=ui.Thumbnail(media=avatar))]
+        if not edited and before.attachments:
+            attachment = before.attachments[0]
+            url = attachment.proxy_url
+            if (getattr(attachment, 'content_type', '') or '').startswith('image/'):
+                children.append(ui.MediaGallery(discord.MediaGalleryItem(media=url)))
+            else:
+                children.append(ui.TextDisplay(f'[Attachment]({url})'))
+        unit = 'edits' if edited else 'messages'
+        action = 'Edited' if edited else 'Deleted'
+        children.append(ui.TextDisplay(f'-# {action} <t:{timestamp}:R> • {self.index + 1}/{len(history)} {unit}'))
+        if len(history) > 1:
+            row = ui.ActionRow()
+            for step, emoji in ((-1, '◀️'), (1, '▶️')):
+                control = ui.Button(emoji=emoji, style=discord.ButtonStyle.secondary,
+                                    disabled=not 0 <= self.index + step < len(history))
+                async def navigate(interaction, direction=step):
+                    await interaction.response.edit_message(view=SnipeView(ctx, cog, edited, self.index + direction))
+                control.callback = navigate
+                row.add_item(control)
+            children.append(row)
+        self.add_item(ui.Container(*children, accent_colour=0xFFFFFF))
+
+    def _history(self):
+        storage = self.cog.editsnipes if self.edited else self.cog.snipes
+        return storage.get(self.ctx.channel.id, ())
+
+    async def interaction_check(self, interaction):
+        allowed = (interaction.user.id == self.ctx.author.id and interaction.channel_id == self.ctx.channel.id
+                   and interaction.channel.permissions_for(interaction.user).manage_messages)
+        if not allowed:
+            await interaction.response.send_message('Manage Messages permission is required.', ephemeral=True)
+        return allowed
 
 
 def mod_done(text: str, reason: str | None = None, dm: bool | None = None) -> ui.LayoutView:
@@ -62,15 +123,17 @@ def can_act(ctx, target: discord.Member) -> str | None:
 class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.snipes: dict[int, discord.Message] = {}
-        self.editsnipes: dict[int, tuple[discord.Message, discord.Message]] = {}
+        self.snipes = {}
+        self.editsnipes = {}
         self.ghostpings: dict[int, discord.Message] = {}
         self.reactionsnipes = {}
         self.warning_locks = weakref.WeakValueDictionary()
+        self.ban_locks = weakref.WeakValueDictionary()
 
     async def cog_load(self):
         await db.conn.executescript("""
         CREATE TABLE IF NOT EXISTS tempbans (guild_id INTEGER, user_id INTEGER, unban_at INTEGER, PRIMARY KEY (guild_id, user_id));
+        CREATE TABLE IF NOT EXISTS tempban_markers (guild_id INTEGER, user_id INTEGER, marker TEXT NOT NULL, PRIMARY KEY (guild_id, user_id));
         CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, reason TEXT, created INTEGER);
         CREATE TABLE IF NOT EXISTS warning_thresholds (guild_id INTEGER, count INTEGER, action TEXT, PRIMARY KEY(guild_id,count));
         CREATE TABLE IF NOT EXISTS autoroles (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
@@ -95,18 +158,54 @@ class Moderation(commands.Cog):
             except Exception:
                 logging.exception('Could not save moderation case')
 
+    async def clear_tempban(self, guild_id, user_id, expected=None):
+        async with db.transaction() as conn:
+            if expected is None:
+                result = await conn.execute('DELETE FROM tempbans WHERE guild_id=? AND user_id=?', (guild_id, user_id))
+            else:
+                result = await conn.execute('DELETE FROM tempbans WHERE guild_id=? AND user_id=? AND unban_at=?',
+                                            (guild_id, user_id, expected))
+            if expected is None or result.rowcount:
+                await conn.execute('DELETE FROM tempban_markers WHERE guild_id=? AND user_id=?', (guild_id, user_id))
+
     # ================= TEMPBAN AUTO-UNBAN =================
     @tasks.loop(seconds=30)
     async def unban_loop(self):
-        rows = await db.fetchall("SELECT guild_id, user_id FROM tempbans WHERE unban_at<=?", int(time.time()))
-        for gid, uid in rows:
-            guild = self.bot.get_guild(gid)
-            if guild:
+        rows = await db.fetchall("SELECT guild_id, user_id, unban_at FROM tempbans WHERE unban_at<=?", int(time.time()))
+        for gid, uid, unban_at in rows:
+            lock = self.ban_locks.setdefault((gid, uid), asyncio.Lock())
+            async with lock:
+                current = await db.fetchone('SELECT unban_at FROM tempbans WHERE guild_id=? AND user_id=?', gid, uid)
+                if not current or current[0] != unban_at:
+                    continue
+                guild = self.bot.get_guild(gid)
+                if not guild:
+                    continue
+                marker = await db.fetchone('SELECT marker FROM tempban_markers WHERE guild_id=? AND user_id=?', gid, uid)
+                if marker:
+                    try:
+                        entry = await guild.fetch_ban(discord.Object(id=uid))
+                    except discord.NotFound:
+                        await self.clear_tempban(gid, uid, unban_at)
+                        continue
+                    except discord.HTTPException:
+                        logging.warning('Could not verify expired tempban for guild %s; will retry.', gid)
+                        continue
+                    if entry.reason is None:
+                        logging.warning('Cannot verify expired tempban for guild %s without a ban reason; will retry.', gid)
+                        continue
+                    if marker[0] not in entry.reason:
+                        logging.info('Ban changed since temporary ban for guild %s; skipping automatic unban.', gid)
+                        await self.clear_tempban(gid, uid, unban_at)
+                        continue
                 try:
                     await guild.unban(discord.Object(id=uid), reason="Tempban expired")
+                except discord.NotFound:
+                    pass  # Already unbanned.
                 except discord.HTTPException:
-                    pass
-            await db.execute("DELETE FROM tempbans WHERE guild_id=? AND user_id=?", gid, uid)
+                    logging.warning('Could not unban expired tempban for guild %s; will retry.', gid)
+                    continue
+                await self.clear_tempban(gid, uid, unban_at)
 
     @unban_loop.before_loop
     async def before_unban(self):
@@ -125,29 +224,70 @@ class Moderation(commands.Cog):
         await self.record_case(ctx, 'kick', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been kicked.", reason, sent))
 
-    @commands.command(name="ban", extras={"perm": "Ban Members", "usage": "ban <@user> [reason]"})
+    @commands.command(name="ban", extras={"perm": "Ban Members", "usage": "ban <@user> [reason] [--time <duration>]",
+                                          "example": "ban @user some text", "flags": {"--time <duration>": "Unban automatically after this duration (e.g. 7d)."}})
     @commands.has_permissions(ban_members=True)
     @commands.bot_has_permissions(ban_members=True)
     async def ban(self, ctx, user: discord.User, *, reason: str = "No reason provided"):
         """Ban a user from the server with an optional reason."""
+        lock = self.ban_locks.setdefault((ctx.guild.id, user.id), asyncio.Lock())
+        async with lock:
+            return await self._ban(ctx, user, reason)
+
+    async def _ban(self, ctx, user, reason):
+        flag = re.search(r'(?<!\S)--time(?:=|\s+)(\S+)(?=\s|$)', reason)
+        markers = re.findall(r'(?<!\S)--time(?==|\s|$)', reason)
+        if markers and (not flag or len(markers) != 1):
+            return await ctx.send(view=error('Use `--time <duration>`, for example `--time 7d`.'))
+        seconds = timeparse.parse(flag.group(1)) if flag else None
+        if flag and (not seconds or seconds > 10 * 365 * 86400):
+            return await ctx.send(view=error('Choose a valid duration between 1 second and 10 years.'))
+        if flag:
+            reason = (reason[:flag.start()] + reason[flag.end():]).strip() or 'No reason provided'
         member = ctx.guild.get_member(user.id)
         if member and (msg := can_act(ctx, member)):
             return await ctx.send(view=error(msg))
         sent = await dm(user, f"You have been banned from **{ctx.guild.name}**.\n**Reason:** {reason}") if member else None
-        await ctx.guild.ban(user, reason=f"{ctx.author} | {reason}", delete_message_days=0)
+        audit_reason = f"{ctx.author} | {reason}"
+        marker = f"[liability-timed:{uuid.uuid4().hex}]" if flag else None
+        if marker:
+            audit_reason = f'{audit_reason[:511 - len(marker)]} {marker}'
+        await ctx.guild.ban(user, reason=audit_reason, delete_message_days=0)
         await self.record_case(ctx, 'ban', user, reason)
-        await ctx.send(view=mod_done(f"**{user.name}** has been banned.", reason, sent))
+        if flag:
+            try:
+                async with db.transaction() as conn:
+                    await conn.execute('INSERT OR REPLACE INTO tempbans VALUES (?, ?, ?)',
+                                       (ctx.guild.id, user.id, int(time.time() + seconds)))
+                    await conn.execute('INSERT OR REPLACE INTO tempban_markers VALUES (?, ?, ?)',
+                                       (ctx.guild.id, user.id, marker))
+            except Exception:
+                logging.exception('Could not schedule automatic unban')
+                return await ctx.send(view=error('The ban succeeded, but automatic unban could not be scheduled.'))
+        else:
+            try:
+                await self.clear_tempban(ctx.guild.id, user.id)
+            except Exception:
+                logging.exception('Could not clear previous temporary ban')
+                return await ctx.send(view=error('The ban succeeded, but a previous automatic unban could not be cleared.'))
+        duration = f' for **{flag.group(1)}**' if flag else ''
+        await ctx.send(view=mod_done(f"**{user.name}** has been banned{duration}.", reason, sent))
 
     @commands.command(name="unban", extras={"perm": "Ban Members", "usage": "unban <user_id> [reason]"})
     @commands.has_permissions(ban_members=True)
     @commands.bot_has_permissions(ban_members=True)
     async def unban(self, ctx, user: discord.User, *, reason: str = "No reason provided"):
         """Unban a user using their ID."""
+        lock = self.ban_locks.setdefault((ctx.guild.id, user.id), asyncio.Lock())
+        async with lock:
+            return await self._unban(ctx, user, reason)
+
+    async def _unban(self, ctx, user, reason):
         try:
             await ctx.guild.unban(user, reason=f"{ctx.author} | {reason}")
         except discord.NotFound:
             return await ctx.send(view=error(f"**{user.name}** is not banned."))
-        await db.execute("DELETE FROM tempbans WHERE guild_id=? AND user_id=?", ctx.guild.id, user.id)
+        await self.clear_tempban(ctx.guild.id, user.id)
         await self.record_case(ctx, 'unban', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been unbanned.", reason))
 
@@ -156,6 +296,11 @@ class Moderation(commands.Cog):
     @commands.bot_has_permissions(ban_members=True)
     async def tempban(self, ctx, user: discord.Member, *, time_and_reason: str = None):
         """Ban a user for a set duration with an optional reason for the moderation."""
+        lock = self.ban_locks.setdefault((ctx.guild.id, user.id), asyncio.Lock())
+        async with lock:
+            return await self._tempban(ctx, user, time_and_reason)
+
+    async def _tempban(self, ctx, user, time_and_reason):
         if msg := can_act(ctx, user):
             return await ctx.send(view=error(msg))
         label, secs, reason = split_time_reason(time_and_reason)
@@ -165,7 +310,9 @@ class Moderation(commands.Cog):
         sent = await dm(user, f"You have been temporarily banned from **{ctx.guild.name}** for **{label}**.\n"
                               f"**Reason:** {reason}\nYou will be automatically unbanned after the duration expires.")
         await ctx.guild.ban(user, reason=f"{ctx.author} | Tempban {label} | {reason}", delete_message_days=0)
-        await db.execute("INSERT OR REPLACE INTO tempbans VALUES (?, ?, ?)", ctx.guild.id, user.id, int(time.time() + secs))
+        async with db.transaction() as conn:
+            await conn.execute("INSERT OR REPLACE INTO tempbans VALUES (?, ?, ?)", (ctx.guild.id, user.id, int(time.time() + secs)))
+            await conn.execute('DELETE FROM tempban_markers WHERE guild_id=? AND user_id=?', (ctx.guild.id, user.id))
         await self.record_case(ctx, 'tempban', user, f'{label} — {reason}')
         await ctx.send(view=mod_done(f"**{user.name}** has been temporarily banned for **{label}**.", reason, sent))
 
@@ -174,12 +321,18 @@ class Moderation(commands.Cog):
     @commands.bot_has_permissions(ban_members=True)
     async def softban(self, ctx, user: discord.Member, *, reason: str = "No reason provided"):
         """Ban and instantly unban a member to delete their recent messages."""
+        lock = self.ban_locks.setdefault((ctx.guild.id, user.id), asyncio.Lock())
+        async with lock:
+            return await self._softban(ctx, user, reason)
+
+    async def _softban(self, ctx, user, reason):
         if msg := can_act(ctx, user):
             return await ctx.send(view=error(msg))
         sent = await dm(user, f"You have been softbanned from **{ctx.guild.name}**.\n"
                               f"**Reason:** {reason} You may rejoin with a valid invite.")
         await ctx.guild.ban(user, reason=f"{ctx.author} | Softban | {reason}", delete_message_days=7)
         await ctx.guild.unban(user, reason="Softban")
+        await self.clear_tempban(ctx.guild.id, user.id)
         await self.record_case(ctx, 'softban', user, reason)
         await ctx.send(view=mod_done(f"**{user.name}** has been softbanned.", reason, sent))
 
@@ -362,32 +515,21 @@ class Moderation(commands.Cog):
                                           check=lambda m: m.author == self.bot.user or m.content.startswith(prefixes))
         await ctx.send(view=success(f"Cleaned up **{len(deleted)}** messages."), delete_after=4)
 
-    @commands.command(name="snipe", extras={"perm": "Manage Messages"})
+    @commands.command(name="snipe", aliases=["s"], extras={"perm": "Manage Messages"})
     @commands.has_permissions(manage_messages=True)
     async def snipe(self, ctx):
         """Show the last deleted message in this channel."""
-        m = self.snipes.get(ctx.channel.id)
-        if not m:
+        if not self.snipes.get(ctx.channel.id):
             return await ctx.send(view=error("There is nothing to snipe."))
-        e = discord.Embed(color=0xFFFFFF, description=m.content or "*No text*", timestamp=m.created_at)
-        e.set_author(name=m.author.name, icon_url=m.author.display_avatar.url)
-        if m.attachments:
-            e.set_image(url=m.attachments[0].proxy_url)
-        await ctx.send(embed=e)
+        await ctx.send(view=SnipeView(ctx, self), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="editsnipe", aliases=["esnipe", "es"], extras={"perm": "Manage Messages"})
     @commands.has_permissions(manage_messages=True)
     async def editsnipe(self, ctx):
         """Show the last edited message in this channel."""
-        pair = self.editsnipes.get(ctx.channel.id)
-        if not pair:
+        if not self.editsnipes.get(ctx.channel.id):
             return await ctx.send(view=error("There is nothing to snipe."))
-        before, after = pair
-        e = discord.Embed(color=0xFFFFFF, timestamp=after.edited_at or after.created_at)
-        e.set_author(name=before.author.name, icon_url=before.author.display_avatar.url)
-        e.add_field(name="Before", value=before.content[:1024] or "*No text*", inline=False)
-        e.add_field(name="After", value=after.content[:1024] or "*No text*", inline=False)
-        await ctx.send(embed=e)
+        await ctx.send(view=SnipeView(ctx, self, edited=True), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="reactionsnipe", aliases=["rs"], extras={"perm": "Manage Messages"})
     @commands.has_permissions(manage_messages=True)
@@ -434,7 +576,7 @@ class Moderation(commands.Cog):
     async def on_message_delete(self, m: discord.Message):
         if m.author.bot or not m.guild:
             return
-        self.snipes[m.channel.id] = m
+        self.snipes.setdefault(m.channel.id, deque(maxlen=SNIPE_LIMIT)).appendleft((m, int(time.time())))
         if m.mentions or m.role_mentions:
             self.ghostpings[m.channel.id] = m
 
@@ -442,7 +584,7 @@ class Moderation(commands.Cog):
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
         if before.author.bot or not before.guild or before.content == after.content:
             return
-        self.editsnipes[before.channel.id] = (before, after)
+        self.editsnipes.setdefault(before.channel.id, deque(maxlen=SNIPE_LIMIT)).appendleft((before, after, int(time.time())))
 
     # ================= CHANNEL CONTROL =================
     async def _perm(self, ctx, channel, *, send=..., view=..., done=""):

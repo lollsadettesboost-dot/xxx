@@ -31,7 +31,7 @@ CATEGORIES = {
     "Logging": ("Log server events to dedicated channels", "Log server events to dedicated channels", {
         "Logging": ["logging setup", "logging enable", "logging disable", "logging reset"]}),
     "Automod": ("Auto-moderate spam, links, bad words and more", "Automatically moderate spam, links, bad words and more", {
-        "Automod": ["automod setup", "automod enable", "automod disable", "automod reset", "automod whitelist", "imageonly", "antiselfreact"],
+        "Automod": ["automod setup", "automod config", "automod enable", "automod disable", "automod reset", "automod whitelist", "imageonly", "antiselfreact"],
         "Filters": ["filter", "censor", "antilinks", "antiinvites", "antispam", "anticaps", "filterexempt"]}),
     "Greet & Farewell": ("Welcome and farewell messages with custom styles",
                          "Welcome new members on join and send farewell messages on leave", {
