@@ -75,7 +75,7 @@ class AfkView(ui.LayoutView):
         control = ui.Button(label='Clear AFK', emoji=E.UI_CLOSE, style=discord.ButtonStyle.secondary)
         control.callback = self.clear_afk
         self.add_item(ui.Container(ui.TextDisplay(f"{E.TICK} {ctx.author.mention} · **You're now AFK** with the status: `{clean}`"),
-                                   ui.Separator(), ui.ActionRow(control), accent_colour=ACCENT))
+                                   ui.Separator(), ui.ActionRow(control), accent_colour=0x93DA6F))
 
     async def clear_afk(self, interaction):
         if interaction.guild_id != self.guild_id or interaction.user.id != self.user_id:

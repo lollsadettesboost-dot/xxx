@@ -9,6 +9,7 @@ from utils.catalog import CATEGORIES
 from utils.ui import ACCENT, INVITE_URL, sep
 
 
+HELP_ACCENT = ACCENT
 DESCRIPTION = "Experience the ultimate Discord bot designed for seamless management and community engagement."
 COMMUNITY_URL = 'https://discord.gg/sensual'
 CATEGORY_ICONS = {
@@ -214,9 +215,9 @@ def category_view(ctx, name, page=0):
         children.extend([ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
                          ui.ActionRow(CategoryPageButton(ctx, name, page, -1, len(pages)),
                                       CategoryPageButton(ctx, name, page, 1, len(pages)))])
-    children.extend([sep(), _links(), sep(), select_row(ctx, name), ui.ActionRow(SearchButton(ctx))])
+    children.extend([sep(), _links(), sep(), select_row(ctx, name)])
     view = ui.LayoutView(timeout=600)
-    view.add_item(ui.Container(*children, accent_colour=ACCENT))
+    view.add_item(ui.Container(*children, accent_colour=HELP_ACCENT))
     return view
 
 
@@ -228,7 +229,7 @@ def main_panel(ctx):
                f'> -# Details · `{discord.utils.escape_markdown(_prefix(ctx))}help (command)`')
     view = ui.LayoutView(timeout=600)
     view.add_item(ui.Container(*_intro(), sep(), _section(details, ctx.bot), sep(), _links(), sep(),
-                               select_row(ctx), accent_colour=ACCENT))
+                               select_row(ctx), accent_colour=HELP_ACCENT))
     return view
 
 
@@ -344,7 +345,7 @@ def command_view(ctx, command, *, usage_open=True, flags_open=False):
         sep(), _section(metadata[:2000], ctx.bot), sep(), *sections,
         sep(), ui.TextDisplay(f'-# Page {page + 1}/{len(pages)}'),
         ui.ActionRow(CommandNavButton(ctx, pages, page, -1), CommandNavButton(ctx, pages, page, 1),
-                     HomeButton(ctx), CommandCloseButton()), accent_colour=ACCENT,
+                     HomeButton(ctx), CommandCloseButton()), accent_colour=HELP_ACCENT,
     ))
     return view
 
@@ -373,7 +374,7 @@ def usage_view(ctx, *, missing=None, invalid=False):
     example = _example(ctx, ctx.command).replace('`', '')[:1000]
     view = OwnedHelpView(ctx)
     view.add_item(ui.Container(ui.TextDisplay(f'{E.UI_WARNING} {lead}{message}\n**Usage** `{usage}`\n-# Example: `{example}`'),
-                               sep(), ui.ActionRow(UsageHelpButton(ctx)), accent_colour=ACCENT))
+                               sep(), ui.ActionRow(UsageHelpButton(ctx)), accent_colour=HELP_ACCENT))
     return view
 
 

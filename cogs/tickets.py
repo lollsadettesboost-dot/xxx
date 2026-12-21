@@ -778,7 +778,7 @@ class Tickets(commands.Cog):
         if not await is_support(ctx.author, ctx.channel.id):
             return await ctx.send(view=error('Only support staff can reopen tickets.'))
         try:
-            await advanced.reopen(ctx.channel)
+            await advanced.reopen(ctx.channel, ctx.author)
         except (ValueError, discord.HTTPException) as exc:
             return await ctx.send(view=error(str(exc)[:300] if isinstance(exc, ValueError) else 'Could not reopen the ticket.'))
         await ctx.send(view=success('Ticket reopened.'))
@@ -802,10 +802,11 @@ class Tickets(commands.Cog):
                 started = False
                 return await i.followup.send('Only support staff can delete tickets.', ephemeral=True)
             try:
-                await advanced.delete_ticket(i.channel, i.user)
+                delay = await advanced.delete_ticket(i.channel, i.user)
             except (ValueError, discord.HTTPException, OSError):
                 return await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
-            await i.followup.send('Ticket archived and deleted.', ephemeral=True)
+            text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
+            await i.followup.send(text, ephemeral=True)
         await ctx.send(view=confirm_view(ctx, 'Archive and delete this ticket?', 'Confirm Delete', yes))
 
     @ticket.command(name="close", extras={"perm": "Support Role / Ticket Owner"})
@@ -852,6 +853,9 @@ class Tickets(commands.Cog):
         """Transfer the claim to another staff member."""
         if not await self._in_ticket(ctx) or not await is_support(ctx.author, ctx.channel.id):
             return
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and not await advanced.claims_enabled(ctx.channel.id):
+            return await ctx.send(view=error('Claims are disabled for this ticket panel.'))
         if not await is_support(user, ctx.channel.id):
             return await ctx.send(view=error('Choose a support staff member.'))
         await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", user.id, ctx.channel.id)
@@ -889,7 +893,7 @@ class Tickets(commands.Cog):
             return
         advanced = self.bot.get_cog('TicketPanels')
         if advanced and await advanced.is_advanced(ctx.channel.id):
-            return await ctx.send(view=advanced.controls())
+            return await ctx.send(view=advanced.controls(claims=await advanced.claims_enabled(ctx.channel.id)))
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
         controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
@@ -983,6 +987,9 @@ class Tickets(commands.Cog):
         await i.followup.send(f"{E.TICK} Your ticket has been created: {ch.mention}", ephemeral=True)
 
     async def claim(self, channel, member, t, send):
+        advanced = self.bot.get_cog('TicketPanels')
+        if advanced and not await advanced.claims_enabled(channel.id):
+            return await send(view=error('Claims are disabled for this ticket panel.'))
         if t["claimed"]:
             return await send(view=error(f"This ticket is already claimed by <@{t['claimed']}>."))
         await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", member.id, channel.id)

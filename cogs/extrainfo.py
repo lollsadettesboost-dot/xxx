@@ -2,16 +2,18 @@
 import asyncio
 import datetime
 import re
+import unicodedata
 
 import discord
 from discord import ui
 from discord.ext import commands
 
-from utils.ui import box, error
+from utils.ui import error, neutral_box
+from utils.pagination import ResultsView
 
 
 async def display(ctx, title, content):
-    await ctx.send(view=box(ui.TextDisplay(f'### {title}\n{content}'[:3900])),
+    await ctx.send(view=neutral_box(ui.TextDisplay(f'### {title}\n{content}'[:3900])),
                    allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -37,8 +39,10 @@ class ExtraInfo(commands.Cog):
         emoji = next((item for item in ctx.guild.emojis if query == item.name or str(item.id) in query), None)
         if not emoji:
             return await ctx.send(view=error('Emoji not found.'))
-        await display(ctx, discord.utils.escape_markdown(emoji.name),
-                      f'{emoji} · ID: `{emoji.id}`\nAnimated: **{emoji.animated}**\nCreated: <t:{int(emoji.created_at.timestamp())}:R>')
+        created = int(emoji.created_at.timestamp())
+        await display(ctx, f'Emoji · {discord.utils.escape_markdown(emoji.name)}',
+                      f'{emoji}\n**ID** `{emoji.id}`\n**Animated** {"Yes" if emoji.animated else "No"}\n'
+                      f'**Created** <t:{created}:F> · <t:{created}:R>')
 
     @commands.command(name='stickerinfo', extras={'usage': 'stickerinfo <name>'})
     @commands.guild_only()
@@ -47,15 +51,21 @@ class ExtraInfo(commands.Cog):
         sticker = next((item for item in ctx.guild.stickers if item.name.casefold() == name.casefold()), None)
         if not sticker:
             return await ctx.send(view=error('Sticker not found.'))
-        await display(ctx, discord.utils.escape_markdown(sticker.name),
-                      f'{sticker.description or "No description"}\nID: `{sticker.id}` · Format: {sticker.format.name}')
+        description = discord.utils.escape_mentions(discord.utils.escape_markdown(sticker.description or 'No description'))
+        await display(ctx, f'Sticker · {discord.utils.escape_markdown(sticker.name)}',
+                      f'{description}\n**ID** `{sticker.id}`\n**Format** `{sticker.format.name}`\n'
+                      f'**Created** <t:{int(sticker.created_at.timestamp())}:R>')
 
     @commands.command(name='stickers')
     @commands.guild_only()
     async def stickers(self, ctx):
         """List server stickers and their descriptions."""
-        lines = [f'**{discord.utils.escape_markdown(s.name)}** — {s.description or "No description"}' for s in ctx.guild.stickers]
-        await display(ctx, f'Stickers ({len(lines)})', '\n'.join(lines) or 'No custom stickers.')
+        stickers = ctx.guild.stickers
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(s.name)}** · `{s.id}`\n'
+                 f'{discord.utils.escape_mentions(discord.utils.escape_markdown(s.description or "No description"))[:200]}'
+                 for i, s in enumerate(stickers, 1)]
+        await ctx.send(view=ResultsView(ctx, 'Server stickers', f'{len(lines)} stickers', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='joined', extras={'usage': 'joined [user]'})
     @commands.guild_only()
@@ -64,13 +74,17 @@ class ExtraInfo(commands.Cog):
         member = member or ctx.author
         if not member.joined_at:
             return await ctx.send(view=error('Join date is unavailable.'))
-        await display(ctx, 'Joined', f'**{discord.utils.escape_markdown(member.display_name)}** joined <t:{int(member.joined_at.timestamp())}:R>.')
+        stamp = int(member.joined_at.timestamp())
+        await display(ctx, 'Joined', f'**{discord.utils.escape_markdown(member.display_name)}** · `{member.id}`\n'
+                      f'**Joined** <t:{stamp}:F> · <t:{stamp}:R>')
 
     @commands.command(name='created', extras={'usage': 'created [user]'})
     async def created(self, ctx, user: discord.User = None):
         """Show when a Discord account was created."""
         user = user or ctx.author
-        await display(ctx, 'Created', f'**{discord.utils.escape_markdown(user.display_name)}** was created <t:{int(user.created_at.timestamp())}:R>.')
+        stamp = int(user.created_at.timestamp())
+        await display(ctx, 'Account created', f'**{discord.utils.escape_markdown(user.display_name)}** · `{user.id}`\n'
+                      f'**Created** <t:{stamp}:F> · <t:{stamp}:R>')
 
     @commands.command(name='serverage')
     @commands.guild_only()
@@ -78,7 +92,9 @@ class ExtraInfo(commands.Cog):
         """Show the server's age."""
         created = ctx.guild.created_at
         days = max(0, (discord.utils.utcnow() - created).days)
-        await display(ctx, 'Server Age', f'**{days} days** · Created <t:{int(created.timestamp())}:R>')
+        stamp = int(created.timestamp())
+        await display(ctx, 'Server age', f'**{discord.utils.escape_markdown(ctx.guild.name)}** · `{ctx.guild.id}`\n'
+                      f'**Age** `{days:,}` days · <t:{stamp}:R>\n**Created** <t:{stamp}:F>')
 
     @commands.command(name='snowflake', extras={'usage': 'snowflake <id>'})
     async def snowflake(self, ctx, snowflake: int):
@@ -86,7 +102,8 @@ class ExtraInfo(commands.Cog):
         if not 0 <= snowflake <= (1 << 64) - 1:
             return await ctx.send(view=error('Enter a valid Discord ID.'))
         milliseconds = (snowflake >> 22) + 1420070400000
-        await display(ctx, 'Snowflake', f'`{snowflake}`\nCreated: <t:{milliseconds // 1000}:F>\nTimestamp: `{milliseconds}`')
+        await display(ctx, 'Snowflake', f'**ID** `{snowflake}`\n**Created** <t:{milliseconds // 1000}:F> · '
+                      f'<t:{milliseconds // 1000}:R>\n**Unix milliseconds** `{milliseconds}`')
 
     @commands.command(name='timestamp', extras={'usage': 'timestamp [ISO date]'})
     async def timestamp(self, ctx, *, value: str = None):
@@ -98,12 +115,15 @@ class ExtraInfo(commands.Cog):
             stamp = int(when.timestamp())
         except (ValueError, OverflowError, OSError):
             return await ctx.send(view=error('Enter a valid ISO date or time.'))
-        await display(ctx, 'Timestamps', '\n'.join(f'`<t:{stamp}{suffix}>` → <t:{stamp}{suffix}>' for suffix in ('', ':R', ':F', ':D')))
+        await display(ctx, 'Timestamps', f'**Unix time** `{stamp}`\n' +
+                      '\n'.join(f'`<t:{stamp}{suffix}>` → <t:{stamp}{suffix}>' for suffix in ('', ':R', ':F', ':D', ':d', ':T', ':t')))
 
     @commands.command(name='charinfo', extras={'usage': 'charinfo <text>'})
     async def charinfo(self, ctx, *, value: str):
         """Show Unicode code points for the first ten characters."""
-        await display(ctx, 'Characters', '\n'.join(f'`{ch}` — U+{ord(ch):04X} — {ord(ch)}' for ch in value[:10]))
+        lines = [f'`{repr(ch)[1:-1].replace(chr(96), chr(180))}` · U+{ord(ch):04X} · `{ord(ch)}`\n'
+                 f'-# {unicodedata.name(ch, "Unknown")}' for ch in value[:10]]
+        await display(ctx, 'Characters', f'{len(value[:10])} of {len(value)} characters\n' + '\n'.join(lines))
 
     @commands.command(name='color', extras={'usage': 'color <hex>'})
     async def color(self, ctx, value: str):
@@ -112,7 +132,11 @@ class ExtraInfo(commands.Cog):
         if not re.fullmatch(r'[0-9a-fA-F]{6}', value):
             return await ctx.send(view=error('Enter a six-digit hexadecimal colour.'))
         number = int(value, 16)
-        await display(ctx, f'#{value.upper()}', f'RGB: `{number >> 16}, {(number >> 8) & 255}, {number & 255}`\nDecimal: `{number}`')
+        content = (f'### Colour · #{value.upper()}\n**Hex** `#{value.upper()}`\n'
+                   f'**RGB** `{number >> 16}, {(number >> 8) & 255}, {number & 255}`\n**Decimal** `{number}`')
+        view = ui.LayoutView(timeout=None)
+        view.add_item(ui.Container(ui.TextDisplay(content), accent_colour=number))
+        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='hex', extras={'usage': 'hex <colour>'})
     async def hex(self, ctx, *, colour: str):
@@ -123,7 +147,7 @@ class ExtraInfo(commands.Cog):
         value = colors.get(colour.strip().lower())
         if not value:
             return await ctx.send(view=error('Colour not found.'))
-        await display(ctx, 'Colour', f'{discord.utils.escape_markdown(colour)} = **#{value}**')
+        await display(ctx, 'Colour lookup', f'**Name** {discord.utils.escape_markdown(colour)}\n**Hex** `#{value}`')
 
     @commands.command(name='id', extras={'usage': 'id [user|role|channel]'})
     async def id(self, ctx):
@@ -132,9 +156,9 @@ class ExtraInfo(commands.Cog):
         items = [*message.mentions, *message.role_mentions, *message.channel_mentions]
         if items:
             item = items[0]
-            return await display(ctx, 'ID', f'**{discord.utils.escape_markdown(item.name)}** — `{item.id}`')
-        guild = f' · Server: `{ctx.guild.id}`' if ctx.guild else ''
-        await display(ctx, 'IDs', f'Your ID: `{ctx.author.id}`{guild} · Channel: `{ctx.channel.id}`')
+            return await display(ctx, 'ID lookup', f'**Name** {discord.utils.escape_markdown(item.name)}\n**ID** `{item.id}`')
+        guild = f'\n**Server** `{ctx.guild.id}`' if ctx.guild else ''
+        await display(ctx, 'Your IDs', f'**User** `{ctx.author.id}`{guild}\n**Channel** `{ctx.channel.id}`')
 
     @commands.command(name='joincount')
     @commands.guild_only()
@@ -144,7 +168,8 @@ class ExtraInfo(commands.Cog):
             return
         cutoff = discord.utils.utcnow() - datetime.timedelta(days=1)
         count = sum(member.joined_at is not None and member.joined_at > cutoff for member in ctx.guild.members)
-        await display(ctx, 'Recent Joins', f'**{count}** members joined in the last 24 hours.')
+        await display(ctx, 'Recent joins', f'**{count}** members joined in the last 24 hours.\n'
+                      f'-# Since <t:{int(cutoff.timestamp())}:F>')
 
     @commands.command(name='rolecount', extras={'usage': 'rolecount <role>'})
     @commands.guild_only()
@@ -152,7 +177,8 @@ class ExtraInfo(commands.Cog):
         """Count members with a role."""
         if not await self.ensure_members(ctx):
             return
-        await display(ctx, 'Role Count', f'**{discord.utils.escape_markdown(role.name)}**: **{len(role.members)}** members.')
+        await display(ctx, 'Role members', f'**{discord.utils.escape_markdown(role.name)}** · `{role.id}`\n'
+                      f'👥 **Members** `{len(role.members):,}`')
 
     @commands.command(name='onlinecount')
     @commands.guild_only()
@@ -162,8 +188,11 @@ class ExtraInfo(commands.Cog):
             return await ctx.send(view=error('Presence tracking is not enabled.'))
         if not await self.ensure_members(ctx):
             return
-        counts = {status: sum(member.status == status for member in ctx.guild.members) for status in (discord.Status.online, discord.Status.idle, discord.Status.dnd)}
-        await display(ctx, 'Online Members', f'{counts[discord.Status.online]} online · {counts[discord.Status.idle]} idle · {counts[discord.Status.dnd]} dnd')
+        statuses = (discord.Status.online, discord.Status.idle, discord.Status.dnd, discord.Status.offline)
+        counts = {status: sum(member.status == status for member in ctx.guild.members) for status in statuses}
+        await display(ctx, 'Member presence', f'🟢 **Online** `{counts[discord.Status.online]}`\n'
+                      f'🌙 **Idle** `{counts[discord.Status.idle]}`\n🔴 **Do not disturb** `{counts[discord.Status.dnd]}`\n'
+                      f'⚫ **Offline or invisible** `{counts[discord.Status.offline]}`')
 
     async def member_list(self, ctx, kind):
         if not await self.ensure_members(ctx):
@@ -175,8 +204,10 @@ class ExtraInfo(commands.Cog):
                        (m.guild_permissions.kick_members or m.guild_permissions.ban_members)]
         else:
             members = [m for m in ctx.guild.members if m.bot]
-        names = '\n'.join(discord.utils.escape_markdown(m.display_name) for m in members)
-        await display(ctx, f'{kind} ({len(members)})', names or 'None.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(m.display_name)}** · `{m.id}`'
+                 for i, m in enumerate(members, 1)]
+        await ctx.send(view=ResultsView(ctx, kind, f'{len(members)} members', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='admins')
     @commands.guild_only()
@@ -204,8 +235,9 @@ class ExtraInfo(commands.Cog):
             return
         query = query.casefold()
         members = [m for m in ctx.guild.members if query in m.name.casefold() or query in m.display_name.casefold()][:10]
-        lines = '\n'.join(f'{discord.utils.escape_markdown(m.display_name)} (`{m.id}`)' for m in members)
-        await display(ctx, 'Members', lines or 'No members found.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(m.display_name)}** · `{m.id}`' for i, m in enumerate(members, 1)]
+        await ctx.send(view=ResultsView(ctx, 'Member search', f'{len(members)} matches (up to 10)', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='memberpos', extras={'usage': 'memberpos [user]'})
     @commands.guild_only()
@@ -216,23 +248,26 @@ class ExtraInfo(commands.Cog):
         member = member or ctx.author
         ordered = sorted((m for m in ctx.guild.members if m.joined_at), key=lambda m: (m.joined_at, m.id))
         position = next((i for i, item in enumerate(ordered, 1) if item.id == member.id), None)
-        await display(ctx, 'Join Position', f'**{discord.utils.escape_markdown(member.display_name)}**: {position or "Unknown"}')
+        await display(ctx, 'Join position', f'**{discord.utils.escape_markdown(member.display_name)}** · `{member.id}`\n'
+                      f'**Position** `{position if position is not None else "Unknown"}`\n'
+                      f'-# Based on {len(ordered):,} members with a known join date.')
 
     @commands.command(name='channellist')
     @commands.guild_only()
     async def channellist(self, ctx):
         """List channels visible to you, grouped by category."""
-        rows = []
+        rows, count = [], 0
         categories = [None, *sorted(ctx.guild.categories, key=lambda c: c.position)]
         for category in categories:
             channels = sorted((ch for ch in ctx.guild.channels if not isinstance(ch, discord.CategoryChannel) and
                                ch.category_id == (category.id if category else None) and ch.permissions_for(ctx.author).view_channel),
                               key=lambda ch: ch.position)
             if channels:
+                count += len(channels)
                 heading = category.name if category and category.permissions_for(ctx.author).view_channel else 'No Category'
                 rows.append(f'**{discord.utils.escape_markdown(heading)}**')
                 rows.extend(f'• {discord.utils.escape_markdown(ch.name)}' for ch in channels)
-        await display(ctx, 'Channels', '\n'.join(rows) or 'No visible channels.')
+        await display(ctx, 'Channels', f'{count} visible channels\n' + ('\n'.join(rows) or 'No visible channels.'))
 
     @commands.command(name='voicelist')
     @commands.guild_only()
@@ -242,14 +277,17 @@ class ExtraInfo(commands.Cog):
         for channel in ctx.guild.voice_channels:
             if channel.members and channel.permissions_for(ctx.author).view_channel:
                 names = ', '.join(discord.utils.escape_markdown(m.display_name) for m in channel.members)
-                rows.append(f'**{discord.utils.escape_markdown(channel.name)}** — {names}')
-        await display(ctx, 'Voice Channels', '\n'.join(rows) or 'No occupied voice channels.')
+                rows.append(f'**{discord.utils.escape_markdown(channel.name)}** · {len(channel.members)} connected\n{names}')
+        await display(ctx, 'Voice channels', f'{len(rows)} occupied visible channels\n' + ('\n'.join(rows) or 'No occupied voice channels.'))
 
     @commands.command(name='serverfeatures')
     @commands.guild_only()
     async def serverfeatures(self, ctx):
         """List features enabled for this server."""
-        await display(ctx, 'Server Features', ', '.join(ctx.guild.features) or 'None.')
+        lines = [f'`{i:02}` {discord.utils.escape_markdown(feature.replace("_", " ").title())}'
+                 for i, feature in enumerate(sorted(ctx.guild.features), 1)]
+        await ctx.send(view=ResultsView(ctx, 'Server features', f'{len(lines)} enabled', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='channelpermissions', extras={'usage': 'channelpermissions [channel] [user]'})
     @commands.guild_only()
@@ -259,7 +297,9 @@ class ExtraInfo(commands.Cog):
         if not channel.permissions_for(ctx.author).view_channel:
             return await ctx.send(view=error('You cannot view that channel.'))
         permissions = [name.replace('_', ' ').title() for name, enabled in channel.permissions_for(member) if enabled]
-        await display(ctx, 'Channel Permissions', ', '.join(permissions) or 'None.')
+        await display(ctx, 'Channel permissions', f'**Channel** #{discord.utils.escape_markdown(channel.name)}\n'
+                      f'**Member** {discord.utils.escape_markdown(member.display_name)} · {len(permissions)} permissions\n'
+                      + (', '.join(f'`{permission}`' for permission in permissions) or 'None.'))
 
     @commands.command(name='userperms', aliases=['permissions2'], extras={'usage': 'userperms [user]'})
     @commands.guild_only()
@@ -267,7 +307,8 @@ class ExtraInfo(commands.Cog):
         """Show a member's server permissions."""
         member = member or ctx.author
         permissions = [name.replace('_', ' ').title() for name, enabled in member.guild_permissions if enabled]
-        await display(ctx, 'Server Permissions', ', '.join(permissions) or 'None.')
+        await display(ctx, 'Server permissions', f'**Member** {discord.utils.escape_markdown(member.display_name)} · '
+                      f'{len(permissions)} permissions\n' + (', '.join(f'`{permission}`' for permission in permissions) or 'None.'))
 
     @commands.command(name='botperms')
     @commands.guild_only()
@@ -283,8 +324,10 @@ class ExtraInfo(commands.Cog):
             return await ctx.send(view=error('This server has no icon.'))
         url = str(ctx.guild.icon.with_size(1024).url)
         view = ui.LayoutView(timeout=None)
-        view.add_item(ui.Container(ui.TextDisplay('### Server Icon'), ui.MediaGallery(discord.MediaGalleryItem(media=url))))
-        await ctx.send(view=view)
+        view.add_item(ui.Container(ui.TextDisplay(f'### Server icon\n{discord.utils.escape_markdown(ctx.guild.name)}'),
+                                   ui.MediaGallery(discord.MediaGalleryItem(media=url)), ui.Separator(),
+                                   ui.ActionRow(ui.Button(label='Download', url=url, style=discord.ButtonStyle.link))))
+        await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='boostinfo', aliases=['boosters'])
     @commands.guild_only()
@@ -293,8 +336,10 @@ class ExtraInfo(commands.Cog):
         if not await self.ensure_members(ctx):
             return
         members = [member for member in ctx.guild.members if member.premium_since]
-        text = '\n'.join(f'{discord.utils.escape_markdown(m.display_name)} — <t:{int(m.premium_since.timestamp())}:R>' for m in members)
-        await display(ctx, f'Boosters ({len(members)})', text or 'No boosters.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(m.display_name)}** · `{m.id}`\n'
+                 f'Boosting <t:{int(m.premium_since.timestamp())}:R>' for i, m in enumerate(members, 1)]
+        await ctx.send(view=ResultsView(ctx, 'Server boosters', f'{len(members)} boosters', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='roleall', aliases=['roles'])
     @commands.guild_only()
@@ -303,8 +348,10 @@ class ExtraInfo(commands.Cog):
         if not await self.ensure_members(ctx):
             return
         roles = sorted(ctx.guild.roles, key=lambda role: role.position, reverse=True)
-        lines = [f'{discord.utils.escape_markdown(role.name)} — {len(role.members)}' for role in roles[:20]]
-        await display(ctx, f'Roles ({len(roles)})', '\n'.join(lines) or 'No roles.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(role.name)}** · `{role.id}` · {len(role.members)} members'
+                 for i, role in enumerate(roles, 1)]
+        await ctx.send(view=ResultsView(ctx, 'Server roles', f'{len(roles)} roles', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='inrole', extras={'usage': 'inrole <role>'})
     @commands.guild_only()
@@ -312,16 +359,21 @@ class ExtraInfo(commands.Cog):
         """List members of a role."""
         if not await self.ensure_members(ctx):
             return
-        names = ', '.join(discord.utils.escape_markdown(m.display_name) for m in role.members[:30])
-        await display(ctx, f'{discord.utils.escape_markdown(role.name)} ({len(role.members)})', names or 'No members.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(m.display_name)}** · `{m.id}`'
+                 for i, m in enumerate(role.members, 1)]
+        await ctx.send(view=ResultsView(ctx, discord.utils.escape_markdown(role.name), f'{len(lines)} members', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     async def joined_list(self, ctx, count, newest):
         if not await self.ensure_members(ctx):
             return
         count = min(max(count, 1), 20)
         members = sorted((m for m in ctx.guild.members if m.joined_at), key=lambda m: m.joined_at, reverse=newest)[:count]
-        lines = [f'**{discord.utils.escape_markdown(m.display_name)}** — <t:{int(m.joined_at.timestamp())}:R>' for m in members]
-        await display(ctx, 'Newest Members' if newest else 'Oldest Members', '\n'.join(lines) or 'No members found.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(m.display_name)}** · '
+                 f'<t:{int(m.joined_at.timestamp())}:D> · <t:{int(m.joined_at.timestamp())}:R>'
+                 for i, m in enumerate(members, 1)]
+        await display(ctx, 'Newest members' if newest else 'Oldest members',
+                      f'{len(members)} members\n' + ('\n'.join(lines) or 'No members found.'))
 
     @commands.command(name='newmembers', extras={'usage': 'newmembers [count]'})
     @commands.guild_only()
@@ -342,8 +394,10 @@ class ExtraInfo(commands.Cog):
         if not await self.ensure_members(ctx):
             return
         members = [m for m in ctx.guild.members if not m.bot and m.guild_permissions.moderate_members]
-        lines = [f'{discord.utils.escape_markdown(m.display_name)} — {discord.utils.escape_markdown(m.top_role.name)}' for m in members]
-        await display(ctx, f'Staff ({len(members)})', '\n'.join(lines) or 'No staff found.')
+        lines = [f'`{i:02}` **{discord.utils.escape_markdown(m.display_name)}** · `{m.id}`\n'
+                 f'-# {discord.utils.escape_markdown(m.top_role.name)}' for i, m in enumerate(members, 1)]
+        await ctx.send(view=ResultsView(ctx, 'Server staff', f'{len(members)} members', lines),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='bans', aliases=['banlist'], extras={'perm': 'Ban Members'})
     @commands.guild_only()
@@ -355,8 +409,13 @@ class ExtraInfo(commands.Cog):
             entries = [entry async for entry in ctx.guild.bans(limit=20)]
         except discord.HTTPException:
             return await ctx.send(view=error('I could not load the ban list.'))
-        lines = [f'{discord.utils.escape_markdown(e.user.name)} — {discord.utils.escape_markdown(e.reason or "No reason")}' for e in entries]
-        await display(ctx, 'Banned Users', '\n'.join(lines) or 'No banned users.')
+        lines = [f'`{index:02}` **{discord.utils.escape_mentions(discord.utils.escape_markdown(e.user.name))}** · `{e.user.id}` · '
+                 f'{discord.utils.escape_mentions(discord.utils.escape_markdown(e.reason or "No reason"))[:200]}'
+                 for index, e in enumerate(entries, 1)]
+        count = f'{len(entries)} bans' if len(entries) < 20 else 'Showing up to 20 bans'
+        title = f'Bans in {discord.utils.escape_mentions(discord.utils.escape_markdown(ctx.guild.name))}'
+        await ctx.send(view=ResultsView(ctx, title, count, lines, per_page=10, permission='ban_members'),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='guild')
     @commands.guild_only()
@@ -366,8 +425,10 @@ class ExtraInfo(commands.Cog):
         vanity = f'discord.gg/{guild.vanity_url_code}' if guild.vanity_url_code else 'None'
         features = ', '.join(guild.features[:5]) or 'None'
         await display(ctx, discord.utils.escape_markdown(guild.name),
-                      f'Vanity: {vanity}\nFeatures: {features}\nNSFW level: {guild.nsfw_level}\nLocale: {guild.preferred_locale}\n'
-                      f'Partnered: {"PARTNERED" in guild.features} · Verified: {"VERIFIED" in guild.features}')
+                      f'**Server ID** `{guild.id}`\n**Vanity** {vanity}\n**Features** {features}\n'
+                      f'**NSFW level** {guild.nsfw_level}\n**Locale** {guild.preferred_locale}\n'
+                      f'**Partnered** {"Yes" if "PARTNERED" in guild.features else "No"} · '
+                      f'**Verified** {"Yes" if "VERIFIED" in guild.features else "No"}')
 
     @commands.command(name='guildstats')
     @commands.guild_only()
@@ -378,9 +439,10 @@ class ExtraInfo(commands.Cog):
         bots = sum(m.bot for m in ctx.guild.members)
         total = ctx.guild.member_count or len(ctx.guild.members)
         online = sum(m.status != discord.Status.offline for m in ctx.guild.members) if self.bot.intents.presences else None
-        await display(ctx, 'Server Stats', f'Humans: **{total-bots}** · Bots: **{bots}**\n'
-                      f'Online: **{online if online is not None else "Unavailable"}**\n'
-                      f'Text channels: **{len(ctx.guild.text_channels)}** · Voice channels: **{len(ctx.guild.voice_channels)}**')
+        await display(ctx, 'Server statistics', f'👥 **Members** `{total:,}`\n'
+                      f'**Humans** `{total-bots:,}` · **Bots** `{bots:,}`\n'
+                      f'**Online** `{online if online is not None else "Unavailable"}`\n'
+                      f'**Text channels** `{len(ctx.guild.text_channels)}` · **Voice channels** `{len(ctx.guild.voice_channels)}`')
 
 
 async def setup(bot):

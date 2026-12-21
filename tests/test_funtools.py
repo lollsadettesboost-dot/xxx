@@ -60,7 +60,9 @@ class GeneratorCommandTests(unittest.IsolatedAsyncioTestCase):
         cog = FunTools(bot)
         ctx = SimpleNamespace(send=AsyncMock())
         await bot.get_command('randomword').callback(ctx)
-        self.assertTrue(ctx.send.await_args.kwargs['view'].to_components())
+        card = ctx.send.await_args.kwargs['view'].to_components()[0]
+        self.assertIsNone(card['accent_color'])
+        self.assertIn('Choose a word', str(card))
         self.assertIn('randomword', CATEGORIES['Misc'][2]['Generators'])
         self.assertIsNotNone(bot.get_command('zodiac'))
         self.assertIsNotNone(bot.get_command('luckynumber'))
@@ -77,6 +79,15 @@ class GeneratorCommandTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DiceAndPollTests(unittest.IsolatedAsyncioTestCase):
+    async def test_roll_and_number_show_actual_range_and_result(self):
+        ctx = SimpleNamespace(send=AsyncMock())
+        with patch('cogs.funtools.random.randint', return_value=3):
+            await FunTools.roll.callback(None, ctx, 6)
+            self.assertIn('`3`', str(ctx.send.await_args.kwargs['view'].to_components()))
+            self.assertIn('`d6`', str(ctx.send.await_args.kwargs['view'].to_components()))
+            await FunTools.number.callback(None, ctx, 1, 5)
+            self.assertIn('`1`–`5`', str(ctx.send.await_args.kwargs['view'].to_components()))
+
     async def test_dice_limits_and_result(self):
         ctx = SimpleNamespace(send=AsyncMock())
         await FunTools.dice.callback(None, ctx, '2d1')

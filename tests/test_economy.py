@@ -51,6 +51,18 @@ class EconomyTests(unittest.IsolatedAsyncioTestCase):
         async with self.cog.transaction():
             self.assertEqual(await self.cog.account(1), (200, 300))
 
+    async def test_balance_and_bank_cards_report_committed_amounts(self):
+        await self.cog.reward(self.ctx, 'daily', 86400, 500)
+        await self.cog.move_bank(self.ctx, '200', True)
+        moved = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('`300`', moved)
+        self.assertIn('`200`', moved)
+        await Economy.balance.callback(self.cog, self.ctx)
+        text = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('`500`', text)
+        self.assertIn('`300`', text)
+        self.assertIn('`200`', text)
+
     async def test_loans_businesses_and_admin_permissions(self):
         await Economy.loan.callback(self.cog, self.ctx, '500')
         await Economy.business_buy.callback(self.cog, self.ctx, 'lemonstand')

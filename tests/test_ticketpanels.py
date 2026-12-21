@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 import discord
 from discord.ext import commands
+from discord.ext.commands.view import StringView
 from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel
 from cogs.tickets import Tickets, is_support
 from cogs.ownerextras import OwnerExtras
@@ -161,6 +162,112 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         await TicketPanels.send_panel.callback(self.cog, ctx, -panel_id, converted)
         channel.send.assert_awaited_once()
         self.assertIn(f'tp:open:{panel_id}:0', str(channel.send.await_args.kwargs['view'].to_components()))
+
+    async def test_ticket_panel_send_parses_announcement_mention_and_renders_imported_panel(self):
+        panel_id = -4200000000000000000
+        data = await self.add_imported_panel(panel_id)
+        channel_id = 1544463419640385556
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id, channel.type, channel.mention = channel_id, discord.ChannelType.news, f'<#{channel_id}>'
+        channel.permissions_for.return_value = SimpleNamespace(view_channel=True, send_messages=True, embed_links=True)
+        channel.send = AsyncMock()
+        self.channels[channel_id] = channel
+        self.bot.get_command = lambda name: TicketPanels.send_panel if name == 'ticketpanel send' else None
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, bot=self.bot,
+                              message=SimpleNamespace(attachments=[]), view=StringView(f'{-panel_id} <#{channel_id}>'), send=AsyncMock())
+        async def invoke(command, *args):
+            await command.callback(self.cog, ctx, *args)
+        ctx.invoke = invoke
+        await Tickets.t_panel_send._parse_arguments(ctx)
+        await Tickets.t_panel_send.callback(self.tickets, *ctx.args)
+        sent = channel.send.await_args.kwargs
+        self.assertNotIn('embed', sent)
+        card = sent['view'].to_components()[0]
+        self.assertIsNone(card['accent_color'])
+        self.assertIn(data['name'], card['components'][0]['content'])
+        self.assertIn(data['description'], card['components'][0]['content'])
+        self.assertEqual(card['components'][1]['components'][0]['custom_id'], f'tp:open:{panel_id}:0')
+
+    async def test_panel_controls_are_inside_the_neutral_container(self):
+        for mode in ('buttons', 'dropdown'):
+            data = initial_panel()
+            data.update(mode=mode, categories=[{'name': 'Help', 'emoji': ''}])
+            components = self.cog.panel_view(1, data).to_components()
+            self.assertEqual([part['type'] for part in components], [17])
+            self.assertIsNone(components[0]['accent_color'])
+            self.assertEqual([part['type'] for part in components[0]['components']], [10, 1])
+            self.assertEqual(components[0]['components'][1]['components'][0]['type'], 2 if mode == 'buttons' else 3)
+
+    async def test_imported_panel_does_not_need_embed_permission(self):
+        panel_id = -4200000000000000000
+        await self.add_imported_panel(panel_id)
+        self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, send_messages=True, embed_links=False)
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        await TicketPanels.send_panel.callback(self.cog, ctx, -panel_id)
+        sent = self.channel.send.await_args.kwargs
+        self.assertNotIn('embed', sent)
+        card = sent['view'].to_components()[0]
+        self.assertIsNone(card['accent_color'])
+        self.assertEqual([part['type'] for part in card['components']], [10, 1])
+
+    async def test_panel_display_dropdown_and_custom_open_limit(self):
+        data = initial_panel()
+        data.update(mode='dropdown', placeholder='Select support', categories=[{'name': 'Help', 'emoji': ''}], max_open=2,
+                    name_format='username', claims=False, auto_pin=True, welcome_message='Welcome {user} to {category}')
+        await db.execute('UPDATE ticket_panels SET data=? WHERE id=?', json.dumps(data), 1)
+        self.assertIn('Select support', str(self.cog.panel_view(1, data).to_components()))
+        self.owner.name = 'Example User'
+        sent = SimpleNamespace(pin=AsyncMock())
+        self.channel.send.return_value = sent
+        self.channels[201] = SimpleNamespace(id=201)
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (?,?,?,?)', 201, 1, 2, 5)
+        interaction = SimpleNamespace(guild=self.guild, user=self.owner, followup=SimpleNamespace(send=AsyncMock()))
+        await self.cog.open_ticket(interaction, 1, 0)
+        self.assertEqual(self.guild.create_text_channel.await_args.args[0], 'ticket-example-user')
+        sent.pin.assert_awaited_once()
+        self.assertNotIn('tkt:claim', str(self.channel.send.await_args.kwargs['view'].to_components()))
+        self.assertIn('Welcome <@2> to Help', str(self.channel.send.await_args.kwargs['view'].to_components()))
+        await self.cog.open_ticket(interaction, 1, 0)
+        self.assertEqual(self.guild.create_text_channel.await_count, 1)
+        self.assertIn('limit reached', interaction.followup.send.await_args.args[0])
+        self.assertFalse(await self.cog.claims_enabled(200))
+
+    async def test_delayed_delete_is_archived_and_survives_a_retry(self):
+        await self.add_open_ticket()
+        data = initial_panel()
+        data.update(delete_delay=300, claims=False)
+        await db.execute('UPDATE ticket_panels SET data=?,deleted=1 WHERE id=?', json.dumps(data), 1)
+        self.assertFalse(await self.cog.claims_enabled(200))
+        with patch.object(self.cog, 'transcript', AsyncMock()) as archive, patch('cogs.ticketpanels.time.time', return_value=1000):
+            self.assertEqual(await self.cog.delete_ticket(self.channel, self.owner), 300)
+        archive.assert_awaited_once()
+        self.channel.delete.assert_not_awaited()
+        self.assertEqual(await db.fetchone('SELECT due FROM ticket_pending_deletions WHERE channel_id=?', 200), (1300,))
+        self.assertEqual((await self.cog.ticket(200))[10], 1)
+        with self.assertRaisesRegex(ValueError, 'pending deletion'):
+            await self.cog.reopen(self.channel)
+        await self.cog.process_pending_deletions(1299)
+        self.channel.delete.assert_not_awaited()
+        await self.cog.process_pending_deletions(1300)
+        self.channel.delete.assert_awaited_once()
+        self.assertIsNone(await self.cog.ticket(200))
+        self.assertIsNone(await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=?', 200))
+
+    async def test_ticket_log_and_history_are_limited_to_support(self):
+        await self.add_open_ticket(transcript_id=201)
+        log = SimpleNamespace(id=201, send=AsyncMock())
+        self.channels[201] = log
+        row = await self.cog.ticket(200)
+        await self.cog.log_event(self.channel, row, 'Opened', self.owner)
+        self.assertIn('History', str(log.send.await_args.kwargs['view'].to_components()))
+        history = SimpleNamespace(type=discord.InteractionType.component, guild=self.guild,
+                                  data={'custom_id': 'tp:history:200'}, user=self.owner,
+                                  response=SimpleNamespace(send_message=AsyncMock()))
+        await self.cog.on_interaction(history)
+        self.assertEqual(history.response.send_message.await_args.args[0], 'Ticket history is unavailable.')
+        self.owner.guild_permissions.manage_guild = True
+        await self.cog.on_interaction(history)
+        self.assertIn('Opened', str(history.response.send_message.await_args.kwargs['view'].to_components()))
 
     async def test_ticket_reopen_requires_staff_and_uses_advanced_restore(self):
         await self.add_open_ticket()

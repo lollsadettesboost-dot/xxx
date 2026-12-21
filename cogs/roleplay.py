@@ -1,8 +1,9 @@
 import aiohttp
 import discord
-from discord import ui
 from discord.ext import commands
-from utils.ui import error, ACCENT
+from types import SimpleNamespace
+from utils.ui import error
+from utils.roleplay_response import prepare_counts, response_view
 
 API = "https://api.otakugifs.xyz/gif?reaction={}"
 # action: (target ke saath, akele) — {a} = author, {t} = target
@@ -48,6 +49,7 @@ class Roleplay(commands.Cog):
             self._make(name)
 
     async def cog_load(self):
+        await prepare_counts()
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
 
     async def cog_unload(self):
@@ -69,11 +71,44 @@ class Roleplay(commands.Cog):
             url = None
         if not url:
             return await ctx.send(view=error("Couldn't fetch a GIF right now, try again."))
-        a = f"**{ctx.author.display_name}**"
-        text = (ACTIONS[name][0].format(a=a, t=f"**{target.display_name}**") if target and target != ctx.author else ACTIONS[name][1].format(a=a))
-        v = ui.LayoutView(timeout=None)
-        v.add_item(ui.Container(ui.TextDisplay(text + "!"), ui.MediaGallery(discord.MediaGalleryItem(media=url)), accent_colour=ACCENT))
-        await ctx.send(view=v)
+        a = f"**{discord.utils.escape_markdown(ctx.author.display_name)}**"
+        text = (ACTIONS[name][0].format(a=a, t=f"**{discord.utils.escape_markdown(target.display_name)}**") if target and target != ctx.author else ACTIONS[name][1].format(a=a))
+        v = await response_view(ctx, name, target, text + "!", url)
+        await ctx.send(view=v, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction):
+        if interaction.type != discord.InteractionType.component or not interaction.guild:
+            return
+        custom_id = (interaction.data or {}).get('custom_id', '')
+        if not custom_id.startswith('rpback:'):
+            return
+        try:
+            _, guild_id, name, actor_id, target_id = custom_id.split(':')
+            guild_id, actor_id, target_id = int(guild_id), int(actor_id), int(target_id)
+            from utils.roleplay_actions import GIF_ACTIONS, TEXT_ACTIONS
+            if (guild_id != interaction.guild.id or not 0 < actor_id <= 2**63 - 1 or not 0 < target_id <= 2**63 - 1 or
+                    name not in {*ACTIONS, *GIF_ACTIONS, *TEXT_ACTIONS, 'sex', 'fuck'}):
+                raise ValueError
+        except (TypeError, ValueError):
+            return await interaction.response.send_message('This interaction is unavailable.', ephemeral=True)
+        if interaction.user.id != target_id:
+            return await interaction.response.send_message('Only the person receiving this action can respond.', ephemeral=True)
+        await interaction.response.defer()
+        member = interaction.guild.get_member(actor_id)
+        if not member:
+            try:
+                member = await interaction.guild.fetch_member(actor_id)
+            except (discord.HTTPException, AttributeError):
+                return await interaction.followup.send('The original member is no longer available.', ephemeral=True)
+        ctx = SimpleNamespace(author=interaction.user, guild=interaction.guild, channel=interaction.channel,
+                              send=interaction.followup.send)
+        if name in ACTIONS:
+            await self.act(ctx, name, member)
+        elif source := self.bot.get_cog('SourceRoleplay'):
+            await source.action(ctx, name, member)
+        else:
+            await interaction.followup.send('This interaction is unavailable.', ephemeral=True)
 
 
 async def setup(bot):

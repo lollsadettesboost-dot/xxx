@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db, timeparse
 from utils import emojis as E
-from utils.ui import success, error, box, info_view, warning_moderator
+from utils.ui import ACCENT, success, error, box, warning_moderator
 
 MAX_TIMEOUT = 28 * 86400
 SNIPE_LIMIT = 10
@@ -83,7 +83,9 @@ def mod_done(text: str, reason: str | None = None, dm: bool | None = None) -> ui
         lines.append(f"{E.ARROW} **Reason:** {reason}")
     if dm is not None:
         lines.append("-# Notified member via DM." if dm else "-# Could not notify member via DM.")
-    return box(ui.TextDisplay("\n".join(lines)))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(ui.TextDisplay("\n".join(lines)), accent_colour=0x93DA6F))
+    return view
 
 
 async def dm(user: discord.abc.User, text: str) -> bool:
@@ -118,6 +120,45 @@ def can_act(ctx, target: discord.Member) -> str | None:
     if target.top_role >= ctx.guild.me.top_role:
         return "My role must be higher than that member's top role."
     return None
+
+
+class RoleInfoView(ui.LayoutView):
+    def __init__(self, ctx, role, *, expanded=False):
+        super().__init__(timeout=600)
+        self.ctx, self.role, self.expanded = ctx, role, expanded
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(role.name))
+        stamp = discord.utils.format_dt(role.created_at, 'D')
+        relative = discord.utils.format_dt(role.created_at, 'R')
+        bots = 'members' if role.guild.chunked else 'cached members'
+        heading = (f'## {name}\n-# Created {stamp}, {relative}\n'
+                   f'**{len(role.members):,}** {bots} · Position `{role.position}`')
+        header = ui.TextDisplay(heading)
+        if isinstance(role.display_icon, discord.Asset):
+            header = ui.Section(header, accessory=ui.Thumbnail(media=str(role.display_icon.url)))
+        permissions = [name.replace('_', ' ').title() for name, enabled in role.permissions if enabled]
+        summary = f'{len(permissions)} permissions enabled'
+        details = ', '.join(permissions) or 'None'
+        toggle = ui.Button(emoji=E.UI_COLLAPSE if expanded else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
+
+        async def change(interaction):
+            await interaction.response.edit_message(view=RoleInfoView(ctx, role, expanded=not self.expanded),
+                                                    allowed_mentions=discord.AllowedMentions.none())
+
+        toggle.callback = change
+        text = f'**Permissions**\n-# {summary}' + (f'\n{details}' if expanded else '')
+        settings = (f'**Colour** `{role.colour}` · **Position** `{role.position}`\n'
+                    f'**Mentionable** {"Yes" if role.mentionable else "No"} · '
+                    f'**Displayed separately** {"Yes" if role.hoist else "No"}')
+        self.add_item(ui.Container(header, ui.Separator(), ui.TextDisplay(settings), ui.Separator(),
+                                   ui.Section(ui.TextDisplay(text), accessory=toggle), ui.Separator(),
+                                   ui.TextDisplay(f'-# ID `{role.id}`'),
+                                   accent_colour=role.colour if role.colour.value else ACCENT))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.ctx.author.id or interaction.guild_id != self.ctx.guild.id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
 
 
 class Moderation(commands.Cog):
@@ -710,17 +751,7 @@ class Moderation(commands.Cog):
     @commands.command(name="roleinfo", aliases=["ri"], extras={"perm": "None", "usage": "roleinfo <@role>"})
     async def roleinfo(self, ctx, *, role: discord.Role):
         """View information about a role."""
-        e = discord.Embed(color=role.colour if role.colour.value else 0xFFFFFF, title=role.name)
-        e.add_field(name="ID", value=f"`{role.id}`")
-        e.add_field(name="Color", value=str(role.colour))
-        e.add_field(name="Members", value=str(len(role.members)))
-        e.add_field(name="Position", value=str(role.position))
-        e.add_field(name="Mentionable", value="Yes" if role.mentionable else "No")
-        e.add_field(name="Hoisted", value="Yes" if role.hoist else "No")
-        e.add_field(name="Created", value=discord.utils.format_dt(role.created_at, "R"))
-        if role.display_icon and isinstance(role.display_icon, discord.Asset):
-            e.set_thumbnail(url=role.display_icon.url)
-        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(view=RoleInfoView(ctx, role), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="roleicon", extras={"perm": "Manage Roles", "usage": "roleicon <@role> <emoji|attachment>"})
     @commands.has_permissions(manage_roles=True)

@@ -39,10 +39,30 @@ class ExtraInfoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('public', text)
         self.assertNotIn('private', text)
 
+    async def test_channel_permissions_refuse_hidden_channels(self):
+        import discord
+        self.ctx.author.display_name = 'Alice'
+        channel = SimpleNamespace(name='private', permissions_for=lambda _: discord.Permissions.none())
+        await ExtraInfo.channelpermissions.callback(self.cog, self.ctx, channel, self.ctx.author)
+        self.assertIn('cannot view', str(self.ctx.send.await_args.kwargs['view'].to_components()))
+        channel.permissions_for = lambda _: discord.Permissions(view_channel=True, send_messages=True)
+        await ExtraInfo.channelpermissions.callback(self.cog, self.ctx, channel, self.ctx.author)
+        text = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('private', text)
+        self.assertIn('Send Messages', text)
+
+    async def test_server_features_show_actual_values(self):
+        self.ctx.guild.features = ['COMMUNITY', 'NEWS']
+        await ExtraInfo.serverfeatures.callback(self.cog, self.ctx)
+        text = str(self.ctx.send.await_args.kwargs['view'].to_components())
+        self.assertIn('2 enabled', text)
+        self.assertIn('Community', text)
+        self.assertIn('News', text)
+
     async def test_member_search_and_admin_listing(self):
         permissions = SimpleNamespace(administrator=True, kick_members=True, ban_members=True)
         member = SimpleNamespace(id=5, name='Ada', display_name='Ada', bot=False, guild_permissions=permissions)
-        self.ctx.guild = SimpleNamespace(chunked=True, members=[member])
+        self.ctx.guild = SimpleNamespace(id=789, chunked=True, members=[member])
         await ExtraInfo.find.callback(self.cog, self.ctx, query='ad')
         self.assertIn('Ada', str(self.ctx.send.await_args.kwargs['view'].to_components()))
         await ExtraInfo.admins.callback(self.cog, self.ctx)

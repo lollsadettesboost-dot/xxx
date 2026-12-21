@@ -5,9 +5,10 @@ import random
 from discord import ui
 from discord.ext import commands
 
-from utils.ui import ACCENT, box
+from utils.ui import box, neutral_box
 
 from utils.roleplay_actions import GIF_ACTIONS, TEXT_ACTIONS
+from utils.roleplay_response import prepare_counts, response_view
 
 
 class SourceRoleplay(commands.Cog):
@@ -20,6 +21,7 @@ class SourceRoleplay(commands.Cog):
                 self.register(name)
 
     async def cog_load(self):
+        await prepare_counts()
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5))
 
     async def cog_unload(self):
@@ -46,19 +48,20 @@ class SourceRoleplay(commands.Cog):
                 return await ctx.send(view=box(ui.TextDisplay('This command is available in age-restricted channels.')))
             verb = 'fucks' if name == 'fuck' else 'sexes'
             text = f'**{author}** {verb}' + (f' **{other}**' if other else '')
-            return await self.send_gif(ctx, text, 'fuck')
+            return await self.send_gif(ctx, text, 'fuck', name, target)
         if name in TEXT_ACTIONS:
             verb, emoji = TEXT_ACTIONS[name]
             if name in ('nutkick', 'spank'):
                 text = f'**{author}** {verb} **{other}** {emoji}' if other else f'**{author}** {verb} the air {emoji}'
             else:
                 text = f'**{author}** {verb} {emoji}'
-            return await ctx.send(view=box(ui.TextDisplay(text)), allowed_mentions=discord.AllowedMentions.none())
+            card_target = target if name in ('nutkick', 'spank') else None
+            return await ctx.send(view=await response_view(ctx, name, card_target, text), allowed_mentions=discord.AllowedMentions.none())
         verb = GIF_ACTIONS[name]
         text = f'**{author}** {verb}' + (f' **{other}**' if other else '')
-        await self.send_gif(ctx, text, name)
+        await self.send_gif(ctx, text, name, name, target)
 
-    async def send_gif(self, ctx, text, endpoint):
+    async def send_gif(self, ctx, text, endpoint, name, target):
         url = None
         try:
             async with self.session.get(f'https://nekos.best/api/v2/{endpoint}') as response:
@@ -69,18 +72,16 @@ class SourceRoleplay(commands.Cog):
                         url = entries[0].get('url') if isinstance(entries, list) and entries and isinstance(entries[0], dict) else body.get('url')
         except (aiohttp.ClientError, TimeoutError, ValueError):
             pass
-        if isinstance(url, str) and url.startswith('https://'):
-            view = ui.LayoutView(timeout=None)
-            view.add_item(ui.Container(ui.TextDisplay(text), ui.MediaGallery(discord.MediaGalleryItem(media=url)), accent_colour=ACCENT))
-        else:
-            view = box(ui.TextDisplay(text))
+        if not isinstance(url, str) or not url.startswith('https://'):
+            url = None
+        view = await response_view(ctx, name, target, text, url)
         await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='roleplay', aliases=['rp'], extras={'usage': 'roleplay <action>'})
     async def roleplay(self, ctx, *, action: str):
         """Post a roleplay action."""
         author = discord.utils.escape_markdown(ctx.author.display_name)
-        await ctx.send(view=box(ui.TextDisplay(f'*{author} {action[:3300]}*')),
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'*{author} {action[:3300]}*')),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='interact')
@@ -94,7 +95,7 @@ class SourceRoleplay(commands.Cog):
     async def spark(self, ctx):
         """Spark up a conversation."""
         name = discord.utils.escape_markdown(ctx.author.display_name)
-        await ctx.send(view=box(ui.TextDisplay(f'✨ **{name}** sparks up the conversation!')),
+        await ctx.send(view=neutral_box(ui.TextDisplay(f'✨ **{name}** sparks up the conversation!')),
                        allowed_mentions=discord.AllowedMentions.none())
 
 

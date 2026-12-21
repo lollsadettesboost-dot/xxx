@@ -35,12 +35,22 @@ def box(*children) -> ui.LayoutView:
     return view
 
 
+def neutral_box(*children) -> ui.LayoutView:
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(*children))
+    return view
+
+
 def success(text: str) -> ui.LayoutView:
-    return box(ui.TextDisplay(f"{E.TICK} · {text}"))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(ui.TextDisplay(f"{E.TICK} · {text}"), accent_colour=0x93DA6F))
+    return view
 
 
 def error(text: str) -> ui.LayoutView:
-    return box(ui.TextDisplay(f"{E.CROSS} · {text}"))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(ui.TextDisplay(f"{E.CROSS} · {text}"), accent_colour=0xDC5260))
+    return view
 
 
 def info_view(embed: discord.Embed) -> ui.LayoutView:

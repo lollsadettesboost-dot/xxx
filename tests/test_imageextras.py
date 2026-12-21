@@ -6,6 +6,7 @@ from discord.ext import commands
 from PIL import Image
 
 from cogs.imageextras import ImageExtras
+from cogs.images import Images
 from utils.imagefx import EFFECTS, anaglyph, halfinvert
 
 
@@ -30,6 +31,17 @@ class ImageEffectTests(unittest.TestCase):
 
 
 class ImageCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_image_card_keeps_attachment_and_identifies_the_effect(self):
+        from types import SimpleNamespace
+        ctx = SimpleNamespace(command=SimpleNamespace(qualified_name='blur'), send=AsyncMock())
+        await Images(SimpleNamespace()).send_img(ctx, Image.new('RGBA', (3, 3), 'red'))
+        sent = ctx.send.await_args.kwargs
+        self.assertIn('Blur', str(sent['view'].to_components()))
+        self.assertIn('attachment://image.png', str(sent['view'].to_components()))
+        self.assertIsNone(sent['view'].to_components()[0]['accent_color'])
+        self.assertFalse(sent['allowed_mentions'].everyone)
+        sent['file'].close()
+
     async def test_img2gif_sends_a_gif_and_uses_public_url_fetcher(self):
         import io
         from types import SimpleNamespace

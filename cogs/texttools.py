@@ -4,7 +4,7 @@ from discord import ui
 from discord.ext import commands
 
 from utils.texttools import TEXT_COMMANDS
-from utils.ui import box, error
+from utils.ui import error, neutral_box
 
 
 class TextTools(commands.Cog):
@@ -22,7 +22,8 @@ class TextTools(commands.Cog):
                 result = str(transform(text)) or '(nothing left)'
             except (ValueError, ArithmeticError) as exc:
                 return await ctx.send(view=error(str(exc) or 'Unable to calculate that result.'))
-            await ctx.send(view=box(ui.TextDisplay(result[:3500])), allowed_mentions=discord.AllowedMentions.none())
+            await ctx.send(view=neutral_box(ui.TextDisplay(f'### {name.title()}\n-# {description}'), ui.Separator(),
+                                            ui.TextDisplay(result[:3500])), allowed_mentions=discord.AllowedMentions.none())
 
         self.bot.add_command(commands.Command(run, name=name, help=description,
                                               extras={'perm': 'None', 'usage': f'{name} <text>'}))
