@@ -236,7 +236,8 @@ class PanelWizard(ui.LayoutView):
             else:
                 self.panel_id = await db.insert('INSERT INTO ticket_panels (guild_id,data) VALUES (?,?)', self.guild_id, json.dumps(self.data))
             self.stop()
-            await interaction.response.edit_message(view=box(ui.TextDisplay(f'Panel **{self.panel_id}** saved. Use `ticketpanel send {self.panel_id}` to publish it.')))
+            display_id = await self.cog.display_panel_id(self.guild_id, self.panel_id, self.data)
+            await interaction.response.edit_message(view=box(ui.TextDisplay(f'Panel **{display_id}** saved. Use `ticketpanel send {display_id}` to publish it.')))
         finally:
             self.busy = False
 
@@ -315,6 +316,24 @@ class TicketPanels(commands.Cog):
         row = await db.fetchone('SELECT data FROM ticket_panels WHERE id=? AND guild_id=? AND deleted=0', panel_id, guild_id)
         return json.loads(row[0]) if row else None
 
+    async def resolve_panel(self, guild_id, panel_id):
+        """Accept the unsigned display of imported panels without changing their stored IDs."""
+        if not -(2**63) <= panel_id <= 2**63 - 1:
+            return None
+        data = await self.panel(guild_id, panel_id)
+        if data is not None:
+            return panel_id, data
+        if panel_id > 0:
+            data = await self.panel(guild_id, -panel_id)
+            if data is not None and type(data.get('legacy_index')) is int:
+                return -panel_id, data
+        return None
+
+    async def display_panel_id(self, guild_id, panel_id, data):
+        if -(2**63) < panel_id < 0 and type(data.get('legacy_index')) is int and await self.panel(guild_id, -panel_id) is None:
+            return -panel_id
+        return panel_id
+
     async def ticket(self, channel_id):
         return await db.fetchone('SELECT guild_id,owner_id,panel_id,number,category_name,support_roles,transcript_id,opened,last_activity,creator_sent,closed,retry_after,activity_known FROM ticket_panel_tickets WHERE channel_id=?', channel_id)
 
@@ -392,7 +411,12 @@ class TicketPanels(commands.Cog):
 
     async def show_panels(self, ctx):
         rows = await db.fetchall('SELECT id,data FROM ticket_panels WHERE guild_id=? AND deleted=0 ORDER BY id', ctx.guild.id)
-        names = [f'`{panel_id}` **{discord.utils.escape_markdown(json.loads(raw)["name"])}**' for panel_id, raw in rows]
+        ids = {panel_id for panel_id, _ in rows}
+        names = []
+        for panel_id, raw in rows:
+            data = json.loads(raw)
+            display_id = -panel_id if -(2**63) < panel_id < 0 and type(data.get('legacy_index')) is int and -panel_id not in ids else panel_id
+            names.append(f'`{display_id}` **{discord.utils.escape_markdown(data["name"])}**')
         settings = await self.settings(ctx.guild.id)
         text = ('### Ticket Panels\n' + ('\n'.join(names)[:2800] or 'No panels configured.') +
                 f'\n**No response:** {settings[0]} minutes · **Inactivity:** {settings[1]} minutes\n'
@@ -413,18 +437,20 @@ class TicketPanels(commands.Cog):
     @ticketpanel.command(name='manage', aliases=['edit'])
     @commands.has_guild_permissions(administrator=True)
     async def manage(self, ctx, panel_id: int):
-        data = await self.panel(ctx.guild.id, panel_id)
-        if not data:
+        result = await self.resolve_panel(ctx.guild.id, panel_id)
+        if result is None:
             return await ctx.send(view=error('Panel not found.'))
+        panel_id, data = result
         wizard = PanelWizard(self, ctx, data, panel_id)
         wizard.message = await ctx.send(view=wizard)
 
     @ticketpanel.command(name='send')
     @commands.has_guild_permissions(administrator=True)
     async def send_panel(self, ctx, panel_id: int, channel: discord.TextChannel = None):
-        data = await self.panel(ctx.guild.id, panel_id)
-        if not data:
+        result = await self.resolve_panel(ctx.guild.id, panel_id)
+        if result is None:
             return await ctx.send(view=error('Panel not found.'))
+        panel_id, data = result
         problem = await self.validate_panel(ctx.guild, data)
         if problem:
             return await ctx.send(view=error(problem))
@@ -443,8 +469,11 @@ class TicketPanels(commands.Cog):
     @ticketpanel.command(name='delete')
     @commands.has_guild_permissions(administrator=True)
     async def delete_panel(self, ctx, panel_id: int):
-        if not await self.panel(ctx.guild.id, panel_id):
+        result = await self.resolve_panel(ctx.guild.id, panel_id)
+        if result is None:
             return await ctx.send(view=error('Panel not found.'))
+        panel_id, data = result
+        display_id = await self.display_panel_id(ctx.guild.id, panel_id, data)
         started = False
         async def confirm(interaction):
             nonlocal started
@@ -454,7 +483,7 @@ class TicketPanels(commands.Cog):
             async with self.panel_lock(panel_id):
                 await db.execute('UPDATE ticket_panels SET deleted=1 WHERE id=? AND guild_id=?', panel_id, ctx.guild.id)
             await interaction.response.edit_message(embed=None, view=box(ui.TextDisplay('Panel deleted. Existing tickets retain their settings.')))
-        await send_confirm(ctx, f'Delete ticket panel {panel_id}? Existing tickets will remain.', 'Delete Panel', confirm)
+        await send_confirm(ctx, f'Delete ticket panel {display_id}? Existing tickets will remain.', 'Delete Panel', confirm)
 
     async def settings(self, guild_id):
         row = await db.fetchone('SELECT no_response,inactivity FROM ticket_panel_settings WHERE guild_id=?', guild_id)
