@@ -217,7 +217,19 @@ kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, c
 
 ### Capture di messaggi e layout
 
-Il proprietario del bot può usare `,capture start <ID bot>` nel canale in cui vuole raccogliere le risposte. Esegui tu i comandi del bot osservato e usa `,capture mark <comando o azione>` prima di ogni prova. <!-- coderabbit-ai-generated:v1 -->
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c0941ad886bda3c5c2c56437462f4ccc3ff0cc80c5eb51c337e7acb6716b890b -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7f1fcb8683eb8b567373f97c0cc3e7ab48992d0651a7ef09fefeb56a8f54fa56 -->
+
+Il proprietario del bot può usare `,capture start <ID bot>` nel canale di prova. Per un prefisso diverso da quello di Liability, usa `,capture start <ID bot> <prefisso>`. Esegui tu i comandi del bot osservato: i tuoi messaggi con quel prefisso vengono registrati automaticamente. Usa `,capture mark <azione>` per annotare una pressione di pulsante o un altro passaggio. Per salvare lo stato attuale di un messaggio pubblico ancora visibile nel canale, usa `,capture snapshot <ID o link messaggio>` durante una sessione attiva. Lo snapshot non recupera gli stati precedenti.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 --> <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:5ef3573f8986494df1e12c76e078afc29b6deb9d65f6ac3f47c6fef9afb92113 -->
 
@@ -231,9 +243,23 @@ Il proprietario del bot può usare `,capture start <ID bot>` nel canale in cui v
 
 <!-- /coderabbit-ai-generated:v1 -->; `,capture delete [ID]` elimina una raccolta fermata dopo conferma.
 
-La raccolta contiene i messaggi visibili dopo l'avvio, le loro modifiche e cancellazioni, gli embed, i componenti e i media accessibili dal CDN Discord. Il bot non preme pulsanti di altre applicazioni e non può vedere risposte private ad altri utenti. Puoi registrare i cambiamenti pubblici mentre interagisci personalmente. Sono richiesti Message Content Intent e permessi per visualizzare il canale e la cronologia, sia per il proprietario sia per il bot.
+<!-- coderabbit-ai-generated:v1 -->
 
-Le sessioni si fermano a 2.000 eventi o 2 MB di dati JSON; i media sono limitati a 2 MB ciascuno e 4 MB complessivi. Lo ZIP segnala i media non salvati. I dati sono nel database SQLite del bot: su Railway occorre un volume persistente per conservarli dopo un deploy. Il database e lo ZIP possono contenere testo e URL dei messaggi catturati.
+<!-- coderabbit-ai-generated-section:v1:3632052fc3edc8c47077df137d8482e165d7c959249376a84835fc2e4f251183 -->
+
+La raccolta registra i dati grezzi dei messaggi pubblici del bot scelto, compresi componenti non riconosciuti dalla libreria, modifiche, cancellazioni e tue reazioni. Scarica emoji personalizzate, sticker e altri media accessibili dal CDN Discord. Nello ZIP, `events.json` contiene gli eventi, `timeline.json` collega i comandi alle risposte e indica quando il collegamento è soltanto probabile; `emojis.json` elenca nomi, ID e file delle emoji; `missing-media.json` segnala i file non recuperati. Un nuovo export di una sessione precedente prova anche a recuperare le emoji presenti nei vecchi eventi, ma non può ricostruire dati che non erano stati registrati.
+
+Discord non invia a Liability i clic sui pulsanti di altre applicazioni né le loro risposte private: esegui tu le interazioni e usa `capture mark` per annotarle. Il bot registra le tue reazioni ai messaggi catturati. Sono richiesti Message Content Intent e permessi per visualizzare il canale e la cronologia, sia per il proprietario sia per il bot.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:63b37c01849acdb18f45364ba5b2915730217a0f0db1215d8c862d56880e1438 -->
+
+Le sessioni si fermano a 3.000 eventi o 3 MB di dati JSON; i media sono limitati a 4 MB ciascuno e 4 MB complessivi. `capture status` mostra i limiti e `manifest.json` segnala interruzioni o messaggi vuoti. I download interrotti vengono riprovati prima del successivo export. I dati sono nel database SQLite del bot: su Railway occorre un volume persistente per conservarli dopo un deploy. Il database e lo ZIP possono contenere i tuoi comandi, inclusi gli argomenti, testo e URL dei messaggi catturati.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Emojis
 `utils/emojis.py` mein apne custom emoji IDs daalo.

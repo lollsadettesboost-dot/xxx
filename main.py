@@ -111,6 +111,7 @@ class Liability(commands.Bot):
             help_command=None,
             case_insensitive=True,
             strip_after_prefix=True,  # ", help" bhi chalega
+            enable_debug_events=True,  # capture reads raw received message events without losing new component types
             owner_ids=owners or None,
             status=discord.Status.online,
             activity=None,
