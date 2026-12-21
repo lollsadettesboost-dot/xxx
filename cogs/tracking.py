@@ -7,7 +7,7 @@ from discord import ui
 from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db
-from utils.ui import error, success, box, VOTE_URL, WHITE
+from utils.ui import error, success, box, info_view, VOTE_URL, WHITE
 
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 UTC = datetime.timezone.utc
@@ -154,7 +154,7 @@ class Tracking(commands.Cog):
             e.add_field(name="Members", value=f"{i.approximate_member_count:,} ({i.approximate_presence_count:,} online)")
         e.add_field(name="Inviter", value=str(i.inviter) if i.inviter else "Unknown")
         e.add_field(name="Channel", value=getattr(i.channel, "name", "Unknown"))
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     async def _adjust(self, ctx, table, col, user, amount, label):
         await db.execute(f"INSERT INTO {table} (guild_id, user_id, {col}) VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) "

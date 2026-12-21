@@ -1129,10 +1129,11 @@ class Music(commands.Cog):
         option = argument.casefold()
         async with self.stay_lock(guild.id):
             settings = self.st(guild.id)
-            if option == 'status':
-                text = f"24/7 is set to <#{settings['stay_channel']}>." if settings['stay'] and settings['stay_channel'] else '24/7 is off.'
-                return await ctx.send(view=success(text))
-            if option == 'off' or (not argument and settings['stay']):
+            if option in ('', 'status'):
+                text = (f"24/7 is set to <#{settings['stay_channel']}>." if settings['stay'] and settings['stay_channel']
+                        else 'No 24/7 voice channel is set. Use `247 on` or `247 #voice_channel`.')
+                return await ctx.send(view=success(text), allowed_mentions=discord.AllowedMentions.none())
+            if option == 'off':
                 self.cancel_stay_return(guild.id)
                 settings['stay'], settings['stay_channel'] = False, None
                 await self.save_st(guild.id)
@@ -1145,7 +1146,7 @@ class Music(commands.Cog):
                         return await ctx.send(view=error('24/7 is off, but I could not leave the voice channel.'))
                 return await ctx.send(view=success('24/7 mode **disabled**.'))
 
-            if not argument or option == 'on':
+            if option == 'on':
                 channel = ctx.author.voice.channel if ctx.author.voice else None
             else:
                 match = re.fullmatch(r'<#(\d{15,20})>|(\d{15,20})', argument)
@@ -1159,11 +1160,13 @@ class Music(commands.Cog):
                     if len(matches) > 1:
                         return await ctx.send(view=error('More than one voice channel has that name. Use a mention or ID.'))
                     channel = matches[0] if matches else None
-            if not self.can_stay_in(guild, channel):
-                return await ctx.send(view=error('Choose a voice channel I can view and connect to.'))
+            if not channel or channel.type not in (discord.ChannelType.voice, discord.ChannelType.stage_voice):
+                return await ctx.send(view=error('Choose a voice channel with `247 #voice_channel` or join one and use `247 on`.'))
             permissions = channel.permissions_for(ctx.author)
             if not permissions.view_channel or not permissions.connect:
                 return await ctx.send(view=error('You need permission to view and join that voice channel.'))
+            if not self.can_stay_in(guild, channel):
+                return await ctx.send(view=error('I need permission to view and connect to that voice channel.'))
 
             self.cancel_stay_return(guild.id)
             settings['stay'], settings['stay_channel'] = True, channel.id

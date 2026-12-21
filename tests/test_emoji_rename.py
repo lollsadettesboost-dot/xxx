@@ -327,7 +327,7 @@ class EmojiRenameTests(unittest.IsolatedAsyncioTestCase):
         for emoji in live:
             emoji.delete.assert_not_awaited()
 
-    async def test_startup_uploads_all_twenty_packaged_interface_images_once(self):
+    async def test_startup_uploads_all_packaged_interface_images_once(self):
         os.mkdir('emoji_images')
         assets = Path(__file__).resolve().parent.parent / 'emoji_images'
         for slot in E.UI_SLOTS:
@@ -347,8 +347,9 @@ class EmojiRenameTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {'AUTO_SYNC_EMOJIS': 'true'}):
             await self.tools.on_ready()
             await self.tools.on_ready()
-        self.assertEqual(len(E.UI_SLOTS), 20)
-        self.assertEqual(self.bot.create_application_emoji.await_count, 20)
+        self.assertTrue({'ui_help', 'ui_previous', 'ui_next', 'ui_expand', 'ui_collapse',
+                         'ui_return', 'ui_close', 'ui_banner', 'ui_user', 'ui_avatar'} <= set(E.UI_SLOTS))
+        self.assertEqual(self.bot.create_application_emoji.await_count, len(E.UI_SLOTS))
         self.assertEqual(set(self.tools._load()), set(E.UI_SLOTS) | {'tick'})
         self.assertTrue(all(len(emoji.name) <= 32 for emoji in live))
         for emoji in live:

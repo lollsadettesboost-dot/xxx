@@ -1,4 +1,5 @@
 import os
+import asyncio
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -20,7 +21,8 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         await db.conn.execute('CREATE TABLE afk (guild_id INTEGER, user_id INTEGER, reason TEXT, created INTEGER)')
         await db.conn.commit()
         self.mod = SimpleNamespace(snipes={2: 'before'}, editsnipes={2: 'edit'})
-        self.misc = SimpleNamespace(afk={(1, 5): ('away', 0)})
+        self.misc = SimpleNamespace(afk={(1, 5): ('away', 0)}, _afk_versions={(1, 5): object()},
+                                    afk_lock=lambda _: asyncio.Lock())
         self.cog = SourceShortcuts(SimpleNamespace(get_cog=lambda name: {'Moderation': self.mod, 'Misc': self.misc}.get(name)))
         self.ctx = SimpleNamespace(guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=2),
                                    author=SimpleNamespace(roles=[], guild_permissions=discord.Permissions.none()), send=AsyncMock())
@@ -45,6 +47,7 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         await db.execute('INSERT INTO afk VALUES (?, ?, ?, ?)', 1, 5, 'away', 0)
         await SourceShortcuts.removeafk.callback(self.cog, self.ctx, SimpleNamespace(id=5))
         self.assertNotIn((1, 5), self.misc.afk)
+        self.assertNotIn((1, 5), self.misc._afk_versions)
         self.assertIsNone(await db.fetchone('SELECT 1 FROM afk WHERE guild_id=1 AND user_id=5'))
 
     async def test_selfpurge_only_selects_the_authors_messages(self):

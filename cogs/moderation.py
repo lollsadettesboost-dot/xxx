@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 from cogs.help import show_usage
 from utils import db, timeparse
 from utils import emojis as E
-from utils.ui import success, error, box, warning_moderator
+from utils.ui import success, error, box, info_view, warning_moderator
 
 MAX_TIMEOUT = 28 * 86400
 SNIPE_LIMIT = 10
@@ -54,7 +54,7 @@ class SnipeView(ui.LayoutView):
         children.append(ui.TextDisplay(f'-# {action} <t:{timestamp}:R> • {self.index + 1}/{len(history)} {unit}'))
         if len(history) > 1:
             row = ui.ActionRow()
-            for step, emoji in ((-1, '◀️'), (1, '▶️')):
+            for step, emoji in ((-1, E.UI_PREVIOUS), (1, E.UI_NEXT)):
                 control = ui.Button(emoji=emoji, style=discord.ButtonStyle.secondary,
                                     disabled=not 0 <= self.index + step < len(history))
                 async def navigate(interaction, direction=step):
@@ -720,7 +720,7 @@ class Moderation(commands.Cog):
         e.add_field(name="Created", value=discord.utils.format_dt(role.created_at, "R"))
         if role.display_icon and isinstance(role.display_icon, discord.Asset):
             e.set_thumbnail(url=role.display_icon.url)
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="roleicon", extras={"perm": "Manage Roles", "usage": "roleicon <@role> <emoji|attachment>"})
     @commands.has_permissions(manage_roles=True)

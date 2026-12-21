@@ -306,10 +306,65 @@ class Tickets(commands.Cog):
         return True
 
     # ---------------- setup / panel
-    @commands.group(name="ticket", invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
+    @commands.group(name="ticket", aliases=["tickets", "tix"], invoke_without_command=True, extras={"perm": "None"}, case_insensitive=True)
     async def ticket(self, ctx):
         """Full-featured support ticket system."""
         await ctx.invoke(self.bot.get_command("help"), command="ticket")
+
+    @ticket.group(name='panel', invoke_without_command=True, case_insensitive=True,
+                  extras={'perm': 'Administrator'})
+    @commands.has_guild_permissions(administrator=True)
+    async def t_panel(self, ctx):
+        """Manage additional ticket panels."""
+        command = self.bot.get_command('ticketpanel')
+        if not command:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        await ctx.invoke(command)
+
+    @t_panel.command(name='setup', aliases=['create'])
+    @commands.has_guild_permissions(administrator=True)
+    async def t_panel_setup(self, ctx):
+        """Create an additional ticket panel."""
+        command = self.bot.get_command('ticketpanel setup')
+        if not command:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        await ctx.invoke(command)
+
+    @t_panel.command(name='list')
+    @commands.has_guild_permissions(administrator=True)
+    async def t_panel_list(self, ctx):
+        """List additional ticket panels."""
+        command = self.bot.get_command('ticketpanel list')
+        if not command:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        await ctx.invoke(command)
+
+    @t_panel.command(name='manage', aliases=['edit'])
+    @commands.has_guild_permissions(administrator=True)
+    async def t_panel_manage(self, ctx, panel_id: int):
+        """Edit an additional ticket panel."""
+        command = self.bot.get_command('ticketpanel manage')
+        if not command:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        await ctx.invoke(command, panel_id)
+
+    @t_panel.command(name='send')
+    @commands.has_guild_permissions(administrator=True)
+    async def t_panel_send(self, ctx, panel_id: int, channel: discord.TextChannel = None):
+        """Send an additional ticket panel."""
+        command = self.bot.get_command('ticketpanel send')
+        if not command:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        await ctx.invoke(command, panel_id, channel)
+
+    @t_panel.command(name='delete')
+    @commands.has_guild_permissions(administrator=True)
+    async def t_panel_delete(self, ctx, panel_id: int):
+        """Delete an additional ticket panel after confirmation."""
+        command = self.bot.get_command('ticketpanel delete')
+        if not command:
+            return await ctx.send(view=error('Additional ticket panels are unavailable.'))
+        await ctx.invoke(command, panel_id)
 
     @ticket.command(name="setup", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -446,14 +501,14 @@ class Tickets(commands.Cog):
         await ctx.send(view=panel(ui.TextDisplay("### Support Roles\n" + ("\n".join(f"<@&{r[0]}>" for r in rows) or "No support roles set.")), timeout=None))
 
     # ---------------- in-ticket commands
-    async def _in_ticket(self, ctx, advanced_staff_only=False):
+    async def _in_ticket(self, ctx, advanced_staff_only=False, staff_only=False):
         t = await ticket_row(ctx.channel.id)
         if not t:
             await ctx.send(view=error("This command can only be used inside a ticket."))
             return None
         support = await is_support(ctx.author, ctx.channel.id)
         advanced = self.bot.get_cog('TicketPanels')
-        staff_required = advanced_staff_only and advanced and await advanced.is_advanced(ctx.channel.id)
+        staff_required = staff_only or (advanced_staff_only and advanced and await advanced.is_advanced(ctx.channel.id))
         if (ctx.author.id != t["owner"] or staff_required) and not support:
             await ctx.send(view=error("Only support staff can do that."))
             return None
@@ -465,6 +520,88 @@ class Tickets(commands.Cog):
         if not (t := await self._in_ticket(ctx)) or not await is_support(ctx.author, ctx.channel.id):
             return
         await self.claim(ctx.channel, ctx.author, t, lambda **kw: ctx.send(**kw))
+
+    @ticket.command(name="unclaim", extras={"perm": "Support Role"})
+    async def t_unclaim(self, ctx):
+        """Release the claim on an open ticket."""
+        t = await self._in_ticket(ctx, staff_only=True)
+        if not t or not await is_support(ctx.author, ctx.channel.id):
+            return
+        if not t['claimed']:
+            return await ctx.send(view=error('This ticket is not claimed.'))
+        await db.execute('UPDATE tickets SET claimed_by=NULL WHERE channel_id=? AND guild_id=? AND open=1',
+                         ctx.channel.id, ctx.guild.id)
+        await ctx.send(view=success('Ticket claim released.'))
+
+    @ticket.command(name="status", extras={"perm": "Support Role / Ticket Owner"})
+    async def t_status(self, ctx):
+        """Show the status of the current ticket."""
+        t = await self._in_ticket(ctx)
+        if not t:
+            return
+        claim = f'<@{t["claimed"]}>' if t['claimed'] else 'Unclaimed'
+        await ctx.send(view=panel(ui.TextDisplay(f'### Ticket #{t["number"]}\n**Owner:** <@{t["owner"]}>\n**Status:** Open\n**Claimed by:** {claim}'), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @ticket.command(name="list", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def t_list(self, ctx):
+        """List open tickets visible to you."""
+        rows = await db.fetchall('SELECT channel_id,number FROM tickets WHERE guild_id=? AND open=1 ORDER BY number', ctx.guild.id)
+        channels = [(ctx.guild.get_channel(cid), number) for cid, number in rows]
+        lines = [f'`#{number}` {channel.mention}' for channel, number in channels
+                 if channel and channel.permissions_for(ctx.author).view_channel]
+        await ctx.send(view=panel(ui.TextDisplay('### Open Tickets\n' + ('\n'.join(lines)[:3500] or 'No visible open tickets.')), timeout=None),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @ticket.command(name="stats", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def t_stats(self, ctx):
+        """Show the number of open and closed tickets still recorded."""
+        opened, closed = await db.fetchone('SELECT COALESCE(SUM(CASE WHEN open=1 THEN 1 ELSE 0 END),0), '
+                                            'COALESCE(SUM(CASE WHEN open=0 THEN 1 ELSE 0 END),0) '
+                                            'FROM tickets WHERE guild_id=?', ctx.guild.id)
+        await ctx.send(view=panel(ui.TextDisplay(f'### Ticket Statistics\n**Open:** {opened}\n**Closed:** {closed}\n'
+                                                '-# Counts include tickets currently recorded by the bot.'), timeout=None))
+
+    @ticket.command(name="reopen", extras={"perm": "Support Role"})
+    async def t_reopen(self, ctx):
+        """Reopen a closed advanced ticket."""
+        advanced = self.bot.get_cog('TicketPanels')
+        if not advanced or not await advanced.is_advanced(ctx.channel.id):
+            return await ctx.send(view=error('This is not a closed advanced ticket.'))
+        if not await is_support(ctx.author, ctx.channel.id):
+            return await ctx.send(view=error('Only support staff can reopen tickets.'))
+        try:
+            await advanced.reopen(ctx.channel)
+        except (ValueError, discord.HTTPException) as exc:
+            return await ctx.send(view=error(str(exc)[:300] if isinstance(exc, ValueError) else 'Could not reopen the ticket.'))
+        await ctx.send(view=success('Ticket reopened.'))
+
+    @ticket.command(name="delete", extras={"perm": "Support Role"})
+    async def t_delete(self, ctx):
+        """Archive and delete an advanced ticket after confirmation."""
+        advanced = self.bot.get_cog('TicketPanels')
+        if not advanced or not await advanced.is_advanced(ctx.channel.id):
+            return await ctx.send(view=error('This is not an advanced ticket.'))
+        if not await is_support(ctx.author, ctx.channel.id):
+            return await ctx.send(view=error('Only support staff can delete tickets.'))
+        started = False
+        async def yes(i):
+            nonlocal started
+            if started or i.guild_id != ctx.guild.id or i.channel_id != ctx.channel.id:
+                return await i.response.send_message('This action is unavailable.', ephemeral=True)
+            started = True
+            await i.response.defer(ephemeral=True, thinking=True)
+            if not await is_support(i.user, i.channel_id):
+                started = False
+                return await i.followup.send('Only support staff can delete tickets.', ephemeral=True)
+            try:
+                await advanced.delete_ticket(i.channel, i.user)
+            except (ValueError, discord.HTTPException, OSError):
+                return await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
+            await i.followup.send('Ticket archived and deleted.', ephemeral=True)
+        await ctx.send(view=confirm_view(ctx, 'Archive and delete this ticket?', 'Confirm Delete', yes))
 
     @ticket.command(name="close", extras={"perm": "Support Role / Ticket Owner"})
     async def t_close(self, ctx):
@@ -488,11 +625,30 @@ class Tickets(commands.Cog):
             await ctx.channel.edit(name=name)
             await ctx.send(view=success(f"Ticket renamed to **{name}**."))
 
+    @ticket.command(name="move", extras={"perm": "Support Role", "usage": "ticket move <category>"})
+    async def t_move(self, ctx, *, category: discord.CategoryChannel):
+        """Move the current ticket without replacing its permissions."""
+        if not await self._in_ticket(ctx, staff_only=True):
+            return
+        if category.guild.id != ctx.guild.id:
+            return await ctx.send(view=error('Choose a category in this server.'))
+        if (not ctx.guild.me or not category.permissions_for(ctx.author).view_channel or
+                not category.permissions_for(ctx.guild.me).view_channel):
+            return await ctx.send(view=error('You and I must be able to view that category.'))
+        try:
+            await ctx.channel.edit(category=category, sync_permissions=False, reason=f'Ticket moved by {ctx.author}')
+        except discord.HTTPException:
+            return await ctx.send(view=error('Could not move this ticket. Check my channel permissions.'))
+        name = discord.utils.escape_mentions(discord.utils.escape_markdown(category.name))
+        await ctx.send(view=success(f'Ticket moved to **{name}**.'), allowed_mentions=discord.AllowedMentions.none())
+
     @ticket.command(name="transfer", extras={"perm": "Support Role", "usage": "ticket transfer <@user>"})
     async def t_transfer(self, ctx, user: discord.Member):
         """Transfer the claim to another staff member."""
         if not await self._in_ticket(ctx) or not await is_support(ctx.author, ctx.channel.id):
             return
+        if not await is_support(user, ctx.channel.id):
+            return await ctx.send(view=error('Choose a support staff member.'))
         await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", user.id, ctx.channel.id)
         await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
         await ctx.send(view=panel(ui.TextDisplay(f"{user.mention}\nThis ticket has been transferred to {user.mention}."), timeout=None))
@@ -535,7 +691,7 @@ class Tickets(commands.Cog):
         controls.add_item(ui.Button(label="Transcript", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="tkt:transcript"))
         await ctx.send(view=panel(ui.TextDisplay("Ticket controls"), controls, timeout=None))
 
-    @ticket.command(name="create", extras={"perm": "None"})
+    @ticket.command(name="create", aliases=["open", "new"], extras={"perm": "None"})
     async def t_create(self, ctx):
         """Open a ticket using the first additional panel."""
         advanced = self.bot.get_cog('TicketPanels')

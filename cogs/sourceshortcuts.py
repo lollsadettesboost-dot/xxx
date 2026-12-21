@@ -37,8 +37,11 @@ class SourceShortcuts(commands.Cog):
         misc = self.bot.get_cog('Misc')
         if not misc:
             return await ctx.send(view=error('AFK tools are unavailable.'))
-        await db.execute('DELETE FROM afk WHERE guild_id=? AND user_id=?', ctx.guild.id, member.id)
-        misc.afk.pop((ctx.guild.id, member.id), None)
+        key = (ctx.guild.id, member.id)
+        async with misc.afk_lock(key):
+            await db.execute('DELETE FROM afk WHERE guild_id=? AND user_id=?', *key)
+            misc.afk.pop(key, None)
+            misc._afk_versions.pop(key, None)
         await ctx.send(view=success('AFK status removed.'))
 
     @commands.command(name='slowmodechannel')

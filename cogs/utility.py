@@ -15,7 +15,7 @@ from discord.ext import commands
 from cogs.help import show_usage
 from utils import db
 from utils import emojis as E
-from utils.ui import success, error, box, sep, link_row, SUPPORT_URL, INVITE_URL, VOTE_URL, WHITE, ACCENT
+from utils.ui import success, error, box, sep, link_row, info_view, SUPPORT_URL, INVITE_URL, VOTE_URL, WHITE, ACCENT
 from utils.components import TextModal, panel, Owned
 from utils.banners import banner
 
@@ -126,19 +126,21 @@ class UserCard(ui.LayoutView):
 
     def _section(self, label, summary, body):
         opened = label in self.expanded
-        control = ui.Button(emoji='🔽' if opened else '▶️', style=discord.ButtonStyle.secondary)
+        control = ui.Button(emoji=E.UI_COLLAPSE if opened else E.UI_EXPAND, style=discord.ButtonStyle.secondary)
 
         async def toggle(interaction):
             expanded = set(self.expanded)
             expanded.symmetric_difference_update({label})
             await interaction.response.edit_message(view=UserCard(self.ctx, self.bot, self.user,
-                                                                    expanded=expanded))
+                                                                    expanded=expanded),
+                                                    allowed_mentions=discord.AllowedMentions.none())
         control.callback = toggle
         text = f'**{label}**\n-# {summary}' + (f'\n{body}' if opened else '')
         return ui.Section(ui.TextDisplay(text[:3500]), accessory=control)
 
     def _button(self, label, page):
-        control = ui.Button(label=label, style=discord.ButtonStyle.secondary)
+        icon = {'Avatar': E.UI_AVATAR, 'Banner': E.UI_BANNER, 'User info': E.UI_USER}[label]
+        control = ui.Button(label=label, emoji=icon, style=discord.ButtonStyle.secondary)
 
         async def navigate(interaction):
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -178,7 +180,8 @@ class UserCard(ui.LayoutView):
             return ui.Container(*children, accent_colour=ACCENT)
 
         created = f'{fmt(user.created_at, "D")} — {fmt(user.created_at, "R")}'
-        text = f'# {name}\n[{discord.utils.escape_markdown(str(user))}](https://discord.com/users/{user.id})\n**Created** {created}'
+        username = discord.utils.escape_mentions(discord.utils.escape_markdown(getattr(user, 'name', str(user))))
+        text = f'# {name}\n[{name} (@{username})](https://discord.com/users/{user.id})\n**Created** {created}'
         member = user if isinstance(user, discord.Member) else None
         if member and member.joined_at:
             text += f'\n**Joined** {fmt(member.joined_at, "D")} — {fmt(member.joined_at, "R")}'
@@ -195,10 +198,12 @@ class UserCard(ui.LayoutView):
         children = [ui.Section(ui.TextDisplay(text), accessory=ui.Thumbnail(media=avatar)), sep(),
                     self._section('Roles', f'{len(roles)} roles', role_text), sep(),
                     self._section('About', 'More about this user', about), sep(),
-                    self._section('Assets', 'Full-size images', 'Use the buttons below to view the avatar or banner.'), sep(),
-                    ui.TextDisplay(f'-# ID `{user.id}`'),
-                    ui.ActionRow(self._button('Avatar', 'avatar'), self._button('Banner', 'banner'),
-                                 ui.Button(label='Profile', url=f'https://discord.com/users/{user.id}', style=discord.ButtonStyle.link))]
+                    self._section('Assets', 'Full-size images', 'Use the buttons below to view the avatar or banner.')]
+        if 'Assets' in self.expanded:
+            children.append(ui.ActionRow(self._button('Avatar', 'avatar'), self._button('Banner', 'banner')))
+        children.extend((sep(), ui.TextDisplay(f'-# ID `{user.id}`'),
+                         ui.ActionRow(ui.Button(label='Profile', emoji=E.UI_AVATAR,
+                                                url=f'https://discord.com/users/{user.id}', style=discord.ButtonStyle.link))))
         return ui.Container(*children, accent_colour=ACCENT)
 
 
@@ -246,7 +251,7 @@ class Utility(commands.Cog):
         e.add_field(name="Verification", value=str(g.verification_level).title())
         if g.banner:
             e.set_image(url=g.banner.url)
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="userinfo", aliases=["ui", "whois", "memberinfo", "mi"], extras={"perm": "None", "usage": "userinfo [@user]"})
     async def userinfo(self, ctx, user: discord.Member | discord.User = None):
@@ -270,7 +275,7 @@ class Utility(commands.Cog):
             e.add_field(name="NSFW", value="Yes" if ch.is_nsfw() else "No")
             if ch.topic:
                 e.add_field(name="Topic", value=ch.topic[:1024], inline=False)
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="vcinfo", extras={"perm": "None", "usage": "vcinfo [voice channel]"})
     @commands.guild_only()
@@ -287,7 +292,7 @@ class Utility(commands.Cog):
         e.add_field(name="Created", value=fmt(ch.created_at, "R"))
         if ch.members:
             e.add_field(name="Connected", value=", ".join(m.mention for m in ch.members[:25]), inline=False)
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="accountage", extras={"perm": "None", "usage": "accountage [@user]"})
     async def accountage(self, ctx, user: discord.User = None):
@@ -369,7 +374,8 @@ class Utility(commands.Cog):
         user = await self.bot.fetch_user((user or ctx.author).id)
         if not user.banner:
             return await ctx.send(view=error(f"**{user.name}** has no banner."))
-        await self._image(ctx, f"{user.name}'s Banner", user.banner.with_size(1024).url)
+        await ctx.send(view=UserCard(ctx, self.bot, user, page='banner', banner_url=str(user.banner.with_size(1024).url)),
+                       allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="guildbanner", aliases=["serverbanner"], extras={"perm": "None"})
     @commands.guild_only()
@@ -381,8 +387,9 @@ class Utility(commands.Cog):
 
     async def _image(self, ctx, title, url):
         v = ui.LayoutView(timeout=None)
-        v.add_item(ui.Container(ui.TextDisplay(f"### {title}"), ui.MediaGallery(discord.MediaGalleryItem(media=url)),
-                                ui.TextDisplay(f"[Download]({url})"), accent_colour=ACCENT))
+        v.add_item(ui.Container(ui.TextDisplay(f"# {title}"), ui.MediaGallery(discord.MediaGalleryItem(media=url)),
+                                sep(), ui.ActionRow(ui.Button(label='Download', url=str(url), style=discord.ButtonStyle.link)),
+                                accent_colour=ACCENT))
         await ctx.send(view=v)
 
     @commands.group(name="get", invoke_without_command=True, extras={"perm": "None"}, case_insensitive=True)
@@ -425,7 +432,7 @@ class Utility(commands.Cog):
         e.add_field(name="Created", value=fmt(user.created_at, "R"))
         if isinstance(user, discord.Member) and user.joined_at:
             e.add_field(name="Joined", value=fmt(user.joined_at, "R"))
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="profileedit", extras={"perm": "None"})
     async def profileedit(self, ctx):
@@ -633,7 +640,7 @@ class Utility(commands.Cog):
                 e.add_field(name=n, value=str(d[k]))
         e.add_field(name="Location", value=f"{d.get('lat')}, {d.get('lon')}")
         e.add_field(name="Proxy / Hosting", value=f"{'Yes' if d.get('proxy') else 'No'} / {'Yes' if d.get('hosting') else 'No'}")
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @ip.command(name="whois", extras={"usage": "ip whois <ip>"})
     async def ip_whois(self, ctx, address: str):
@@ -648,7 +655,7 @@ class Utility(commands.Cog):
         e.add_field(name="Range", value=f"{d.get('startAddress')} - {d.get('endAddress')}")
         e.add_field(name="Country", value=d.get("country") or "Unknown")
         e.add_field(name="Type", value=d.get("type") or "Unknown")
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @ip.command(name="abuse", extras={"usage": "ip abuse <ip>"})
     async def ip_abuse(self, ctx, address: str):
@@ -666,7 +673,7 @@ class Utility(commands.Cog):
         e.add_field(name="ISP", value=x.get("isp") or "Unknown")
         e.add_field(name="Usage", value=x.get("usageType") or "Unknown")
         e.add_field(name="Country", value=x.get("countryCode") or "Unknown")
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @ip.command(name="asn", extras={"usage": "ip asn <ip>"})
     async def ip_asn(self, ctx, address: str):
@@ -739,7 +746,7 @@ class Utility(commands.Cog):
         ns = [n.get("ldhName") for n in d.get("nameservers", [])]
         if ns:
             e.add_field(name="Nameservers", value="\n".join(ns[:6]), inline=False)
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @domain.command(name="dns", extras={"usage": "domain dns <domain>"})
     async def domain_dns(self, ctx, name: str):
@@ -786,7 +793,7 @@ class Utility(commands.Cog):
         e.add_field(name="Valid From", value=cert.get("notBefore", "?"))
         e.add_field(name="Expires", value=f"{fmt(exp, 'D')} ({fmt(exp, 'R')})")
         e.add_field(name="Names", value=", ".join(sans[:10])[:1024] or "None", inline=False)
-        await ctx.send(embed=e)
+        await ctx.send(view=info_view(e), allowed_mentions=discord.AllowedMentions.none())
 
     @domain.command(name="availability", aliases=["available"], extras={"usage": "domain availability <domain>"})
     async def domain_availability(self, ctx, name: str):
