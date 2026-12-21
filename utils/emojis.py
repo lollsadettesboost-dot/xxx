@@ -32,6 +32,8 @@ UI_NEXT = "▶️"
 UI_EXPAND = "▶️"
 UI_COLLAPSE = "🔽"
 UI_RETURN = "📋"
+UI_ROLEPLAY_BACK = "🤍"
+UI_ROLEPLAY_DENIED = "🚫"
 UI_CLOSE = "✖️"
 UI_BANNER = "🖼️"
 UI_USER = "ℹ️"
@@ -133,6 +135,7 @@ UI_SLOTS = {
     "ui_fun": "UI_FUN", "ui_security": "UI_SECURITY",
     "ui_previous": "UI_PREVIOUS", "ui_next": "UI_NEXT", "ui_expand": "UI_EXPAND",
     "ui_collapse": "UI_COLLAPSE", "ui_return": "UI_RETURN", "ui_close": "UI_CLOSE",
+    "ui_roleplay_back": "UI_ROLEPLAY_BACK", "ui_roleplay_denied": "UI_ROLEPLAY_DENIED",
     "ui_banner": "UI_BANNER", "ui_user": "UI_USER", "ui_avatar": "UI_AVATAR",
 }
 _ATTRS.update(UI_SLOTS)

@@ -2,6 +2,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 from types import SimpleNamespace
+from utils import emojis
 from utils.ui import error
 from utils.roleplay_response import prepare_counts, response_view
 
@@ -95,7 +96,7 @@ class Roleplay(commands.Cog):
         if interaction.user.id != target_id:
             return await interaction.response.send_message(
                 view=error(f'<@{interaction.user.id}> · Only <@{target_id}> can use these buttons. '
-                           'Run the command to get your own.'),
+                           'Run the command to get your own.', emoji=emojis.UI_ROLEPLAY_DENIED),
                 ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
             )
         await interaction.response.defer()

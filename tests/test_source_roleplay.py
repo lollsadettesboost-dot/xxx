@@ -3,12 +3,12 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 from cogs.roleplay import Roleplay
 from cogs.sourceroleplay import SourceRoleplay
-from utils import db
+from utils import db, emojis
 from utils.roleplay_response import ordinal, prepare_counts, response_view
 
 
@@ -53,6 +53,8 @@ class SourceRoleplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('high fives', str(card))
 
     async def test_core_actions_show_neutral_card_with_gif_and_target(self):
+        self.enterContext(patch.multiple(emojis, UI_ROLEPLAY_BACK='<:liability_ui_roleplay_back:100000000000000010>',
+                                         UI_ROLEPLAY_DENIED='<:liability_ui_roleplay_denied:100000000000000011>'))
         response = SimpleNamespace(json=AsyncMock(return_value={'url': 'https://example.com/a.gif'}))
         class Request:
             async def __aenter__(self):
@@ -74,6 +76,8 @@ class SourceRoleplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'rpback:3:{name}:1:2', str(card))
 
     async def test_back_button_only_allows_target_and_tracks_each_direction(self):
+        self.enterContext(patch.multiple(emojis, UI_ROLEPLAY_BACK='<:liability_ui_roleplay_back:100000000000000010>',
+                                         UI_ROLEPLAY_DENIED='<:liability_ui_roleplay_denied:100000000000000011>'))
         response = SimpleNamespace(json=AsyncMock(return_value={'url': 'https://example.com/a.gif'}))
         class Request:
             async def __aenter__(self):
@@ -90,7 +94,7 @@ class SourceRoleplayTests(unittest.IsolatedAsyncioTestCase):
         await cog.act(ctx, 'kiss', bob)
         card = ctx.send.await_args.kwargs['view'].to_components()[0]['components']
         self.assertEqual(card[0]['content'], '-# **Alice** kissed **Bob** for the **2nd** time')
-        self.assertEqual(card[-1]['components'][0]['emoji']['name'], '🤍')
+        self.assertEqual(card[-1]['components'][0]['emoji']['id'], 100000000000000010)
         interaction = SimpleNamespace(type=discord.InteractionType.component, guild=guild, user=alice, channel=SimpleNamespace(),
                                       data={'custom_id': 'rpback:3:kiss:1:2'},
                                       response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
@@ -99,7 +103,8 @@ class SourceRoleplayTests(unittest.IsolatedAsyncioTestCase):
         refusal = interaction.response.send_message.await_args.kwargs
         self.assertTrue(refusal['ephemeral'])
         self.assertFalse(refusal['allowed_mentions'].users)
-        self.assertIn('<@1> · Only <@2> can use these buttons.', str(refusal['view'].to_components()))
+        self.assertIn('<:liability_ui_roleplay_denied:100000000000000011> · <@1> · Only <@2> can use these buttons.',
+                      str(refusal['view'].to_components()))
         interaction.response.defer.assert_not_awaited()
         self.assertEqual(await db.fetchone('SELECT count FROM roleplay_counts WHERE guild_id=? AND action=? AND actor_id=? AND target_id=?', 3, 'kiss', 1, 2), (2,))
         interaction.user = bob
