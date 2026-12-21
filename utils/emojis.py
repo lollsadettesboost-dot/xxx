@@ -19,6 +19,17 @@ UI_UTILITY = "🛠️"
 UI_SOCIALS = "💬"
 UI_PERMISSIONS = "🔒"
 UI_PARAMETERS = "☷"
+UI_VM_LOCK = "🔒"
+UI_VM_UNLOCK = "🔓"
+UI_VM_HIDE = "🙈"
+UI_VM_UNHIDE = "👁️"
+UI_VM_RENAME = "✏️"
+UI_VM_CLAIM = "👑"
+UI_VM_INCREASE = "➕"
+UI_VM_DECREASE = "➖"
+UI_VM_DELETE = "🗑️"
+UI_VM_INFO = "ℹ️"
+UI_SETUP_USED = "⚠️"
 UI_WARNING = "❗"
 UI_ALIASES = "▰"
 UI_MANIPULATION = "🎨"
@@ -135,6 +146,17 @@ UI_SLOTS = {
     "ui_fun": "UI_FUN", "ui_security": "UI_SECURITY",
     "ui_previous": "UI_PREVIOUS", "ui_next": "UI_NEXT", "ui_expand": "UI_EXPAND",
     "ui_collapse": "UI_COLLAPSE", "ui_return": "UI_RETURN", "ui_close": "UI_CLOSE",
+    "ui_vm_lock": "UI_VM_LOCK",
+    "ui_vm_unlock": "UI_VM_UNLOCK",
+    "ui_vm_hide": "UI_VM_HIDE",
+    "ui_vm_unhide": "UI_VM_UNHIDE",
+    "ui_vm_rename": "UI_VM_RENAME",
+    "ui_vm_claim": "UI_VM_CLAIM",
+    "ui_vm_increase": "UI_VM_INCREASE",
+    "ui_vm_decrease": "UI_VM_DECREASE",
+    "ui_vm_delete": "UI_VM_DELETE",
+    "ui_vm_info": "UI_VM_INFO",
+    "ui_setup_used": "UI_SETUP_USED",
     "ui_roleplay_back": "UI_ROLEPLAY_BACK", "ui_roleplay_denied": "UI_ROLEPLAY_DENIED",
     "ui_banner": "UI_BANNER", "ui_user": "UI_USER", "ui_avatar": "UI_AVATAR",
 }

@@ -12,15 +12,29 @@ from utils.components import finish, button, row, panel, Owned, TextModal, confi
 NOT_SET = "### Not Configured\nVoice manager isn't set up in this server.\n-# Run `voicemaster setup` first."
 
 
+CONTROLS = (
+    ("lock", "Lock", " the voice channel"), ("unlock", "Unlock", " the voice channel"),
+    ("hide", "Ghost", " the voice channel"), ("unhide", "Reveal", " the voice channel"),
+    ("rename", "Rename", ""), ("claim", "Claim", " the voice channel"),
+    ("increase", "Increase", " the user limit"), ("decrease", "Decrease", " the user limit"),
+    ("delete", "Delete", ""), ("info", "View channel information", ""),
+)
+
+
 def interface():
     v = ui.LayoutView(timeout=None)
-    r1, r2 = ui.ActionRow(), ui.ActionRow()
-    for label, emoji, cid in (("Lock", "🔒", "vm:lock"), ("Unlock", "🔓", "vm:unlock"), ("Hide", "🙈", "vm:hide"), ("Unhide", "👁️", "vm:unhide")):
-        r1.add_item(ui.Button(label=label, emoji=emoji, custom_id=cid))
-    for label, emoji, cid in (("Limit", "👥", "vm:limit"), ("Rename", "✏️", "vm:rename"), ("Claim", "👑", "vm:claim"), ("Kick", "👢", "vm:kick")):
-        r2.add_item(ui.Button(label=label, emoji=emoji, custom_id=cid))
-    v.add_item(ui.Container(ui.TextDisplay("## Voice Manager\n> Join the **Join to Create** channel to get your own voice channel, "
-                                           "then control it with the buttons below."), sep(), r1, r2, accent_colour=ACCENT))
+    rows = (ui.ActionRow(), ui.ActionRow())
+    legend = []
+    for index, (action, label, suffix) in enumerate(CONTROLS):
+        icon = getattr(E, f"UI_VM_{action.upper()}")
+        legend.append(f"> {icon} — `{label}`{suffix}")
+        rows[index // 5].add_item(ui.Button(emoji=icon, custom_id=f"vm:{action}",
+                                           style=discord.ButtonStyle.secondary))
+    v.add_item(ui.Container(
+        ui.TextDisplay("## VoiceMaster Interface\n-# Manage your voice channel by using the buttons below."),
+        sep(), ui.TextDisplay("### Button Usage\n" + "\n".join(legend)),
+        sep(), *rows, accent_colour=ACCENT,
+    ))
     return v
 
 
@@ -28,6 +42,7 @@ class VoiceMaster(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.control_locks = weakref.WeakValueDictionary()
+        self.setup_locks = weakref.WeakValueDictionary()
 
     def control_lock(self, channel_id):
         return self.control_locks.setdefault(channel_id, asyncio.Lock())
@@ -53,6 +68,8 @@ class VoiceMaster(commands.Cog):
             columns = {row[1] for row in await cursor.fetchall()}
         if "shortcut" not in columns:
             await db.conn.execute("ALTER TABLE vm_config ADD COLUMN shortcut INTEGER NOT NULL DEFAULT 0")
+        if "owns_category" not in columns:
+            await db.conn.execute("ALTER TABLE vm_config ADD COLUMN owns_category INTEGER NOT NULL DEFAULT 1")
         await db.conn.commit()
 
     async def cog_check(self, ctx):
@@ -100,15 +117,80 @@ class VoiceMaster(commands.Cog):
     @commands.bot_has_permissions(manage_channels=True, move_members=True)
     async def vm_setup(self, ctx):
         """Create the Join to Create system."""
-        if await self.cfg(ctx.guild.id):
+        creator = await self.setup_workspace(ctx.guild)
+        if creator is None:
             return await ctx.send(view=error("VoiceMaster is already set up. Use `voicemaster reset` first."))
-        cat = await ctx.guild.create_category("VoiceMaster")
-        creator = await ctx.guild.create_voice_channel("➕ Join to Create", category=cat)
-        iface = await ctx.guild.create_text_channel("interface", category=cat,
-                                                    overwrites={ctx.guild.default_role: discord.PermissionOverwrite(send_messages=False)})
-        await iface.send(view=interface())
-        await db.execute("INSERT INTO vm_config (guild_id, category_id, creator_id, interface_id) VALUES (?, ?, ?, ?)", ctx.guild.id, cat.id, creator.id, iface.id)
         await ctx.send(embed=qembed(f"VoiceMaster setup completed successfully.\nJoin {creator.mention} to create your own channel."))
+
+    async def setup_workspace(self, guild, category=None):
+        lock = self.setup_locks.setdefault(guild.id, asyncio.Lock())
+        async with lock:
+            if await self.cfg(guild.id):
+                return None
+            created = []
+            try:
+                cat = category
+                if cat is None:
+                    cat = await guild.create_category("VoiceMaster")
+                    created.append(cat)
+                creator = await guild.create_voice_channel("➕ Join to Create", category=cat)
+                created.append(creator)
+                overwrites = dict(cat.overwrites)
+                everyone = overwrites.get(guild.default_role, discord.PermissionOverwrite())
+                everyone.send_messages = False
+                overwrites[guild.default_role] = everyone
+                iface = await guild.create_text_channel("interface", category=cat, overwrites=overwrites)
+                created.append(iface)
+                await iface.send(view=interface())
+                async with db.transaction() as cx:
+                    cursor = await cx.execute(
+                        "INSERT INTO vm_config (guild_id,category_id,creator_id,interface_id,owns_category) "
+                        "VALUES (?,?,?,?,?) ON CONFLICT(guild_id) DO NOTHING",
+                        (guild.id, cat.id, creator.id, iface.id, int(category is None)))
+                    inserted = cursor.rowcount == 1
+                if inserted:
+                    return creator
+            except Exception:
+                await self.cleanup_workspace(created)
+                raise
+            await self.cleanup_workspace(created)
+            return None
+
+    @staticmethod
+    async def cleanup_workspace(created):
+        for channel in reversed(created):
+            try:
+                await channel.delete(reason="Incomplete VoiceMaster setup")
+            except discord.HTTPException:
+                pass
+
+    @voicemaster.command(name="interface", extras={"perm": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def vm_interface(self, ctx):
+        """Refresh the controls in the configured VoiceMaster interface channel."""
+        config = await self.cfg(ctx.guild.id)
+        destination = config and config[2] and ctx.guild.get_channel(config[2])
+        if not destination:
+            return await ctx.send(view=error("Run `voicemaster setup` to create an interface channel first."))
+        permissions = destination.permissions_for(ctx.guild.me)
+        if not (permissions.view_channel and permissions.send_messages and permissions.read_message_history):
+            return await ctx.send(view=error("I need to read and send messages in the VoiceMaster interface channel."))
+        async for message in destination.history(limit=50):
+            if message.author.id != self.bot.user.id or not message.components:
+                continue
+            if any(getattr(component, "custom_id", "") == "vm:lock"
+                   for component in self.walk_message_components(message.components)):
+                await message.edit(view=interface())
+                break
+        else:
+            await destination.send(view=interface())
+        await ctx.send(view=panel(ui.TextDisplay(f"VoiceMaster controls are ready in {destination.mention}.")))
+
+    @staticmethod
+    def walk_message_components(components):
+        for component in components:
+            yield component
+            yield from VoiceMaster.walk_message_components(getattr(component, "children", ()))
 
     @voicemaster.command(name="config", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -142,7 +224,9 @@ class VoiceMaster(commands.Cog):
                 return await i.response.send_message("Manage Server permission is required.", ephemeral=True)
             if await self.cfg(i.guild_id) != c:
                 return await i.response.send_message("VoiceMaster configuration changed; run reset again.", ephemeral=True)
-            for cid in (() if c[5] else (c[1], c[2], c[0])):
+            ownership = await db.fetchone("SELECT owns_category FROM vm_config WHERE guild_id=?", i.guild_id)
+            targets = (c[1], c[2], c[0] if ownership and ownership[0] else None)
+            for cid in (() if c[5] else targets):
                 ch = i.guild.get_channel(cid)
                 if ch:
                     try:
@@ -282,8 +366,12 @@ class VoiceMaster(commands.Cog):
         c = await self.cfg(m.guild.id)
         if c and a.channel and a.channel.id == c[1] and (not b.channel or b.channel.id != c[1]):
             cat = m.guild.get_channel(c[0])
-            ch = await m.guild.create_voice_channel(c[3].replace("{user}", m.display_name)[:100], category=cat, user_limit=c[4],
-                                                    overwrites={m: discord.PermissionOverwrite(connect=True, manage_channels=True, move_members=True)})
+            overwrites = dict(cat.overwrites) if isinstance(cat, discord.CategoryChannel) else {}
+            owner = overwrites.get(m, discord.PermissionOverwrite())
+            owner.view_channel = owner.connect = owner.manage_channels = owner.move_members = True
+            overwrites[m] = owner
+            ch = await m.guild.create_voice_channel(c[3].replace("{user}", m.display_name)[:100], category=cat,
+                                                    user_limit=c[4], overwrites=overwrites)
             try:
                 await db.execute("INSERT INTO vm_channels VALUES (?, ?, ?)", ch.id, m.guild.id, m.id)
             except Exception:
@@ -332,6 +420,12 @@ class VoiceMaster(commands.Cog):
                     return await i.response.send_message("The owner is still in the channel.", ephemeral=True)
                 await db.execute("UPDATE vm_channels SET owner_id=? WHERE channel_id=? AND guild_id=?", i.user.id, vc.id, i.guild.id)
                 return await i.response.send_message("👑 You now own the VoiceMaster controls. Existing Discord channel permissions are unchanged.", ephemeral=True)
+            if act == "info":
+                name = discord.utils.escape_markdown(vc.name)
+                return await i.response.send_message(view=panel(ui.TextDisplay(
+                    f"### Voice channel information\n**Channel:** {name}\n**Owner:** <@{row_[0]}>"
+                    f"\n**Members:** {len(vc.members)}\n**User limit:** {vc.user_limit or 'Unlimited'}")),
+                    ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
             if row_[0] != i.user.id:
                 return await i.response.send_message("Only the channel owner can do that.", ephemeral=True)
             everyone = i.guild.default_role
@@ -343,6 +437,30 @@ class VoiceMaster(commands.Cog):
                     ow.view_channel = False if act == "hide" else None
                 await vc.set_permissions(everyone, overwrite=ow)
                 return await i.response.send_message(f"Voice channel: **{act}**.", ephemeral=True)
+            if act in ("increase", "decrease"):
+                limit = max(0, min(99, vc.user_limit + (1 if act == "increase" else -1)))
+                if limit != vc.user_limit:
+                    await vc.edit(user_limit=limit)
+                return await i.response.send_message(view=panel(ui.TextDisplay(
+                    f"User limit: **{limit or 'Unlimited'}**.")), ephemeral=True)
+            if act == "delete":
+                async def delete(di):
+                    async with self.control_lock(vc.id):
+                        current = await db.fetchone("SELECT owner_id FROM vm_channels WHERE channel_id=? AND guild_id=?", vc.id, i.guild.id)
+                        voice = getattr(di.user, "voice", None)
+                        if (di.guild_id != i.guild.id or di.user.id != i.user.id or not voice or
+                                voice.channel != vc or not current or current[0] != di.user.id):
+                            return await di.response.send_message(view=error("Only the current channel owner can do that."), ephemeral=True)
+                        await di.response.defer()
+                        try:
+                            await vc.delete(reason="Deleted by its VoiceMaster owner")
+                        except discord.HTTPException:
+                            return await di.edit_original_response(view=error("I couldn't delete the voice channel."))
+                        await db.execute("DELETE FROM vm_channels WHERE channel_id=? AND guild_id=?", vc.id, i.guild.id)
+                    await di.edit_original_response(view=panel(ui.TextDisplay("Voice channel deleted.")))
+                return await i.response.send_message(view=panel(
+                    ui.TextDisplay("### Delete this voice channel?"),
+                    row(button("Confirm Delete", delete, discord.ButtonStyle.danger))), ephemeral=True)
             if act in ("limit", "rename"):
                 async def done(mi, vals):
                     async with self.control_lock(vc.id):
@@ -355,7 +473,11 @@ class VoiceMaster(commands.Cog):
                             await vc.edit(user_limit=n)
                             text = f"User limit set to **{n or 'none'}**."
                         else:
-                            await vc.edit(name=vals[0][:100])
+                            name = vals[0].strip()
+                            if not 1 <= len(name) <= 100:
+                                return await mi.response.send_message(
+                                    view=error("Choose a name from 1 to 100 characters."), ephemeral=True)
+                            await vc.edit(name=name)
                             text = "Channel renamed."
                     await mi.response.send_message(text, ephemeral=True)
                 return await i.response.send_modal(TextModal("Set Limit" if act == "limit" else "Rename Channel",
