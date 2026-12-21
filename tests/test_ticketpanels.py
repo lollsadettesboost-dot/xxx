@@ -235,14 +235,17 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.cog.claims_enabled(200))
 
     async def test_delayed_delete_is_archived_and_survives_a_retry(self):
-        await self.add_open_ticket()
+        await self.add_open_ticket(transcript_id=201)
         data = initial_panel()
         data.update(delete_delay=300, claims=False)
         await db.execute('UPDATE ticket_panels SET data=?,deleted=1 WHERE id=?', json.dumps(data), 1)
         self.assertFalse(await self.cog.claims_enabled(200))
-        with patch.object(self.cog, 'transcript', AsyncMock()) as archive, patch('cogs.ticketpanels.time.time', return_value=1000):
+        log = SimpleNamespace(id=201, send=AsyncMock())
+        self.channels[201] = log
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))), patch('cogs.ticketpanels.time.time', return_value=1000):
+            await self.cog.close(self.channel, self.owner)
             self.assertEqual(await self.cog.delete_ticket(self.channel, self.owner), 300)
-        archive.assert_awaited_once()
+        self.assertEqual(sum('file' in call.kwargs for call in log.send.await_args_list), 1)
         self.channel.delete.assert_not_awaited()
         self.assertEqual(await db.fetchone('SELECT due FROM ticket_pending_deletions WHERE channel_id=?', 200), (1300,))
         self.assertEqual((await self.cog.ticket(200))[10], 1)
@@ -297,6 +300,9 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         staff = Member(7, self.guild)
         staff.guild_permissions.manage_guild = True
         ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=staff, send=AsyncMock())
+        await Tickets.t_delete.callback(self.tickets, ctx)
+        self.assertIn('Close the ticket', str(ctx.send.await_args.kwargs['view'].to_components()))
+        await self.cog.close(self.channel, staff)
         await Tickets.t_delete.callback(self.tickets, ctx)
         view = ctx.send.await_args.kwargs['view']
         button = next(item for item in view.walk_children() if isinstance(item, discord.ui.Button) and item.label == 'Confirm Delete')
@@ -409,7 +415,9 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 1)
 
     async def test_failed_database_close_restores_permissions(self):
-        await self.add_open_ticket()
+        await self.add_open_ticket(transcript_id=201)
+        log = SimpleNamespace(id=201, send=AsyncMock())
+        self.channels[201] = log
         @asynccontextmanager
         async def failing():
             raise RuntimeError('database unavailable')
@@ -420,26 +428,68 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.channel.set_permissions.await_count, 2)
         self.assertTrue(self.channel.set_permissions.await_args.kwargs['overwrite'].view_channel)
         self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 1)
+        log.send.assert_not_awaited()
 
-    async def test_manual_delete_without_log_delivers_transcript_privately(self):
+    async def test_manual_delete_requires_a_closed_and_archived_ticket(self):
         await self.add_open_ticket()
-        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))):
+        with self.assertRaisesRegex(ValueError, 'Close the ticket'):
             await self.cog.delete_ticket(self.channel, self.owner)
-        self.owner.send.assert_awaited_once()
-        self.channel.delete.assert_awaited_once()
-        self.assertIsNone(await db.fetchone('SELECT 1 FROM tickets WHERE channel_id=?', 200))
+        await self.cog.close(self.channel, self.owner)
+        with self.assertRaisesRegex(ValueError, 'separate transcript channel'):
+            await self.cog.delete_ticket(self.channel, self.owner)
+        self.owner.send.assert_not_awaited()
+        self.channel.delete.assert_not_awaited()
 
-    async def test_transcript_log_displays_the_attached_html_file(self):
+    async def test_transcript_log_displays_the_attached_html_file_after_close(self):
         await self.add_open_ticket(transcript_id=201)
-        log = SimpleNamespace(id=201, send=AsyncMock())
+        async def send(**kwargs):
+            if 'file' in kwargs:
+                self.assertTrue((await self.cog.ticket(200))[10])
+                self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (0,))
+        log = SimpleNamespace(id=201, send=AsyncMock(side_effect=send))
         self.channels[201] = log
-        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))):
-            await self.cog.transcript(self.channel, self.owner)
-        sent = log.send.await_args.kwargs
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))) as build:
+            with self.assertRaisesRegex(ValueError, 'Close the ticket'):
+                await self.cog.retry_transcript(self.channel)
+            build.assert_not_awaited()
+            await self.cog.close(self.channel, self.owner)
+            self.assertFalse(await self.cog.retry_transcript(self.channel))
+            build.assert_awaited_once()
+        sent = next(call.kwargs for call in log.send.await_args_list if 'file' in call.kwargs)
         self.assertEqual(sent['file'].filename, 'transcript-200.html')
         files = [item for item in sent['view'].to_components() if item['type'] == 13]
         self.assertEqual(files[0]['file']['url'], 'attachment://transcript-200.html')
         self.assertFalse(sent['allowed_mentions'].everyone)
+        self.owner.send.assert_not_awaited()
+        self.assertNotIn('tp:transcript', str(self.cog.controls().to_components()))
+
+    async def test_reopening_allows_a_new_transcript_only_after_the_next_close(self):
+        await self.add_open_ticket(transcript_id=201)
+        log = SimpleNamespace(id=201, send=AsyncMock())
+        self.channels[201] = log
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(side_effect=lambda *a: io.BytesIO(b'test'))) as build:
+            await self.cog.close(self.channel, self.owner)
+            await self.cog.reopen(self.channel)
+            with self.assertRaisesRegex(ValueError, 'Close the ticket'):
+                await self.cog.retry_transcript(self.channel)
+            await self.cog.close(self.channel, self.owner)
+        self.assertEqual(build.await_count, 2)
+        self.assertEqual(sum('file' in call.kwargs for call in log.send.await_args_list), 2)
+        self.owner.send.assert_not_awaited()
+
+    async def test_legacy_close_archives_only_in_the_log_channel(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
+        await db.execute('UPDATE ticket_config SET log_channel=201 WHERE guild_id=1')
+        async def send(**kwargs):
+            self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (0,))
+        log = SimpleNamespace(id=201, send=AsyncMock(side_effect=send))
+        self.channels[201] = log
+        with patch('cogs.tickets.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))), patch('cogs.tickets.asyncio.sleep', AsyncMock()):
+            await self.tickets.close(self.channel, self.owner)
+            self.assertFalse(await self.tickets.send_transcript(self.channel))
+        self.owner.send.assert_not_awaited()
+        log.send.assert_awaited_once()
+        self.channel.delete.assert_awaited_once()
 
     async def test_recovery_uses_latest_owner_activity(self):
         opened = int(time.time()) - 2000
@@ -455,6 +505,21 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(row[9])
         self.assertTrue(row[12])
 
+    async def test_inactivity_archives_after_close_before_deleting(self):
+        await self.add_open_ticket(transcript_id=201)
+
+        async def archive(**kwargs):
+            if 'file' in kwargs:
+                self.assertTrue((await self.cog.ticket(200))[10])
+                self.channel.delete.assert_not_awaited()
+        log = SimpleNamespace(id=201, send=AsyncMock(side_effect=archive))
+        self.channels[201] = log
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))):
+            await self.cog.timeout_loop.coro(self.cog)
+        self.assertEqual(sum('file' in call.kwargs for call in log.send.await_args_list), 1)
+        self.channel.delete.assert_awaited_once()
+        self.owner.send.assert_not_awaited()
+
     async def test_failed_archive_never_deletes_inactive_ticket(self):
         await self.add_open_ticket(transcript_id=201)
         destination = SimpleNamespace(send=AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no')))
@@ -463,8 +528,8 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.timeout_loop.coro(self.cog)
         self.channel.delete.assert_not_awaited()
         row = await self.cog.ticket(200)
-        self.assertFalse(row[10])
-        self.assertGreater(row[11], int(time.time()))
+        self.assertTrue(row[10])
+        self.owner.send.assert_not_awaited()
 
     async def test_failed_recovery_initialization_cannot_close_tickets(self):
         await self.add_open_ticket()

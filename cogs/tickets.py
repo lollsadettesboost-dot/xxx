@@ -1,5 +1,6 @@
-import json
 import asyncio
+import json
+import logging
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 import discord
@@ -81,8 +82,8 @@ async def categories(gid):
     return [{"id": r[0], "name": r[1], "emoji": r[2], "questions": json.loads(r[3] or "[]")} for r in rows]
 
 
-async def ticket_row(channel_id):
-    r = await db.fetchone("SELECT guild_id, owner_id, number, category_id, claimed_by FROM tickets WHERE channel_id=? AND open=1", channel_id)
+async def ticket_row(channel_id, *, closed=False):
+    r = await db.fetchone("SELECT guild_id, owner_id, number, category_id, claimed_by FROM tickets WHERE channel_id=? AND open=?", channel_id, int(not closed))
     return {"guild": r[0], "owner": r[1], "number": r[2], "category": r[3], "claimed": r[4]} if r else None
 
 
@@ -385,6 +386,7 @@ class Tickets(commands.Cog):
         CREATE TABLE IF NOT EXISTS ticket_support (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
         CREATE TABLE IF NOT EXISTS tickets (channel_id INTEGER PRIMARY KEY, guild_id INTEGER, owner_id INTEGER, number INTEGER,
             category_id INTEGER, claimed_by INTEGER, open INTEGER DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS ticket_legacy_archives (channel_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS ticket_panel_settings (guild_id INTEGER PRIMARY KEY, no_response INTEGER NOT NULL DEFAULT 15,
             inactivity INTEGER NOT NULL DEFAULT 120, counter INTEGER NOT NULL DEFAULT 0, log_channel INTEGER);
         CREATE TABLE IF NOT EXISTS ticket_panel_tickets (channel_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL,
@@ -791,6 +793,8 @@ class Tickets(commands.Cog):
             return await ctx.send(view=error('This is not an advanced ticket.'))
         if not await is_support(ctx.author, ctx.channel.id):
             return await ctx.send(view=error('Only support staff can delete tickets.'))
+        if await ticket_row(ctx.channel.id):
+            return await ctx.send(view=error('Close the ticket before deleting it.'))
         started = False
         async def yes(i):
             nonlocal started
@@ -803,7 +807,9 @@ class Tickets(commands.Cog):
                 return await i.followup.send('Only support staff can delete tickets.', ephemeral=True)
             try:
                 delay = await advanced.delete_ticket(i.channel, i.user)
-            except (ValueError, discord.HTTPException, OSError):
+            except ValueError as exc:
+                return await i.followup.send(str(exc), ephemeral=True)
+            except (discord.HTTPException, OSError):
                 return await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
             text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
             await i.followup.send(text, ephemeral=True)
@@ -813,9 +819,7 @@ class Tickets(commands.Cog):
     async def t_close(self, ctx):
         """Close this ticket (saves a transcript)."""
         if await self._in_ticket(ctx):
-            advanced = self.bot.get_cog('TicketPanels')
-            message = 'Closing this ticket...' if advanced and await advanced.is_advanced(ctx.channel.id) else 'Closing this ticket in 5 seconds...'
-            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} · {message}"), timeout=None))
+            await ctx.send(view=panel(ui.TextDisplay(f"{E.WARN} · Closing this ticket..."), timeout=None))
             await self.close(ctx.channel, ctx.author)
 
     @commands.command(name="tc", extras={"perm": "Support Role / Ticket Owner"})
@@ -897,7 +901,6 @@ class Tickets(commands.Cog):
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
         controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
-        controls.add_item(ui.Button(label="Transcript", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="tkt:transcript"))
         await ctx.send(view=panel(ui.TextDisplay("Ticket controls"), controls, timeout=None))
 
     @ticket.command(name="create", aliases=["open", "new"], extras={"perm": "None"})
@@ -941,12 +944,26 @@ class Tickets(commands.Cog):
         await ctx.send(view=success(f'Transcript channel set to {channel.mention}.' if channel else 'Default transcript channel cleared.'),
                        allowed_mentions=discord.AllowedMentions.none())
 
-    @ticket.command(name="transcript", extras={"perm": "Support Role / Ticket Owner"})
+    @ticket.command(name="transcript", extras={"perm": "Support Role"})
     async def t_transcript(self, ctx):
-        """Get a transcript of this ticket in your DMs."""
-        if t := await self._in_ticket(ctx):
-            await self.send_transcript(ctx.channel, t, ctx.author, requested=True)
-            await ctx.send(view=success("Transcript sent to your DMs."))
+        """Archive a closed ticket in the configured transcript channel."""
+        if not await is_support(ctx.author, ctx.channel.id):
+            return await ctx.send(view=error('Only support staff can archive closed tickets.'))
+        advanced = self.bot.get_cog('TicketPanels')
+        try:
+            if advanced and await advanced.is_advanced(ctx.channel.id):
+                sent = await advanced.retry_transcript(ctx.channel)
+            else:
+                row = await ticket_row(ctx.channel.id, closed=True)
+                if not row or row['guild'] != ctx.guild.id:
+                    raise ValueError('Close the ticket before creating a transcript.')
+                async with ticket_open_lock(self.bot, ctx.guild.id, row['owner']):
+                    sent = await self.send_transcript(ctx.channel)
+        except ValueError as exc:
+            return await ctx.send(view=error(str(exc)))
+        except (discord.HTTPException, OSError):
+            return await ctx.send(view=error('Could not post the transcript. Check the transcript channel and bot permissions.'))
+        await ctx.send(view=success('Transcript posted in the transcript channel.' if sent else 'The transcript is already archived.'))
 
     # ---------------- core actions
     async def open_ticket(self, i: discord.Interaction, cat_id: int, answers=None):
@@ -979,7 +996,6 @@ class Tickets(commands.Cog):
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
         controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
-        controls.add_item(ui.Button(label="Transcript", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="tkt:transcript"))
         parts += [sep(), controls]
         v = ui.LayoutView(timeout=None)
         v.add_item(ui.Container(*parts, accent_colour=ACCENT))
@@ -995,37 +1011,25 @@ class Tickets(commands.Cog):
         await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", member.id, channel.id)
         await send(view=panel(ui.TextDisplay(f"<@{t['owner']}>\nYour ticket has been claimed by {member.mention}\nPlease be patient!"), timeout=None))
 
-    async def send_transcript(self, channel, t, by, requested=False):
-        advanced = self.bot.get_cog('TicketPanels')
-        if advanced and await advanced.is_advanced(channel.id):
-            return await advanced.transcript(channel, by, requested=requested)
+    async def send_transcript(self, channel):
+        t = await ticket_row(channel.id, closed=True)
         g = channel.guild
-        cat = next((x for x in await categories(g.id) if x["id"] == t["category"]), {"name": "Unknown"})
-        fname = f"transcript-{t['number']:03d}.html"
-        data = await transcript.build(channel, f"{g.name} • ticket-{t['number']:03d}", f"Category: {cat['name']} • Owner ID: {t['owner']}")
-        verb = f"A transcript of your ticket in **{g.name}** was requested by {by.mention}" if requested else \
-            f"Your ticket in **{g.name}** has been closed by {by.mention}"
-
-        def view():
-            v = ui.LayoutView(timeout=None)
-            v.add_item(ui.Container(ui.TextDisplay(f"## Ticket Transcript\n-# {verb}\n> **Ticket Category** {cat['name']}"),
-                                    ui.File(media=f"attachment://{fname}")))
-            return v
-        targets = [by] if requested else [x for x in (g.get_member(t["owner"]),) if x]
-        for u in targets:
-            try:
-                data.seek(0)
-                await u.send(view=view(), file=discord.File(data, fname))
-            except discord.HTTPException:
-                pass
+        if not t or t['guild'] != g.id:
+            raise ValueError('Close the ticket before creating a transcript.')
+        if await db.fetchone('SELECT 1 FROM ticket_legacy_archives WHERE channel_id=?', channel.id):
+            return False
         c = await cfg(g.id)
-        log = g.get_channel(c["log"]) if c and c["log"] else None
-        if log:
-            data.seek(0)
-            try:
-                await log.send(view=view(), file=discord.File(data, fname))
-            except discord.HTTPException:
-                pass
+        log = g.get_channel(c['log']) if c and c['log'] else None
+        if not log or log.id == channel.id:
+            raise ValueError('Configure a separate transcript channel first.')
+        category = next((item['name'] for item in await categories(g.id) if item['id'] == t['category']), 'Unknown')
+        fname = f"transcript-{t['number']:03d}.html"
+        data = await transcript.build(channel, f"{g.name} • ticket-{t['number']:03d}", f"Category: {category} • Owner ID: {t['owner']}")
+        view = panel(ui.TextDisplay(f"## Ticket Transcript\n**Ticket Category** {discord.utils.escape_markdown(category)}"), timeout=None)
+        view.add_item(ui.File(media=f"attachment://{fname}"))
+        await log.send(view=view, file=discord.File(data, fname), allowed_mentions=discord.AllowedMentions.none())
+        await db.execute('INSERT OR IGNORE INTO ticket_legacy_archives VALUES (?)', channel.id)
+        return True
 
     async def close(self, channel, by):
         advanced = self.bot.get_cog('TicketPanels')
@@ -1034,13 +1038,29 @@ class Tickets(commands.Cog):
         t = await ticket_row(channel.id)
         if not t:
             return
-        await db.execute("UPDATE tickets SET open=0 WHERE channel_id=?", channel.id)
-        await self.send_transcript(channel, t, by)
-        await asyncio.sleep(5)
-        try:
-            await channel.delete(reason=f"Ticket closed by {by}")
-        except discord.HTTPException:
-            pass
+        async with ticket_open_lock(self.bot, channel.guild.id, t['owner']):
+            if not await ticket_row(channel.id):
+                return
+            owner = channel.guild.get_member(t['owner']) or discord.Object(t['owner'], type=discord.Member)
+            overwrite = channel.overwrites_for(owner)
+            previous = discord.PermissionOverwrite.from_pair(*overwrite.pair())
+            overwrite.view_channel = overwrite.send_messages = False
+            await channel.set_permissions(owner, overwrite=overwrite, reason='Ticket closed')
+            try:
+                await db.execute("UPDATE tickets SET open=0 WHERE channel_id=?", channel.id)
+            except Exception:
+                await channel.set_permissions(owner, overwrite=previous, reason='Ticket close failed')
+                raise
+            try:
+                await self.send_transcript(channel)
+            except (ValueError, discord.HTTPException, OSError):
+                logging.warning('Ticket %s closed without an archive; its channel was retained.', channel.id, exc_info=True)
+                return
+            await asyncio.sleep(5)
+            try:
+                await channel.delete(reason=f"Ticket closed by {by}")
+            except discord.HTTPException:
+                logging.exception('Could not delete the archived ticket channel')
 
     # ---------------- button / menu handler (restart ke baad bhi chalta hai)
     @commands.Cog.listener()
@@ -1062,6 +1082,8 @@ class Tickets(commands.Cog):
                 await self.open_ticket(mi, cat_id, list(zip([q.rstrip("*").strip() for q in qs], vals)))
             fields = [(q.rstrip("*").strip(), None, True, q.endswith("*") or n == 0, None, 1000) for n, q in enumerate(qs[:5])]
             return await i.response.send_modal(TextModal("Open a Ticket" if not cat["questions"] else cat["name"], fields, done))
+        if cid == "tkt:transcript":
+            return await i.response.send_message('Transcripts are posted in the configured channel after closing the ticket.', ephemeral=True)
         t = await ticket_row(i.channel_id)
         if not t:
             return await i.response.send_message("This ticket is already closed.", ephemeral=True)
@@ -1073,14 +1095,8 @@ class Tickets(commands.Cog):
         elif cid == "tkt:close":
             if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):
                 return await i.response.send_message("You can't close this ticket.", ephemeral=True)
-            await i.response.send_message(view=panel(ui.TextDisplay(f"{E.WARN} · Closing this ticket in 5 seconds..."), timeout=None))
+            await i.response.send_message(view=panel(ui.TextDisplay(f"{E.WARN} · Closing this ticket..."), timeout=None))
             await self.close(i.channel, i.user)
-        elif cid == "tkt:transcript":
-            if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):
-                return await i.response.send_message("You can't do that.", ephemeral=True)
-            await i.response.defer(ephemeral=True, thinking=True)
-            await self.send_transcript(i.channel, t, i.user, requested=True)
-            await i.followup.send("Transcript sent to your DMs.", ephemeral=True)
 
 
 async def setup(bot):

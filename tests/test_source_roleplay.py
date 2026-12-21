@@ -88,13 +88,19 @@ class SourceRoleplayTests(unittest.IsolatedAsyncioTestCase):
         ctx = SimpleNamespace(author=alice, guild=guild, send=AsyncMock())
         await cog.act(ctx, 'kiss', bob)
         await cog.act(ctx, 'kiss', bob)
-        self.assertIn('2nd', str(ctx.send.await_args.kwargs['view'].to_components()))
+        card = ctx.send.await_args.kwargs['view'].to_components()[0]['components']
+        self.assertEqual(card[0]['content'], '-# **Alice** kissed **Bob** for the **2nd** time')
+        self.assertEqual(card[-1]['components'][0]['emoji']['name'], '🤍')
         interaction = SimpleNamespace(type=discord.InteractionType.component, guild=guild, user=alice, channel=SimpleNamespace(),
                                       data={'custom_id': 'rpback:3:kiss:1:2'},
                                       response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
                                       followup=SimpleNamespace(send=AsyncMock()))
         await cog.on_interaction(interaction)
-        interaction.response.send_message.assert_awaited_once()
+        refusal = interaction.response.send_message.await_args.kwargs
+        self.assertTrue(refusal['ephemeral'])
+        self.assertFalse(refusal['allowed_mentions'].users)
+        self.assertIn('<@1> · Only <@2> can use these buttons.', str(refusal['view'].to_components()))
+        interaction.response.defer.assert_not_awaited()
         self.assertEqual(await db.fetchone('SELECT count FROM roleplay_counts WHERE guild_id=? AND action=? AND actor_id=? AND target_id=?', 3, 'kiss', 1, 2), (2,))
         interaction.user = bob
         await cog.on_interaction(interaction)

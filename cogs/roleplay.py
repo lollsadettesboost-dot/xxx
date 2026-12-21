@@ -18,7 +18,7 @@ ACTIONS = {
     "evillaugh": ("{a} laughs evilly at {t}", "{a} laughs evilly"), "facepalm": ("{a} facepalms at {t}", "{a} facepalms"),
     "handhold": ("{a} holds {t}'s hand", "{a} wants to hold hands"), "happy": ("{a} is happy with {t}", "{a} is happy"),
     "headbang": ("{a} headbangs with {t}", "{a} headbangs"), "hug": ("{a} hugs {t}", "{a} wants a hug"),
-    "kiss": ("{a} kisses {t}", "{a} wants a kiss"), "laugh": ("{a} laughs at {t}", "{a} laughs"),
+    "kiss": ("{a} kissed {t}", "{a} wants a kiss"), "laugh": ("{a} laughs at {t}", "{a} laughs"),
     "lick": ("{a} licks {t}", "{a} licks"), "love": ("{a} loves {t}", "{a} is feeling the love"),
     "mad": ("{a} is mad at {t}", "{a} is mad"), "nervous": ("{a} is nervous around {t}", "{a} is nervous"),
     "nom": ("{a} noms {t}", "{a} noms"), "nuzzle": ("{a} nuzzles {t}", "{a} nuzzles"),
@@ -93,7 +93,11 @@ class Roleplay(commands.Cog):
         except (TypeError, ValueError):
             return await interaction.response.send_message('This interaction is unavailable.', ephemeral=True)
         if interaction.user.id != target_id:
-            return await interaction.response.send_message('Only the person receiving this action can respond.', ephemeral=True)
+            return await interaction.response.send_message(
+                view=error(f'<@{interaction.user.id}> · Only <@{target_id}> can use these buttons. '
+                           'Run the command to get your own.'),
+                ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+            )
         await interaction.response.defer()
         member = interaction.guild.get_member(actor_id)
         if not member:
