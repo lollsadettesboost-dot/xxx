@@ -17,6 +17,7 @@ from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel, category
 from cogs.tickets import Tickets, is_support
 from cogs.ownerextras import OwnerExtras
 from utils import db
+from utils.ticketclose import ClosedTicket
 from utils.ticketlocks import next_ticket_number, ticket_open_lock
 
 
@@ -506,6 +507,82 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 0)
         self.assertNotIn(200, self.cog.active_channels)
 
+    def close_interaction(self, custom_id='tp:close'):
+        return SimpleNamespace(type=discord.InteractionType.component, guild=self.guild, guild_id=1,
+                               channel_id=200, channel=self.channel, user=self.owner, data={'custom_id': custom_id},
+                               response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                               followup=SimpleNamespace(send=AsyncMock()))
+
+    async def test_old_close_button_closes_uncached_owner_and_uploads_real_transcript(self):
+        await self.add_open_ticket(transcript_id=201)
+        self.guild.get_member = lambda _: None
+        http = SimpleNamespace(edit_channel_permissions=AsyncMock())
+        self.channel._state = SimpleNamespace(http=http)
+
+        async def history(**kwargs):
+            yield SimpleNamespace(content='Ticket discussion', embeds=[], components=[], attachments=[],
+                                  author=SimpleNamespace(bot=False, display_name='Owner', display_avatar=SimpleNamespace(url='')),
+                                  created_at=datetime.datetime.now(datetime.timezone.utc))
+
+        self.channel.history = history
+        captured = []
+
+        async def send(**kwargs):
+            if 'file' in kwargs:
+                self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (0,))
+                file = kwargs['file']
+                self.assertIn(b'Ticket discussion', file.fp.read())
+                captured.append(file)
+
+        self.channels[201] = SimpleNamespace(id=201, send=AsyncMock(side_effect=send))
+        interaction = self.close_interaction()
+        await self.cog.on_interaction(interaction)
+        args = http.edit_channel_permissions.await_args.args
+        self.assertEqual((args[0], args[1], args[4]), (200, 2, 1))
+        self.assertTrue(discord.Permissions(int(args[2])).attach_files)
+        self.assertTrue(discord.Permissions(int(args[3])).view_channel)
+        self.channel.set_permissions.assert_not_awaited()
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].fp.closed)
+        self.assertIn('transcript is in', str(interaction.followup.send.await_args.kwargs['view'].to_components()))
+        self.assertTrue(interaction.followup.send.await_args.kwargs['ephemeral'])
+        self.owner.send.assert_not_awaited()
+
+    async def test_locked_permissions_keep_ticket_open_and_explain_button_and_shortcut(self):
+        await self.add_open_ticket()
+        self.channel.set_permissions.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no')
+        interaction = self.close_interaction()
+        await self.cog.on_interaction(interaction)
+        self.assertIn('Manage Roles', str(interaction.followup.send.await_args.kwargs['view'].to_components()))
+
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        async def invoke(command):
+            await command.callback(self.tickets, ctx)
+        ctx.invoke = AsyncMock(side_effect=invoke)
+        await Tickets.ticket_close_shortcut.callback(self.tickets, ctx)
+        self.assertIn('Manage Roles', str(ctx.send.await_args.kwargs['view'].to_components()))
+        self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (1,))
+        self.assertFalse((await self.cog.ticket(200))[10])
+
+    async def test_basic_close_button_reports_missing_archive_without_deleting(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
+        interaction = self.close_interaction('tkt:close')
+        with self.assertLogs(level='WARNING'):
+            await self.tickets.on_interaction(interaction)
+        self.assertIn('transcript was not posted', str(interaction.followup.send.await_args.kwargs['view'].to_components()))
+        self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (0,))
+        self.channel.delete.assert_not_awaited()
+
+    async def test_rename_failure_does_not_prevent_closed_controls_or_archiving(self):
+        await self.add_open_ticket(transcript_id=201)
+        self.channels[201] = SimpleNamespace(id=201, send=AsyncMock())
+        self.channel.edit.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no')
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))), self.assertLogs(level='ERROR'):
+            result = await self.cog.close(self.channel, self.owner)
+        self.assertIs(result, ClosedTicket.ARCHIVED)
+        self.assertIn('tp:reopen', str(self.channel.send.await_args.kwargs['view'].to_components()))
+
     async def test_new_activity_during_automatic_close_restores_permissions(self):
         await self.add_open_ticket()
         calls = 0
@@ -624,6 +701,22 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum('file' in call.kwargs for call in log.send.await_args_list), 1)
         self.channel.delete.assert_awaited_once()
         self.owner.send.assert_not_awaited()
+
+    async def test_inactivity_respects_configured_delete_delay(self):
+        await self.add_open_ticket(transcript_id=201)
+        data = initial_panel()
+        data['delete_delay'] = 60
+        await db.execute('UPDATE ticket_panels SET data=? WHERE id=1', json.dumps(data))
+        self.channels[201] = SimpleNamespace(id=201, send=AsyncMock())
+        now = int(time.time())
+        with patch('cogs.ticketpanels.time.time', return_value=now), patch(
+            'cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))
+        ):
+            await self.cog.timeout_loop.coro(self.cog)
+            self.channel.delete.assert_not_awaited()
+            self.assertEqual(await db.fetchone('SELECT due FROM ticket_pending_deletions WHERE channel_id=200'), (now + 60,))
+            await self.cog.process_pending_deletions(now + 60)
+        self.channel.delete.assert_awaited_once()
 
     async def test_failed_archive_never_deletes_inactive_ticket(self):
         await self.add_open_ticket(transcript_id=201)
