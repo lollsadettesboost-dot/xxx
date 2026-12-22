@@ -66,12 +66,17 @@ class MoreInfo(commands.Cog):
         lines = [f'`{index}.` <@{user_id}> — **{count}** invites' for index, (user_id, count) in enumerate(rows, 1)]
         await self.send(ctx, 'Invite Leaderboard', '\n'.join(lines) or 'No invite data tracked yet.')
 
-    @commands.command(name='picperms')
+    @commands.command(name='picperms', extras={'usage': 'picperms [user|role] [channel]'})
     @commands.guild_only()
-    async def picperms(self, ctx, target: discord.Member | discord.Role = None):
-        """Show a member or role's permissions in the current channel."""
+    async def picperms(self, ctx, target: discord.Member | discord.Role = None,
+                       channel: discord.abc.GuildChannel = None):
+        """Show a member or role's permissions in a channel you can view."""
         target = target or ctx.author
-        permissions = [name.replace('_', ' ').title() for name, enabled in ctx.channel.permissions_for(target) if enabled]
+        channel = channel or ctx.channel
+        if (not channel.permissions_for(ctx.author).view_channel or
+                not channel.permissions_for(ctx.guild.me).view_channel):
+            return await ctx.send(view=error('Both you and I need permission to view that channel.'))
+        permissions = [name.replace('_', ' ').title() for name, enabled in channel.permissions_for(target) if enabled]
         await self.send(ctx, 'Channel Permissions', ', '.join(permissions) or 'None.')
 
     @commands.command(name='boomer')
