@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import sqlite3
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 import discord
@@ -12,7 +14,7 @@ from utils.ui import sep, error, success, ACCENT
 from utils.banners import banner
 from utils.components import finish, button, row, panel, Owned, TextModal, confirm_view
 from utils import transcript
-from utils.ticketlocks import next_ticket_number, ticket_open_lock
+from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
 
 PLACEHOLDER = "— Ticket category buttons / select menu will appear here —"
 
@@ -543,17 +545,25 @@ class Tickets(commands.Cog):
     @ticket.command(name="reset", extras={"perm": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def t_reset(self, ctx):
-        """Reset the whole ticket system."""
+        """Reset basic ticket configuration while preserving ticket history and advanced panels."""
         async def yes(i):
-            for t in ("ticket_config", "ticket_categories", "ticket_support"):
-                await db.execute(f"DELETE FROM {t} WHERE guild_id=?", i.guild_id)
-            panels_table = await db.fetchone("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_panels'")
-            panels = await db.fetchone("SELECT 1 FROM ticket_panels WHERE guild_id=? LIMIT 1", i.guild_id) if panels_table else None
-            history = await db.fetchone("SELECT 1 FROM ticket_panel_tickets WHERE guild_id=? LIMIT 1", i.guild_id)
-            if not panels and not history:
-                await db.execute("UPDATE ticket_panel_settings SET counter=0 WHERE guild_id=?", i.guild_id)
+            if i.guild_id != ctx.guild.id or not i.user.guild_permissions.manage_guild:
+                return await i.response.send_message('Manage Server permission is required.', ephemeral=True)
+            async with db.transaction() as conn:
+                for table in ("ticket_config", "ticket_categories", "ticket_support"):
+                    await conn.execute(f"DELETE FROM {table} WHERE guild_id=?", (i.guild_id,))
+                async with conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_panels'") as cursor:
+                    panels_table = await cursor.fetchone()
+                panels = None
+                if panels_table:
+                    async with conn.execute("SELECT 1 FROM ticket_panels WHERE guild_id=? LIMIT 1", (i.guild_id,)) as cursor:
+                        panels = await cursor.fetchone()
+                async with conn.execute("SELECT 1 FROM ticket_panel_tickets WHERE guild_id=? LIMIT 1", (i.guild_id,)) as cursor:
+                    history = await cursor.fetchone()
+                if not panels and not history:
+                    await conn.execute("UPDATE ticket_panel_settings SET counter=0 WHERE guild_id=?", (i.guild_id,))
             await finish(i, "Ticket configuration has been reset.", ctx.guild)
-        await ctx.send(view=confirm_view(ctx, "Do you really want to proceed with the reset?", "Confirm Reset", yes))
+        await ctx.send(view=confirm_view(ctx, "Reset basic ticket configuration and support roles? Existing tickets, history and additional panels are kept.", "Confirm Reset", yes))
 
     @ticket.command(name="panelsend", extras={"perm": "Manage Server", "usage": "ticket panelsend [#channel]"})
     @commands.has_permissions(manage_guild=True)
@@ -565,6 +575,8 @@ class Tickets(commands.Cog):
         cats = await categories(ctx.guild.id)
         if not cats:
             return await ctx.send(view=error("No categories found. Run `category add` first."))
+        if len(cats) > 25:
+            return await ctx.send(view=error('At most 25 categories fit in a panel.'))
         channel = channel or (ctx.guild.get_channel(c["panel_channel"]) if c.get("panel_channel") else None) or ctx.channel
         kind = "select" if len(cats) > 5 else c["type"]
         if c["style"] == "embed":
@@ -736,8 +748,13 @@ class Tickets(commands.Cog):
             return
         if not t['claimed']:
             return await ctx.send(view=error('This ticket is not claimed.'))
-        await db.execute('UPDATE tickets SET claimed_by=NULL WHERE channel_id=? AND guild_id=? AND open=1',
-                         ctx.channel.id, ctx.guild.id)
+        async with db.transaction() as connection:
+            cursor = await connection.execute(
+                'UPDATE tickets SET claimed_by=NULL WHERE channel_id=? AND guild_id=? AND open=1 AND claimed_by=?',
+                (ctx.channel.id, ctx.guild.id, t['claimed']))
+            changed = cursor.rowcount
+        if not changed:
+            return await ctx.send(view=error('The ticket claim changed. Please try again.'))
         await ctx.send(view=success('Ticket claim released.'))
 
     @ticket.command(name="status", extras={"perm": "Support Role / Ticket Owner"})
@@ -808,12 +825,30 @@ class Tickets(commands.Cog):
             try:
                 delay = await advanced.delete_ticket(i.channel, i.user)
             except ValueError as exc:
+                started = False
                 return await i.followup.send(str(exc), ephemeral=True)
             except (discord.HTTPException, OSError):
                 return await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
             text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
             await i.followup.send(text, ephemeral=True)
         await ctx.send(view=confirm_view(ctx, 'Archive and delete this ticket?', 'Confirm Delete', yes))
+
+    @ticket.command(name='retrydelete', extras={'perm': 'Support Role'})
+    async def t_retrydelete(self, ctx):
+        """Retry a paused scheduled deletion after fixing its transcript destination."""
+        if not await is_support(ctx.author, ctx.channel.id):
+            return await ctx.send(view=error('Only support staff can retry ticket deletion.'))
+        advanced = self.bot.get_cog('TicketPanels')
+        if not advanced or not await advanced.is_advanced(ctx.channel.id):
+            return await ctx.send(view=error('This is not an advanced ticket.'))
+        async with db.transaction() as connection:
+            cursor = await connection.execute(
+                'UPDATE ticket_pending_deletions SET attempts=0,last_error=NULL,due=? WHERE channel_id=? AND guild_id=? AND attempts>=5',
+                (int(time.time()), ctx.channel.id, ctx.guild.id))
+            changed = cursor.rowcount
+        if not changed:
+            return await ctx.send(view=error('There is no paused deletion for this ticket.'))
+        await ctx.send(view=success('Deletion retry scheduled.'))
 
     @ticket.command(name="close", extras={"perm": "Support Role / Ticket Owner"})
     async def t_close(self, ctx):
@@ -832,8 +867,15 @@ class Tickets(commands.Cog):
     async def t_rename(self, ctx, *, name: str):
         """Rename this ticket."""
         if await self._in_ticket(ctx, advanced_staff_only=True):
-            await ctx.channel.edit(name=name)
-            await ctx.send(view=success(f"Ticket renamed to **{name}**."))
+            if not 1 <= len(name) <= 100:
+                return await ctx.send(view=error('Choose a name between 1 and 100 characters.'))
+            try:
+                await ctx.channel.edit(name=name)
+            except discord.HTTPException:
+                return await ctx.send(view=error('Could not rename the ticket.'))
+            safe_name = discord.utils.escape_mentions(discord.utils.escape_markdown(name))
+            await ctx.send(view=success(f"Ticket renamed to **{safe_name}**."),
+                           allowed_mentions=discord.AllowedMentions.none())
 
     @ticket.command(name="move", extras={"perm": "Support Role", "usage": "ticket move <category>"})
     async def t_move(self, ctx, *, category: discord.CategoryChannel):
@@ -855,15 +897,29 @@ class Tickets(commands.Cog):
     @ticket.command(name="transfer", extras={"perm": "Support Role", "usage": "ticket transfer <@user>"})
     async def t_transfer(self, ctx, user: discord.Member):
         """Transfer the claim to another staff member."""
-        if not await self._in_ticket(ctx) or not await is_support(ctx.author, ctx.channel.id):
+        t = await self._in_ticket(ctx)
+        if not t or not await is_support(ctx.author, ctx.channel.id):
             return
         advanced = self.bot.get_cog('TicketPanels')
         if advanced and not await advanced.claims_enabled(ctx.channel.id):
             return await ctx.send(view=error('Claims are disabled for this ticket panel.'))
         if not await is_support(user, ctx.channel.id):
             return await ctx.send(view=error('Choose a support staff member.'))
-        await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", user.id, ctx.channel.id)
-        await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
+        async with db.transaction() as connection:
+            cursor = await connection.execute(
+                'UPDATE tickets SET claimed_by=? WHERE channel_id=? AND guild_id=? AND open=1 AND claimed_by IS ?',
+                (user.id, ctx.channel.id, ctx.guild.id, t['claimed']))
+            changed = cursor.rowcount
+        if not changed:
+            return await ctx.send(view=error('The ticket claim changed. Please try again.'))
+        try:
+            await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
+        except discord.HTTPException:
+            async with db.transaction() as connection:
+                await connection.execute('UPDATE tickets SET claimed_by=? WHERE channel_id=? AND guild_id=? AND open=1 AND claimed_by=?',
+                                         (t['claimed'], ctx.channel.id, ctx.guild.id, user.id))
+            logging.exception('Could not update ticket permissions during claim transfer')
+            return await ctx.send(view=error('Could not transfer the ticket. Check my channel permissions.'))
         await ctx.send(view=panel(ui.TextDisplay(f"{user.mention}\nThis ticket has been transferred to {user.mention}."), timeout=None))
 
     @ticket.command(name="adduser", aliases=["add"], extras={"perm": "Support Role", "usage": "ticket adduser <@user>"})
@@ -884,9 +940,10 @@ class Tickets(commands.Cog):
         t = await self._in_ticket(ctx, advanced_staff_only=True)
         if not t:
             return
-        advanced = self.bot.get_cog('TicketPanels')
-        if advanced and await advanced.is_advanced(ctx.channel.id) and user.id in (t['owner'], ctx.guild.me.id):
+        if user.id in (t['owner'], ctx.guild.me.id):
             return await ctx.send(view=error('Choose a member other than the ticket owner or bot.'))
+        if ctx.author.id == t['owner'] and await is_support(user, ctx.channel.id):
+            return await ctx.send(view=error('Only staff can remove another support member.'))
         await ctx.channel.set_permissions(user, overwrite=None)
         await ctx.send(view=success(f"{user.mention} has been removed from the ticket."))
 
@@ -976,8 +1033,8 @@ class Tickets(commands.Cog):
         cat = next((x for x in await categories(g.id) if x["id"] == cat_id), None)
         if not c or not cat:
             return await i.followup.send("This ticket category no longer exists.", ephemeral=True)
-        existing = await db.fetchone("SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1", g.id, i.user.id)
-        if existing and g.get_channel(existing[0]):
+        existing = await open_ticket_channels(g, i.user.id)
+        if existing:
             return await i.followup.send(f"You already have an open ticket: <#{existing[0]}>", ephemeral=True)
         num = await next_ticket_number(self.bot, g.id)
         ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -989,7 +1046,14 @@ class Tickets(commands.Cog):
         parent = g.get_channel(c["parent"]) if c["parent"] else None
         ch = await g.create_text_channel(f"ticket-{num:03d}", overwrites=ow, category=parent if isinstance(parent, discord.CategoryChannel) else None,
                                          topic=f"Ticket of {i.user} ({i.user.id}) • {cat['name']}")
-        await db.execute("INSERT INTO tickets (channel_id, guild_id, owner_id, number, category_id) VALUES (?, ?, ?, ?, ?)", ch.id, g.id, i.user.id, num, cat_id)
+        try:
+            await db.execute("INSERT INTO tickets (channel_id, guild_id, owner_id, number, category_id) VALUES (?, ?, ?, ?, ?)", ch.id, g.id, i.user.id, num, cat_id)
+        except sqlite3.Error:
+            try:
+                await ch.delete(reason='Ticket could not be saved')
+            except discord.HTTPException:
+                logging.exception('Could not remove unsaved ticket channel %s', ch.id)
+            raise
         parts = [ui.TextDisplay(f"## {cat['emoji'] or '🎫'} {cat['name']}\nHello {i.user.mention}, support will be with you shortly.\n-# Ticket #{num:03d}")]
         if answers:
             parts += [sep(), ui.TextDisplay("### Information Provided by User\n" + "\n".join(f"**{q}**\n{a or '—'}" for q, a in answers))]
@@ -1006,9 +1070,13 @@ class Tickets(commands.Cog):
         advanced = self.bot.get_cog('TicketPanels')
         if advanced and not await advanced.claims_enabled(channel.id):
             return await send(view=error('Claims are disabled for this ticket panel.'))
-        if t["claimed"]:
-            return await send(view=error(f"This ticket is already claimed by <@{t['claimed']}>."))
-        await db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", member.id, channel.id)
+        async with db.transaction() as connection:
+            cursor = await connection.execute(
+                "UPDATE tickets SET claimed_by=? WHERE channel_id=? AND open=1 AND claimed_by IS NULL",
+                (member.id, channel.id))
+            changed = cursor.rowcount
+        if not changed:
+            return await send(view=error('This ticket is already claimed or closed.'))
         await send(view=panel(ui.TextDisplay(f"<@{t['owner']}>\nYour ticket has been claimed by {member.mention}\nPlease be patient!"), timeout=None))
 
     async def send_transcript(self, channel):
@@ -1055,6 +1123,11 @@ class Tickets(commands.Cog):
                 await self.send_transcript(channel)
             except (ValueError, discord.HTTPException, OSError):
                 logging.warning('Ticket %s closed without an archive; its channel was retained.', channel.id, exc_info=True)
+                try:
+                    await channel.send('Ticket closed, but the transcript failed. Staff: fix the log channel and use `ticket transcript`.',
+                                       allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    logging.warning('Could not notify staff about the transcript failure for ticket %s.', channel.id)
                 return
             await asyncio.sleep(5)
             try:
@@ -1071,7 +1144,12 @@ class Tickets(commands.Cog):
         if not cid.startswith("tkt:"):
             return
         if cid in ("tkt:select",) or cid.startswith("tkt:open:"):
-            cat_id = int(i.data["values"][0]) if cid == "tkt:select" else int(cid.split(":")[2])
+            try:
+                cat_id = int(i.data["values"][0]) if cid == "tkt:select" else int(cid.split(":")[2])
+                if not 0 < cat_id <= 2**63 - 1:
+                    raise ValueError('Invalid category.')
+            except (ValueError, IndexError, KeyError, TypeError):
+                return await i.response.send_message('Invalid ticket category.', ephemeral=True)
             cat = next((x for x in await categories(i.guild_id) if x["id"] == cat_id), None)
             if not cat:
                 return await i.response.send_message("This ticket category no longer exists.", ephemeral=True)
@@ -1079,7 +1157,11 @@ class Tickets(commands.Cog):
 
             async def done(mi, vals):
                 await mi.response.defer(ephemeral=True, thinking=True)
-                await self.open_ticket(mi, cat_id, list(zip([q.rstrip("*").strip() for q in qs], vals)))
+                try:
+                    await self.open_ticket(mi, cat_id, list(zip([q.rstrip("*").strip() for q in qs], vals)))
+                except (discord.HTTPException, OSError, sqlite3.Error):
+                    logging.exception('Basic ticket creation failed')
+                    await mi.followup.send('Could not complete ticket creation. Contact staff before retrying.', ephemeral=True)
             fields = [(q.rstrip("*").strip(), None, True, q.endswith("*") or n == 0, None, 1000) for n, q in enumerate(qs[:5])]
             return await i.response.send_modal(TextModal("Open a Ticket" if not cat["questions"] else cat["name"], fields, done))
         if cid == "tkt:transcript":

@@ -13,11 +13,11 @@ from contextlib import asynccontextmanager
 import discord
 from discord.ext import commands
 from discord.ext.commands.view import StringView
-from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel
+from cogs.ticketpanels import PanelWizard, TicketPanels, initial_panel, category_version
 from cogs.tickets import Tickets, is_support
 from cogs.ownerextras import OwnerExtras
 from utils import db
-from utils.ticketlocks import next_ticket_number
+from utils.ticketlocks import next_ticket_number, ticket_open_lock
 
 
 class Member:
@@ -97,7 +97,7 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
                                       response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
         with patch.object(self.cog, 'open_ticket', AsyncMock()) as opened:
             await self.cog.on_interaction(interaction)
-        opened.assert_awaited_once_with(interaction, panel_id, 0)
+        opened.assert_awaited_once_with(interaction, panel_id, 0, expected_version=category_version(initial_panel()))
 
     async def test_unsigned_imported_id_manages_and_deletes_the_stored_panel(self):
         panel_id = -4200000000000000000
@@ -198,6 +198,21 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(components[0]['accent_color'])
             self.assertEqual([part['type'] for part in components[0]['components']], [10])
             self.assertEqual(components[1]['components'][0]['type'], 2 if mode == 'buttons' else 3)
+
+    async def test_old_category_button_is_rejected_after_reordering(self):
+        data = initial_panel()
+        data['categories'] = [{'name': 'Help', 'emoji': ''}, {'name': 'Sales', 'emoji': ''}]
+        custom_id = self.cog.panel_view(1, data).to_components()[1]['components'][0]['custom_id']
+        data['categories'].reverse()
+        await db.execute('UPDATE ticket_panels SET data=? WHERE id=?', json.dumps(data), 1)
+        interaction = SimpleNamespace(type=discord.InteractionType.component, guild=self.guild,
+                                      data={'custom_id': custom_id},
+                                      response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                                      followup=SimpleNamespace(send=AsyncMock()))
+        with patch.object(self.cog, 'open_ticket', AsyncMock()) as opened:
+            await self.cog.on_interaction(interaction)
+        opened.assert_not_awaited()
+        self.assertIn('panel changed', interaction.response.send_message.await_args.args[0])
 
     async def test_imported_panel_does_not_need_embed_permission(self):
         panel_id = -4200000000000000000
@@ -368,6 +383,64 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         values = await asyncio.gather(*(next_ticket_number(self.bot, 1) for _ in range(5)))
         self.assertEqual(sorted(values), [6, 7, 8, 9, 10])
 
+    async def test_independent_bots_allocate_distinct_numbers(self):
+        bots = [SimpleNamespace() for _ in range(5)]
+        values = await asyncio.gather(*(next_ticket_number(bot, 1) for bot in bots))
+        self.assertEqual(sorted(values), [6, 7, 8, 9, 10])
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_config WHERE guild_id=?', 1))[0], 10)
+        self.assertEqual((await db.fetchone('SELECT counter FROM ticket_panel_settings WHERE guild_id=?', 1))[0], 10)
+
+    async def test_ticket_open_lock_serializes_independent_bot_instances(self):
+        entered, release, second_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def first():
+            async with ticket_open_lock(SimpleNamespace(), 1, 2):
+                entered.set()
+                await release.wait()
+        async def second():
+            await entered.wait()
+            async with ticket_open_lock(SimpleNamespace(), 1, 2):
+                second_entered.set()
+        a, b = asyncio.create_task(first()), asyncio.create_task(second())
+        await entered.wait()
+        await asyncio.sleep(0.1)
+        self.assertFalse(second_entered.is_set())
+        release.set()
+        await asyncio.gather(a, b)
+        self.assertTrue(second_entered.is_set())
+
+    async def test_uncached_ticket_is_counted_when_fetch_is_unavailable(self):
+        await self.add_open_ticket()
+        self.channels.clear()
+        self.assertEqual(await self.cog.open_tickets(self.guild, 2), [200])
+        self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 1)
+
+    async def test_confirmed_missing_ticket_is_closed_without_removing_history(self):
+        await self.add_open_ticket()
+        self.channels.clear()
+        response = SimpleNamespace(status=404, reason='Not Found')
+        self.guild.fetch_channel = AsyncMock(side_effect=discord.NotFound(response, 'Unknown Channel'))
+        self.assertEqual(await self.cog.open_tickets(self.guild, 2), [])
+        self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 0)
+        self.assertEqual((await db.fetchone('SELECT closed FROM ticket_panel_tickets WHERE channel_id=?', 200))[0], 1)
+
+    async def test_only_one_concurrent_claim_succeeds(self):
+        await self.add_open_ticket()
+        stale = {'owner': 2, 'claimed': None}
+        first, second = Member(7, self.guild), Member(8, self.guild)
+        send_first, send_second = AsyncMock(), AsyncMock()
+        await asyncio.gather(self.tickets.claim(self.channel, first, stale, send_first),
+                             self.tickets.claim(self.channel, second, stale, send_second))
+        self.assertIn((await db.fetchone('SELECT claimed_by FROM tickets WHERE channel_id=?', 200))[0], (7, 8))
+        responses = str(send_first.await_args.kwargs['view'].to_components()) + str(send_second.await_args.kwargs['view'].to_components())
+        self.assertEqual(responses.count('already claimed or closed'), 1)
+
+    async def test_basic_owner_cannot_remove_bot(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,category_id) VALUES (?,?,?,?,?)', 200, 1, 2, 6, 1)
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
+        await Tickets.t_removeuser.callback(self.tickets, ctx, self.guild.me)
+        self.channel.set_permissions.assert_not_awaited()
+        self.assertIn('other than the ticket owner or bot', str(ctx.send.await_args.kwargs['view'].to_components()))
+
     async def test_owner_can_set_shared_counter(self):
         ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
         owner_cog = OwnerExtras(self.bot)
@@ -382,6 +455,7 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_reset_resets_legacy_counter_without_advanced_panels(self):
         await db.execute('DELETE FROM ticket_panels WHERE guild_id=?', 1)
         await next_ticket_number(self.bot, 1)
+        self.owner.guild_permissions.manage_guild = True
         ctx = SimpleNamespace(author=self.owner, guild=self.guild, send=AsyncMock())
         await Tickets.t_reset.callback(self.tickets, ctx)
         view = ctx.send.await_args.kwargs['view']
@@ -390,6 +464,37 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
                                       message=SimpleNamespace(delete=AsyncMock()), channel=SimpleNamespace(send=AsyncMock()))
         await button.callback(interaction)
         self.assertEqual((await db.fetchone('SELECT counter FROM ticket_panel_settings WHERE guild_id=?', 1))[0], 0)
+
+    async def test_reset_rechecks_manager_permission(self):
+        self.owner.guild_permissions.manage_guild = True
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, send=AsyncMock())
+        await Tickets.t_reset.callback(self.tickets, ctx)
+        button = next(item for item in ctx.send.await_args.kwargs['view'].walk_children() if getattr(item, 'label', None) == 'Confirm Reset')
+        self.owner.guild_permissions.manage_guild = False
+        interaction = SimpleNamespace(user=self.owner, guild_id=1,
+                                      response=SimpleNamespace(send_message=AsyncMock()))
+        await button.callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+        self.assertIsNotNone(await db.fetchone('SELECT 1 FROM ticket_config WHERE guild_id=?', 1))
+
+    async def test_scheduled_deletion_stops_after_repeated_failures_and_can_retry(self):
+        await self.add_open_ticket()
+        await db.execute('UPDATE tickets SET open=0 WHERE channel_id=?', 200)
+        await db.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=?', 200)
+        await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)', 200, 1, 0)
+        self.owner.guild_permissions.manage_guild = True
+        for now in (0, 900, 1800, 2700, 3600):
+            with patch.object(self.cog, 'transcript', AsyncMock(side_effect=ValueError('missing transcript channel'))):
+                with self.assertLogs(level='ERROR'):
+                    await self.cog.process_pending_deletions(now)
+        row = await db.fetchone('SELECT attempts,due FROM ticket_pending_deletions WHERE channel_id=?', 200)
+        self.assertEqual(row, (5, 2**63 - 1))
+        self.channel.delete.assert_not_awaited()
+        self.assertIn('deletion paused', self.channel.send.await_args.args[0])
+        ctx = SimpleNamespace(author=self.owner, channel=self.channel, guild=self.guild, send=AsyncMock())
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        await Tickets.t_retrydelete.callback(self.tickets, ctx)
+        self.assertEqual((await db.fetchone('SELECT attempts FROM ticket_pending_deletions WHERE channel_id=?', 200))[0], 0)
 
     async def test_close_without_transcript_keeps_channel_and_permissions(self):
         await self.add_open_ticket()
