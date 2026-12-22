@@ -1,6 +1,7 @@
 """Additional ticket panels with separate support teams and inactivity handling."""
 import asyncio
 import datetime
+import hashlib
 import io
 import inspect
 import json
@@ -17,12 +18,14 @@ from discord.ext import commands, tasks
 from cogs.tickets import is_support
 from utils import db, transcript
 from utils.components import TextModal, send_confirm
-from utils.ticketlocks import next_ticket_number, ticket_open_lock
+from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
 from utils.legacy_ticket import legacy_panel_id
 from utils.ui import ACCENT, box, error, neutral_box, success
 
 STYLES = {'primary': discord.ButtonStyle.primary, 'secondary': discord.ButtonStyle.secondary,
           'success': discord.ButtonStyle.success, 'danger': discord.ButtonStyle.danger}
+MAX_DELETION_ATTEMPTS = 5
+PAUSED_DELETION_DUE = 2**63 - 1
 
 
 def initial_panel():
@@ -32,6 +35,12 @@ def initial_panel():
             'auto_pin': False, 'claims': True, 'delete_delay': 0,
             'name_format': 'number', 'padding': 4, 'placeholder': 'Choose a ticket category', 'mode': 'auto',
             'welcome_message': 'Hello {user}, support will be with you shortly.'}
+
+
+def category_version(data):
+    """Bind a published control to its category ordering and labels."""
+    encoded = json.dumps(data.get('categories', []), ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
 
 
 def parse_delay(value):
@@ -440,6 +449,12 @@ class TicketPanels(commands.Cog):
             settings_columns = {row[1] for row in await cursor.fetchall()}
         if 'log_channel' not in settings_columns:
             await db.conn.execute('ALTER TABLE ticket_panel_settings ADD COLUMN log_channel INTEGER')
+        async with db.conn.execute('PRAGMA table_info(ticket_pending_deletions)') as cursor:
+            pending_columns = {row[1] for row in await cursor.fetchall()}
+        if 'attempts' not in pending_columns:
+            await db.conn.execute('ALTER TABLE ticket_pending_deletions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
+        if 'last_error' not in pending_columns:
+            await db.conn.execute('ALTER TABLE ticket_pending_deletions ADD COLUMN last_error TEXT')
         await db.conn.commit()
         self.conn = await db.open_connection()
         rows = await db.fetchall('SELECT channel_id,closed FROM ticket_panel_tickets')
@@ -544,14 +559,15 @@ class TicketPanels(commands.Cog):
     def panel_view(self, panel_id, data):
         action = ui.ActionRow()
         categories = data['categories']
+        version = category_version(data)
         if categories and (data.get('mode') == 'dropdown' or (data.get('mode', 'auto') == 'auto' and len(categories) > 5)):
             options = [discord.SelectOption(label=item['name'], value=str(index), emoji=item['emoji'] or None)
                        for index, item in enumerate(categories)]
-            action.add_item(ui.Select(custom_id=f'tp:select:{panel_id}', placeholder=data.get('placeholder') or 'Choose a ticket category', options=options))
+            action.add_item(ui.Select(custom_id=f'tp:select:{panel_id}:{version}', placeholder=data.get('placeholder') or 'Choose a ticket category', options=options))
         elif categories:
             for index, item in enumerate(categories):
                 action.add_item(ui.Button(label=item['name'], emoji=item['emoji'] or None,
-                                          style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:{index}'))
+                                          style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:{index}:{version}'))
         else:
             action.add_item(ui.Button(label=data['label'] or None, emoji=data['emoji'] or None,
                                       style=STYLES[data['style']], custom_id=f'tp:open:{panel_id}:0'))
@@ -583,8 +599,7 @@ class TicketPanels(commands.Cog):
         return not data or data.get('claims', True)
 
     async def open_tickets(self, guild, owner_id, exclude=None):
-        rows = await db.fetchall('SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND open=1', guild.id, owner_id)
-        return [cid for (cid,) in rows if cid != exclude and guild.get_channel(cid)]
+        return await open_ticket_channels(guild, owner_id, exclude=exclude)
 
     async def log_event(self, channel, row, action, actor):
         try:
@@ -703,11 +718,13 @@ class TicketPanels(commands.Cog):
     async def next_number(self, guild_id):
         return await next_ticket_number(self.bot, guild_id)
 
-    async def open_ticket(self, interaction, panel_id, category_index):
+    async def open_ticket(self, interaction, panel_id, category_index, expected_version=None):
         guild = interaction.guild
         data = await self.panel(guild.id, panel_id)
         if not data:
             return await interaction.followup.send('This panel no longer exists.', ephemeral=True)
+        if expected_version is not None and category_version(data) != expected_version:
+            return await interaction.followup.send('This panel changed. Ask an administrator to send it again.', ephemeral=True)
         categories = data['categories']
         if category_index < 0 or (categories and category_index >= len(categories)) or (not categories and category_index != 0):
             return await interaction.followup.send('That category no longer exists.', ephemeral=True)
@@ -917,7 +934,7 @@ class TicketPanels(commands.Cog):
 
     async def _delete_closed(self, channel, by, row, delay=0):
         if delay:
-            await db.execute('INSERT INTO ticket_pending_deletions VALUES (?,?,?)',
+            await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)',
                              channel.id, row[0], int(time.time()) + delay)
             return delay
         await channel.delete(reason=f'Ticket deleted by {by}')
@@ -933,6 +950,7 @@ class TicketPanels(commands.Cog):
         for channel_id, guild_id in rows:
             guild = self.bot.get_guild(guild_id)
             if not guild:
+                await self.record_deletion_failure(channel_id, now, 'server unavailable')
                 continue
             async with self.lock_for(channel_id):
                 if not await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=? AND due<=?', channel_id, now):
@@ -941,7 +959,7 @@ class TicketPanels(commands.Cog):
                     channel = guild.get_channel(channel_id)
                     if not channel:
                         if not hasattr(guild, 'fetch_channel'):
-                            continue
+                            raise ValueError('channel lookup unavailable')
                         try:
                             channel = await guild.fetch_channel(channel_id)
                         except discord.NotFound:
@@ -955,9 +973,25 @@ class TicketPanels(commands.Cog):
                         await self.conn.execute('DELETE FROM tickets WHERE channel_id=?', (channel_id,))
                     self.known_channels.discard(channel_id)
                     self.active_channels.discard(channel_id)
-                except Exception:
+                except Exception as exc:
                     logging.exception('Could not complete scheduled ticket deletion')
-                    await db.execute('UPDATE ticket_pending_deletions SET due=? WHERE channel_id=?', now + 900, channel_id)
+                    attempts = await self.record_deletion_failure(channel_id, now, type(exc).__name__)
+                    channel = guild.get_channel(channel_id)
+                    if attempts == MAX_DELETION_ATTEMPTS and channel:
+                        try:
+                            await channel.send('Scheduled deletion paused after repeated failures. Staff can fix the issue and use `ticket retrydelete`.',
+                                               allowed_mentions=discord.AllowedMentions.none())
+                        except discord.HTTPException:
+                            logging.warning('Could not notify staff about paused deletion for ticket %s', channel_id)
+
+    async def record_deletion_failure(self, channel_id, now, reason):
+        async with db.transaction() as connection:
+            await connection.execute('UPDATE ticket_pending_deletions SET attempts=attempts+1, last_error=?, '
+                                     'due=CASE WHEN attempts+1>=? THEN ? ELSE ? END WHERE channel_id=?',
+                                     (reason, MAX_DELETION_ATTEMPTS, PAUSED_DELETION_DUE, now + 900, channel_id))
+            async with connection.execute('SELECT attempts FROM ticket_pending_deletions WHERE channel_id=?', (channel_id,)) as cursor:
+                row = await cursor.fetchone()
+        return row[0] if row else 0
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction):
@@ -979,9 +1013,11 @@ class TicketPanels(commands.Cog):
                     raise ValueError('Invalid panel.')
             except (ValueError, TypeError, OverflowError):
                 return await interaction.response.send_message('This panel is unavailable.', ephemeral=True)
+            if data.get('categories'):
+                return await interaction.response.send_message('This older panel must be sent again before opening a category.', ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
-                await self.open_ticket(interaction, panel_id, index)
+                await self.open_ticket(interaction, panel_id, index, expected_version=category_version(data))
             except Exception:
                 logging.exception('Could not open legacy ticket panel')
                 await interaction.followup.send('Could not open the ticket.', ephemeral=True)
@@ -1006,11 +1042,22 @@ class TicketPanels(commands.Cog):
             try:
                 panel_id = int(parts[2])
                 index = int(parts[3]) if parts[1] == 'open' else int(interaction.data['values'][0])
+                version_index = 4 if parts[1] == 'open' else 3
+                if len(parts) not in (version_index, version_index + 1):
+                    raise ValueError
+                version = parts[version_index] if len(parts) > version_index else None
             except (ValueError, IndexError, KeyError, TypeError):
                 return await interaction.response.send_message('Invalid ticket panel.', ephemeral=True)
+            data = await self.panel(interaction.guild.id, panel_id)
+            if not data:
+                return await interaction.response.send_message('This panel no longer exists.', ephemeral=True)
+            if data.get('categories') and version is None:
+                return await interaction.response.send_message('This older panel must be sent again before opening a category.', ephemeral=True)
+            if version is not None and version != category_version(data):
+                return await interaction.response.send_message('This panel changed. Ask an administrator to send it again.', ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
-                await self.open_ticket(interaction, panel_id, index)
+                await self.open_ticket(interaction, panel_id, index, expected_version=version or category_version(data))
             except Exception:
                 logging.exception('Could not open advanced ticket')
                 await interaction.followup.send('Could not open the ticket.', ephemeral=True)
@@ -1076,6 +1123,7 @@ class TicketPanels(commands.Cog):
                     text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
                     await i.followup.send(text, ephemeral=True)
                 except ValueError as exc:
+                    started = False
                     await i.followup.send(str(exc), ephemeral=True)
                 except Exception:
                     logging.exception('Could not archive and delete advanced ticket')
@@ -1165,7 +1213,7 @@ class TicketPanels(commands.Cog):
                 try:
                     if await self._close(channel, guild.me, automatic=True) and await self.destination(row):
                         if await db.fetchone('SELECT 1 FROM ticket_panel_tickets WHERE channel_id=? AND archived=1', channel_id):
-                            await db.execute('INSERT OR IGNORE INTO ticket_pending_deletions VALUES (?,?,?)',
+                            await db.execute('INSERT OR IGNORE INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)',
                                              channel_id, guild_id, now)
                 except Exception:
                     logging.exception('Could not close inactive advanced ticket')

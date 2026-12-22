@@ -445,14 +445,17 @@ class PreferenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                       followup=SimpleNamespace(send=AsyncMock()))
         with patch.object(ticket, 'open_ticket', new=AsyncMock()) as opened:
             await ticket.on_interaction(interaction)
-            opened.assert_awaited_once_with(interaction, panel_id, 0)
+            opened.assert_not_awaited()
+            self.assertIn('must be sent again', interaction.response.send_message.await_args.args[0])
             interaction.data['custom_id'] = 'ticket_create:100:1:default'
             await ticket.on_interaction(interaction)
-            opened.assert_awaited_with(interaction, legacy_panel_id(100, 1), 0)
+            from cogs.ticketpanels import category_version
+            opened.assert_awaited_once_with(interaction, legacy_panel_id(100, 1), 0,
+                                            expected_version=category_version(await ticket.panel(100, legacy_panel_id(100, 1))))
             interaction.guild.id = 101
             await ticket.on_interaction(interaction)
-            self.assertEqual(opened.await_count, 2)
-            interaction.response.send_message.assert_awaited_once()
+            self.assertEqual(opened.await_count, 1)
+            self.assertEqual(interaction.response.send_message.await_count, 2)
         restored['name'] = 'Changed locally'
         await db.execute('UPDATE ticket_panels SET data=? WHERE id=?', json.dumps(restored), panel_id)
         await db.execute('UPDATE ticket_panel_settings SET no_response=?,counter=? WHERE guild_id=?', 90, 45, 100)

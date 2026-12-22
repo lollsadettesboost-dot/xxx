@@ -3,6 +3,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 import re
 import time
 import zipfile
@@ -185,6 +186,9 @@ class Capture(commands.Cog):
         self.media_semaphore = asyncio.Semaphore(3)
         self.pending = {}
         self.raw_mode = bool(getattr(bot, '_enable_debug_events', False))
+        self.record_arguments = os.getenv('CAPTURE_RECORD_COMMAND_ARGUMENTS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        if not self.raw_mode:
+            LOG.warning('Raw capture unavailable; newer components may be omitted')
         self.active_channels = {}
         self.seen_messages = {}
         self.raw_queue = asyncio.Queue(maxsize=RAW_QUEUE_LIMIT)
@@ -205,6 +209,7 @@ class Capture(commands.Cog):
           id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, kind TEXT NOT NULL,
           message_id INTEGER, created INTEGER NOT NULL, payload TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS capture_events_session_id ON capture_events(session_id, id);
         CREATE TABLE IF NOT EXISTS capture_messages (
           session_id INTEGER NOT NULL, message_id INTEGER NOT NULL, snapshot TEXT NOT NULL,
           PRIMARY KEY(session_id, message_id)
@@ -221,6 +226,7 @@ class Capture(commands.Cog):
           id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
           kind TEXT NOT NULL, created INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS capture_issues_session_id ON capture_issues(session_id, id);
         ''')
         await db.conn.commit()
         async with db.transaction() as conn:
@@ -422,7 +428,7 @@ class Capture(commands.Cog):
             if record[2]:
                 return await ctx.send(view=error('That capture is already recording.'))
             used = await db.fetchone('SELECT event_count,json_bytes FROM capture_sessions WHERE id=?', record[0])
-            if used[0] >= EVENT_LIMIT or used[1] >= JSON_LIMIT:
+            if record[5] == 'limit reached' or used[0] >= EVENT_LIMIT or used[1] >= JSON_LIMIT:
                 return await ctx.send(view=error('This capture is full. Start a new one.'))
             if await db.fetchone('SELECT 1 FROM capture_sessions WHERE channel_id=? AND active=1', ctx.channel.id):
                 return await ctx.send(view=error('Another capture is already active in this channel.'))
@@ -635,25 +641,41 @@ class Capture(commands.Cog):
     async def append(self, ident, kind, mid, data):
         encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
         size = len(encoded.encode('utf-8'))
+        stopped = None
         async with self.lock:
             async with db.transaction() as conn:
-                async with conn.execute('SELECT active,event_count,json_bytes FROM capture_sessions WHERE id=?', (ident,)) as cursor:
+                async with conn.execute('SELECT active,event_count,json_bytes,guild_id,channel_id FROM capture_sessions WHERE id=?', (ident,)) as cursor:
                     row = await cursor.fetchone()
                 if not row or not row[0]:
                     return False
                 if row[1] >= EVENT_LIMIT or row[2] + size > JSON_LIMIT:
+                    now = int(time.time())
                     await conn.execute("UPDATE capture_sessions SET active=0,stopped=?,reason='limit reached' WHERE id=?",
-                                       (int(time.time()), ident))
-                    return False
-                await conn.execute('INSERT INTO capture_events (session_id,kind,message_id,created,payload) VALUES (?,?,?,?,?)',
-                                   (ident, kind, mid, int(time.time()), encoded))
-                await conn.execute('UPDATE capture_sessions SET event_count=event_count+1,json_bytes=json_bytes+? WHERE id=?',
-                                   (size, ident))
-                if kind in ('create', 'update'):
-                    await conn.execute('INSERT INTO capture_messages VALUES (?,?,?) ON CONFLICT(session_id,message_id) '
-                                       'DO UPDATE SET snapshot=excluded.snapshot', (ident, mid, encoded))
-                elif kind == 'delete':
-                    await conn.execute('DELETE FROM capture_messages WHERE session_id=? AND message_id=?', (ident, mid))
+                                       (now, ident))
+                    await conn.execute('INSERT INTO capture_issues (session_id,kind,created) VALUES (?,?,?)',
+                                       (ident, 'capture limit reached; last event was not recorded', now))
+                    stopped = (row[3], row[4])
+                else:
+                    await conn.execute('INSERT INTO capture_events (session_id,kind,message_id,created,payload) VALUES (?,?,?,?,?)',
+                                       (ident, kind, mid, int(time.time()), encoded))
+                    await conn.execute('UPDATE capture_sessions SET event_count=event_count+1,json_bytes=json_bytes+? WHERE id=?',
+                                       (size, ident))
+                    if kind in ('create', 'update'):
+                        await conn.execute('INSERT INTO capture_messages VALUES (?,?,?) ON CONFLICT(session_id,message_id) '
+                                           'DO UPDATE SET snapshot=excluded.snapshot', (ident, mid, encoded))
+                    elif kind == 'delete':
+                        await conn.execute('DELETE FROM capture_messages WHERE session_id=? AND message_id=?', (ident, mid))
+        if stopped:
+            self.forget_session(stopped, ident)
+            guild = self.bot.get_guild(stopped[0])
+            channel = guild.get_channel_or_thread(stopped[1]) if guild else None
+            if channel and callable(getattr(channel, 'send', None)):
+                try:
+                    await channel.send(f'Capture #{ident} stopped: its storage limit was reached and the last event was not saved. Start a new capture.',
+                                       allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    LOG.warning('Could not notify channel that capture %s reached its limit', ident)
+            return False
         return True
 
     async def active_for(self, guild, channel):
@@ -766,7 +788,13 @@ class Capture(commands.Cog):
         if not isinstance(content, str) or not content.startswith(prefix):
             return False
         command = content[len(prefix):].strip().split(maxsplit=1)
-        return bool(command) and command[0].casefold() != 'capture'
+        # Developer commands can contain host credentials; use a manual marker for target commands with these names.
+        return bool(command) and command[0].casefold() not in {'capture', 'dev', 'devjsk'}
+
+    def command_content(self, content, prefix):
+        if self.record_arguments:
+            return content
+        return prefix + content[len(prefix):].strip().split(maxsplit=1)[0]
 
     @commands.Cog.listener()
     async def on_socket_raw_receive(self, raw):
@@ -807,6 +835,8 @@ class Capture(commands.Cog):
                     seen.add(message_id)
                 elif author_id != owner_id or not self.is_owner_command(data.get('content'), prefix):
                     return
+                else:
+                    data = {**data, 'content': self.command_content(data['content'], prefix)}
             elif kind in ('MESSAGE_REACTION_ADD', 'MESSAGE_REACTION_REMOVE'):
                 if int(data.get('user_id', 0)) != owner_id or int(data.get('message_id', 0)) not in seen:
                     return
@@ -974,7 +1004,7 @@ class Capture(commands.Cog):
             if self.is_owner_command(message.content, prefix):
                 command = {'id': str(message.id), 'author_id': str(message.author.id),
                            'channel_id': str(message.channel.id), 'timestamp': message.created_at.isoformat(),
-                           'content': message.content, '_capture': {'source': 'normalized'}}
+                           'content': self.command_content(message.content, prefix), '_capture': {'source': 'normalized'}}
                 if await self.append(record[0], 'command', message.id, command):
                     await self.queue_media(record[0], command)
             return

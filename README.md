@@ -136,7 +136,13 @@ Da sapere:
 
 <!-- coderabbit-ai-generated-section:v1:6a2d76b51c3e1e367ad86f49ed4c54cee44887c7ece0dcc5a66e79cc5e030b8b -->
 
-- Ticket: configura il canale dei transcript con `ticket log` o nel pannello. Il bot pubblica il file HTML nel canale configurato dopo la chiusura. Lo staff può riprovare con `ticket transcript`. Se il transcript non è stato archiviato, il canale del ticket viene conservato.
+- Ticket: configura il canale dei transcript con `ticket log` o nel pannello. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fdf54b0e2ffc1f6fa0fe83fba5dbae084444d0812aa874f411376eac388bf793 -->
+
+Il bot pubblica il file HTML nel canale configurato dopo la chiusura. Lo staff può riprovare con `ticket transcript`. Se il transcript non è stato archiviato, il canale del ticket viene conservato. Se la cancellazione programmata fallisce cinque volte, viene sospesa: dopo aver corretto il problema, lo staff può usare `ticket retrydelete` nel ticket. I pannelli avanzati con categorie pubblicati prima di questo aggiornamento vanno inviati di nuovo; anche i pulsanti importati del vecchio formato con categorie richiedono un nuovo invio.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
@@ -225,7 +231,13 @@ kick, ban, unban, tempban (auto unban), softban, mute, unmute, warn, warnings, c
 
 <!-- coderabbit-ai-generated-section:v1:7f1fcb8683eb8b567373f97c0cc3e7ab48992d0651a7ef09fefeb56a8f54fa56 -->
 
-Il proprietario del bot può usare `,capture start <ID bot>` nel canale di prova. Per un prefisso diverso da quello di Liability, usa `,capture start <ID bot> <prefisso>`. Esegui tu i comandi del bot osservato: i tuoi messaggi con quel prefisso vengono registrati automaticamente. Usa `,capture mark <azione>` per annotare una pressione di pulsante o un altro passaggio. Per salvare lo stato attuale di un messaggio pubblico ancora visibile nel canale, usa `,capture snapshot <ID o link messaggio>` durante una sessione attiva. Lo snapshot non recupera gli stati precedenti.
+Il proprietario del bot può usare `,capture start <ID bot>` nel canale di prova. Per un prefisso diverso da quello di Liability, usa `,capture start <ID bot> <prefisso>`. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ea0654f6f3bb8d7679f347fea2040233a73dd881588e1f88b1178556ab667a40 -->
+
+Esegui tu i comandi del bot osservato: Capture salva automaticamente il nome del comando. Per includere anche gli argomenti, imposta `CAPTURE_RECORD_COMMAND_ARGUMENTS=true` e riavvia il bot; gli argomenti possono contenere dati sensibili. I comandi `dev` e `devjsk` sono esclusi: usa `capture mark` per annotare manualmente quelli del bot osservato.
+
+<!-- /coderabbit-ai-generated:v1 --> Usa `,capture mark <azione>` per annotare una pressione di pulsante o un altro passaggio. Per salvare lo stato attuale di un messaggio pubblico ancora visibile nel canale, usa `,capture snapshot <ID o link messaggio>` durante una sessione attiva. Lo snapshot non recupera gli stati precedenti.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

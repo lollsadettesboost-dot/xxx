@@ -423,6 +423,38 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results.count(True), 1)
         saved = await self.cog.session(self.ctx, sid)
         self.assertEqual((saved[2], saved[3], saved[5]), (0, 1, 'limit reached'))
+        issues = await db.fetchall('SELECT kind FROM capture_issues WHERE session_id=?', sid)
+        self.assertEqual(issues, [('capture limit reached; last event was not recorded',)])
+        await Capture.resume.callback(self.cog, self.ctx, sid)
+        self.assertFalse((await self.cog.session(self.ctx, sid))[2])
+
+    async def test_developer_commands_are_not_saved_in_either_mode(self):
+        sid = await self.begin()
+        for content in (',dev sh secret', ',DeV py secret', ',devjsk token'):
+            await self.cog.on_message(self.message(author=self.owner, content=content))
+        self.assertEqual(await db.fetchall('SELECT kind FROM capture_events WHERE session_id=?', sid), [])
+        await self.enable_raw()
+        for n, content in enumerate((',dev sh secret', ',DeV py secret', ',devjsk token'), 1):
+            await self.cog.on_socket_raw_receive(self.gateway_message(n, self.owner.id, content))
+        await self.cog.raw_queue.join()
+        self.assertEqual(await db.fetchall('SELECT kind FROM capture_events WHERE session_id=?', sid), [])
+
+    async def test_command_arguments_are_private_by_default_and_opt_in(self):
+        sid = await self.begin()
+        self.cog.record_arguments = False
+        await self.cog.on_message(self.message(ident=201, author=self.owner, content=',help sensitive'))
+        payload = json.loads((await db.fetchone('SELECT payload FROM capture_events WHERE session_id=?', sid))[0])
+        self.assertEqual(payload['content'], ',help')
+        self.cog.record_arguments = True
+        await self.cog.on_message(self.message(ident=202, author=self.owner, content=',help details'))
+        rows = await db.fetchall('SELECT payload FROM capture_events WHERE session_id=? ORDER BY id', sid)
+        self.assertEqual(json.loads(rows[1][0])['content'], ',help details')
+        await self.enable_raw()
+        self.cog.record_arguments = False
+        await self.cog.on_socket_raw_receive(self.gateway_message(203, self.owner.id, ',help secret'))
+        await self.cog.raw_queue.join()
+        rows = await db.fetchall('SELECT payload FROM capture_events WHERE session_id=? ORDER BY id', sid)
+        self.assertEqual(json.loads(rows[2][0])['content'], ',help')
 
     async def test_export_to_owner_private_and_respects_channel(self):
         sid = await self.begin()
