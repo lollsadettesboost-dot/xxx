@@ -2,7 +2,6 @@
 import asyncio
 import datetime
 import hashlib
-import io
 import inspect
 import json
 import logging
@@ -18,6 +17,7 @@ from discord.ext import commands, tasks
 from cogs.tickets import is_support
 from utils import db, transcript
 from utils.components import TextModal, send_confirm
+from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, close_result_view, owner_overwrite, set_owner_overwrite
 from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
 from utils.legacy_ticket import legacy_panel_id
 from utils.ui import ACCENT, box, error, neutral_box, success
@@ -809,13 +809,15 @@ class TicketPanels(commands.Cog):
         if not target or not hasattr(target, 'send'):
             raise ValueError('The transcript channel is unavailable.')
         title = f'{channel.guild.name} · ticket-{row[3]:04d}'
-        data = await transcript.build(channel, title, f'Category: {row[4]} · Owner ID: {row[1]}')
-        payload = data.getvalue()
         filename = f'transcript-{channel.id}.html'
         view = box(ui.TextDisplay(f'### Ticket Transcript\nTicket **#{row[3]:04d}** · {discord.utils.escape_markdown(row[4])}'))
         view.add_item(ui.File(media=f'attachment://{filename}'))
-        await target.send(view=view, file=discord.File(io.BytesIO(payload), filename=filename),
-                          allowed_mentions=discord.AllowedMentions.none())
+        with await transcript.build(channel, title, f'Category: {row[4]} · Owner ID: {row[1]}') as data:
+            attachment = discord.File(data, filename=filename)
+            try:
+                await target.send(view=view, file=attachment, allowed_mentions=discord.AllowedMentions.none())
+            finally:
+                attachment.close()
 
         await db.execute('UPDATE ticket_panel_tickets SET archived=1 WHERE channel_id=?', channel.id)
         return True
@@ -830,31 +832,34 @@ class TicketPanels(commands.Cog):
 
     async def _close(self, channel, by, automatic=False):
         row = await self.ticket(channel.id)
-        if not row or row[10]:
-            raise ValueError('This ticket is already closed.')
+        if not row or row[0] != channel.guild.id:
+            raise TicketCloseError('This is not a recognized ticket.')
+        if row[10]:
+            raise TicketCloseError('This ticket is already closed.')
         if automatic:
             no_response, inactivity = await self.settings(row[0])
             if not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
                 return False
-        owner = channel.guild.get_member(row[1]) or discord.Object(row[1], type=discord.Member)
-        overwrite = channel.overwrites_for(owner)
-        previous = discord.PermissionOverwrite.from_pair(*overwrite.pair())
+        owner, previous = owner_overwrite(channel, row[1])
+        overwrite = discord.PermissionOverwrite.from_pair(*previous.pair())
         overwrite.view_channel = False
         overwrite.send_messages = False
-        await channel.set_permissions(owner, overwrite=overwrite, reason='Ticket closed')
+        await set_owner_overwrite(channel, row[1], owner, overwrite, reason='Ticket closed')
         try:
             if automatic:
                 current = await self.ticket(channel.id)
                 if not current or current[8] != row[8] or not self.inactivity_reason(current, int(time.time()), no_response, inactivity):
-                    await channel.set_permissions(owner, overwrite=previous, reason='Ticket activity resumed')
+                    await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
+                                              reason='Ticket activity resumed')
                     return False
             async with self.transaction():
                 await self.conn.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=?', (channel.id,))
                 await self.conn.execute('UPDATE tickets SET open=0 WHERE channel_id=?', (channel.id,))
         except Exception:
             try:
-                await channel.set_permissions(owner, overwrite=previous, reason='Ticket close failed')
-            except discord.HTTPException:
+                await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
+                                          reason='Ticket close failed')
+            except Exception:
                 logging.exception('Could not restore ticket permissions after close failure')
             raise
         self.active_channels.discard(channel.id)
@@ -863,16 +868,21 @@ class TicketPanels(commands.Cog):
             closed_parent = await resolve_channel(channel.guild, data.get('closed_parent'))
             options = {'category': closed_parent, 'sync_permissions': False} if isinstance(closed_parent, discord.CategoryChannel) else {}
             await channel.edit(name=f'closed-{row[3]:04d}', reason='Ticket closed', **options)
+        except Exception:
+            logging.exception('Ticket closed, but its channel could not be moved or renamed')
+        try:
             await channel.send(view=self.controls(closed=True), allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             logging.exception('Ticket closed, but its controls could not be posted')
         await self.log_event(channel, row, 'Closed', by)
         try:
-            if await self.destination(row):
-                await self.transcript(channel)
+            await self.transcript(channel)
+            return ClosedTicket.ARCHIVED
+        except ValueError as exc:
+            logging.warning('Ticket %s closed without a transcript: %s', channel.id, exc)
         except Exception:
             logging.exception('Ticket closed, but its transcript could not be posted')
-        return True
+        return ClosedTicket.RETAINED
 
     async def reopen(self, channel, by=None):
         row = await self.ticket(channel.id)
@@ -890,15 +900,18 @@ class TicketPanels(commands.Cog):
                 if len(existing) >= data.get('max_open', 1):
                     raise ValueError('The member already has another open ticket.')
                 owner = channel.guild.get_member(row[1])
-                if not owner:
-                    raise ValueError('The ticket owner is no longer in this server.')
+                if owner is None:
+                    try:
+                        owner = await channel.guild.fetch_member(row[1])
+                    except discord.NotFound as exc:
+                        raise TicketCloseError('The ticket owner is no longer in this server.') from exc
                 overwrite = channel.overwrites_for(owner)
                 previous = discord.PermissionOverwrite.from_pair(*overwrite.pair())
                 overwrite.view_channel = True
                 overwrite.send_messages = True
                 overwrite.read_message_history = True
                 overwrite.attach_files = True
-                await channel.set_permissions(owner, overwrite=overwrite, reason='Ticket reopened')
+                await set_owner_overwrite(channel, row[1], owner, overwrite, reason='Ticket reopened')
                 now = int(time.time())
                 try:
                     async with self.transaction():
@@ -906,8 +919,9 @@ class TicketPanels(commands.Cog):
                         await self.conn.execute('UPDATE tickets SET open=1 WHERE channel_id=?', (channel.id,))
                 except Exception:
                     try:
-                        await channel.set_permissions(owner, overwrite=previous, reason='Ticket reopen failed')
-                    except discord.HTTPException:
+                        await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
+                                                  reason='Ticket reopen failed')
+                    except Exception:
                         logging.exception('Could not restore ticket permissions after reopen failure')
                     raise
                 self.active_channels.add(channel.id)
@@ -1084,13 +1098,8 @@ class TicketPanels(commands.Cog):
             if interaction.user.id != row[1] and not staff:
                 return await interaction.response.send_message('You cannot do that in this ticket.', ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
-            try:
-                await self.close(interaction.channel, interaction.user)
-                text = 'Ticket closed.'
-                await interaction.followup.send(text, ephemeral=True)
-            except Exception:
-                logging.exception('Advanced ticket action failed')
-                await interaction.followup.send('The ticket action could not be completed.', ephemeral=True)
+            ok, outcome = await close_or_report(self.close, interaction.channel, interaction.user)
+            await interaction.followup.send(view=close_result_view(ok, outcome), ephemeral=True)
             return
         if parts[1] == 'reopen':
             if not staff:
@@ -1117,8 +1126,8 @@ class TicketPanels(commands.Cog):
                 if started or i.user.id != interaction.user.id or not await is_support(i.user, i.channel_id):
                     return await i.response.send_message('This action is unavailable.', ephemeral=True)
                 started = True
-                await i.response.defer(ephemeral=True, thinking=True)
                 try:
+                    await i.response.defer(ephemeral=True, thinking=True)
                     delay = await self.delete_ticket(i.channel, i.user)
                     text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
                     await i.followup.send(text, ephemeral=True)
@@ -1126,6 +1135,7 @@ class TicketPanels(commands.Cog):
                     started = False
                     await i.followup.send(str(exc), ephemeral=True)
                 except Exception:
+                    started = False
                     logging.exception('Could not archive and delete advanced ticket')
                     await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
             button.callback = confirm
@@ -1211,10 +1221,12 @@ class TicketPanels(commands.Cog):
                 if not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
                     continue
                 try:
-                    if await self._close(channel, guild.me, automatic=True) and await self.destination(row):
-                        if await db.fetchone('SELECT 1 FROM ticket_panel_tickets WHERE channel_id=? AND archived=1', channel_id):
-                            await db.execute('INSERT OR IGNORE INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)',
-                                             channel_id, guild_id, now)
+                    if await self._close(channel, guild.me, automatic=True) is ClosedTicket.ARCHIVED:
+                        data = await self.ticket_panel_config(row)
+                        delay = data.get('delete_delay', 0)
+                        due = int(time.time()) + delay if delay else now
+                        await db.execute('INSERT OR IGNORE INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)',
+                                         channel_id, guild_id, due)
                 except Exception:
                     logging.exception('Could not close inactive advanced ticket')
                     await db.execute('UPDATE ticket_panel_tickets SET retry_after=? WHERE channel_id=?', int(time.time()) + 900, channel_id)
