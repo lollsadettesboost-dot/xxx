@@ -25,7 +25,13 @@ Il link d'invito ("Invite Me") viene generato da solo a partire dal token. Varia
 
 Da sapere:
 - **Musica:** serve un server Lavalink v4 raggiungibile (`LAVALINK_URI`, `LAVALINK_PASSWORD`). Senza, il bot parte lo stesso e tutto il resto funziona, ma i comandi musicali no.
-- **Server piccoli:** di default il bot esce dai server con 30 membri o meno. Per provarlo in un server piccolo imposta `MIN_GUILD_MEMBERS=0`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:616788a69d0098574cf8724b849e3f9c7ef92c8455d703bb873b165092f674dc -->
+
+- **Server piccoli:** il bot può restare nel server indipendentemente dal numero di membri.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Owner:** senza `OWNER_IDS` il proprietario e' chi possiede l'applicazione sul Developer Portal.
 - **Comandi `dev py/sh/sql`:** eseguono codice sul server. Per disattivarli imposta `ENABLE_DEV_EXEC=false`.
 
@@ -69,7 +75,13 @@ Da sapere:
 ## Phase 11: stats + about + welcome/leave DM (videos ke hisaab se)
 - `stats` ab server dashboard hai (image card): 4 tab (Messages / Overview / Activity / Membership) + period select (1D, 7D, 1M, 3M). Data `cogs/serverstats.py` khud track karta hai (messages, joins/leaves, voice) - bot add hone ke baad se count shuru hota hai. Card `utils/statscard.py` banata hai.
 - `about`: LIABILITY banner, Latency/Uptime/Users/Servers, select se About / Instances / Credits pages, Invite Me + Support buttons. Credits mein Developer = `DEVELOPER_ID` (.env, default tumhari ID).
-- Welcome aur "30 members" wale DM ab LIABILITY banner image ke saath (`assets/banners/liability.png`).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8a871501ff6c7f214eabc358adae4ab9cf2e41aff38f2e769a7d3827b9383182 -->
+
+- Il messaggio di benvenuto usa il banner Liability (`assets/banners/liability.png`).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Phase 10: Banner titles + naye setup panels
 - `assets/banners/` mein 7 banner images: selfrole, ticket, staff, automod, leveling, greet, farewell (spaced text ki jagah). Naya banner = `assets/banners/<name>.png` rakho aur panel mein `banner("<name>")` lagao.
@@ -91,7 +103,13 @@ Da sapere:
 - Voicemaster: red "Not Configured" card; bot features do not require a Premium subscription.
 
 <!-- /coderabbit-ai-generated:v1 -->
-- music.py, events.py (30 members rule), emojis.py: tumhari v3 wali
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:59bf261572faa96a46144a7ee37abe21eb234583d5064ef638260b00c8daf5a8 -->
+
+- music.py, events.py e emojis.py.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Phase 8: Music (Lavalink), Misc, LastFm — sab 357 commands complete
 - Music: ek main Lavalink v4 node (.env: LAVALINK_URI, LAVALINK_PASSWORD), wavelink 3. Spotify ke liye Lavalink pe LavaSrc plugin, YouTube ke liye youtube-source plugin.

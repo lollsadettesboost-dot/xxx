@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import discord
 
-from cogs.events import welcome_view, small_server_view
+from cogs.events import welcome_view
 from utils.banners import _names
 from utils.branding import update_identity
 from utils import db
@@ -74,7 +74,6 @@ class BrandingTests(unittest.IsolatedAsyncioTestCase):
         guild = SimpleNamespace(name='example')
         welcome = welcome_view(bot, guild)
         self.assertEqual(_names(welcome), ['liability'])
-        self.assertEqual(_names(small_server_view(bot)), ['liability'])
         self.assertNotIn('/help', str(welcome.to_components()))
 
 
