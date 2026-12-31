@@ -129,7 +129,10 @@ async def send_confirm(ctx, question: str, confirm_label: str, on_confirm, cance
     no = ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
 
     async def cancel(i):
-        await finish(i, cancel_text, ctx.guild)
+        if getattr(getattr(i.message, 'flags', None), 'ephemeral', False):
+            await i.response.edit_message(embed=qembed(cancel_text, ctx.guild), view=None)
+        else:
+            await finish(i, cancel_text, ctx.guild)
 
     yes.callback, no.callback = s.guard(on_confirm), s.guard(cancel)
     v.add_item(yes)
