@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import os
 import tempfile
 import unittest
@@ -32,6 +33,22 @@ def guild(ident, roles, channels):
         create_role=AsyncMock(), create_category=AsyncMock(), create_text_channel=AsyncMock(), create_voice_channel=AsyncMock())
 
 
+@asynccontextmanager
+async def temporary_db():
+    previous = os.getcwd()
+    with tempfile.TemporaryDirectory() as directory:
+        os.chdir(directory)
+        await db.init()
+        try:
+            yield
+        finally:
+            await db.conn.close()
+            db.conn = None
+            db.DB_PATH = db.DEFAULT_DB_PATH
+            db.release_use_lock()
+            os.chdir(previous)
+
+
 class CloneTests(unittest.IsolatedAsyncioTestCase):
     async def test_panel_routes_all_actions_to_existing_commands(self):
         bot = SimpleNamespace(is_owner=AsyncMock(return_value=True))
@@ -58,19 +75,93 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.run.await_count, len(scenarios))
 
     async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
-        def hook(name, kind=1, avatar=None):
-            return discord.Webhook.from_state({'id': '100', 'type': kind, 'name': name, 'avatar': avatar,
-                                               'token': 'private-source-token'}, SimpleNamespace(http=SimpleNamespace(
-                token=None, _HTTPClient__session=None, proxy_auth=None, proxy=None)))
+        async with temporary_db():
+            raw = [
+                {'id': '100', 'name': 'Journal', 'type': 1, 'avatar': 'abc', 'token': 'private-source-token'},
+                {'id': '101', 'name': 'Follower', 'type': 2},
+                {'id': '102', 'name': 'Application', 'type': 3},
+            ]
+            source = SimpleNamespace(id=1, _state=SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=raw))))
+            target = SimpleNamespace(id=2, webhooks=AsyncMock(return_value=[]),
+                                     create_webhook=AsyncMock(return_value=SimpleNamespace(id=1000)))
+            cog = Clone(None)
+            await cog.cog_load()
+            with patch.object(discord.Asset, 'read', AsyncMock(return_value=b'avatar')):
+                result = await cog.copy_webhooks(source, target)
+            self.assertEqual((result.created, result.skipped, result.failed), (1, 2, 0))
+            target.create_webhook.assert_awaited_once_with(name='Journal', avatar=b'avatar', reason='Webhook configuration clone')
 
-        source = SimpleNamespace(webhooks=AsyncMock(return_value=[
-            hook('Journal', avatar='abc'), hook('Existing'), hook('Follower', 2), hook('Application', 3), hook('Journal'),
-        ]))
-        target = SimpleNamespace(webhooks=AsyncMock(return_value=[hook('Existing')]), create_webhook=AsyncMock())
-        with patch.object(discord.Asset, 'read', AsyncMock(return_value=b'avatar')):
+    async def test_webhook_identity_survives_rename_and_skips_incoming_application(self):
+        async with temporary_db():
+            metadata = [{'id': '100', 'type': 1, 'name': 'Journal', 'token': 'do-not-copy'},
+                        {'id': '101', 'type': 1, 'name': 'Application', 'application_id': '200'}]
+            source = SimpleNamespace(id=5, _state=SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=metadata))))
+            target_hook = SimpleNamespace(id=500, name='Journal')
+            target = SimpleNamespace(id=6, webhooks=AsyncMock(side_effect=[[], [target_hook]]),
+                                     create_webhook=AsyncMock(return_value=target_hook))
+            first = Clone(None)
+            await first.cog_load()
+            result = await first.copy_webhooks(source, target)
+            self.assertEqual((result.created, result.present, result.skipped, result.failed), (1, 0, 1, 0))
+            metadata[0]['name'] = 'Renamed'
             result = await Clone(None).copy_webhooks(source, target)
-        self.assertEqual(result, (1, 4, 0))
-        target.create_webhook.assert_awaited_once_with(name='Journal', avatar=b'avatar', reason='Webhook configuration clone')
+            self.assertEqual((result.created, result.present, result.skipped, result.failed), (0, 1, 1, 0))
+            target.create_webhook.assert_awaited_once()
+
+    async def test_webhook_partial_failure_continues_and_releases_rejected_reservation(self):
+        async with temporary_db():
+            bad = discord.HTTPException(SimpleNamespace(status=400, reason='Bad Request'), 'unsupported')
+            payload = [{'id': '100', 'type': 1, 'name': 'Bad'}, {'id': '101', 'type': 1, 'name': 'Good'}]
+            source = SimpleNamespace(id=5, _state=SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=payload))))
+            new = SimpleNamespace(id=500)
+            target = SimpleNamespace(id=6, webhooks=AsyncMock(return_value=[]),
+                                     create_webhook=AsyncMock(side_effect=[bad, new]))
+            cog = Clone(None)
+            await cog.cog_load()
+            result = await cog.copy_webhooks(source, target)
+            self.assertEqual((result.created, result.failed), (1, 1))
+            self.assertIn('Discord rejected', result.summary())
+            self.assertIsNone(await db.fetchone('SELECT 1 FROM clone_webhook_map WHERE source_hook=100'))
+
+    async def test_media_checkpoint_survives_a_new_cog(self):
+        async with temporary_db():
+            attachment = SimpleNamespace(url='https://cdn.discordapp.com/a/test.png?ex=first', filename='test.png', size=20)
+            message = SimpleNamespace(id=42, attachments=[attachment], embeds=[], content='')
+            async def history(**kwargs):
+                yield message
+            target = SimpleNamespace(id=100, guild=SimpleNamespace(filesize_limit=100), send=AsyncMock())
+            source = SimpleNamespace(id=50, history=history)
+            cog = Clone(None)
+            await cog.cog_load()
+            with patch('cogs.clone.fetch_public', AsyncMock(return_value=b'image')):
+                for signature in ('first', 'second'):
+                    cog.media_access = AsyncMock(return_value=True)
+                    attachment.url = f'https://cdn.discordapp.com/a/test.png?ex={signature}'
+                    await cog.copy_media(source, target, 1, 'x', asyncio.Event())
+                    cog = Clone(None)
+            target.send.assert_awaited_once()
+
+    async def test_uncertain_media_send_is_not_replayed_after_restart(self):
+        async with temporary_db():
+            attachment = SimpleNamespace(url='https://cdn.discordapp.com/a/test.png', filename='test.png', size=20)
+            message = SimpleNamespace(id=42, attachments=[attachment], embeds=[], content='')
+            async def history(**kwargs):
+                yield message
+            source = SimpleNamespace(id=50, history=history)
+            target = SimpleNamespace(id=100, guild=SimpleNamespace(filesize_limit=100),
+                                     send=AsyncMock(side_effect=asyncio.TimeoutError()))
+            cog = Clone(None)
+            await cog.cog_load()
+            with patch('cogs.clone.fetch_public', AsyncMock(return_value=b'image')):
+                for _ in range(2):
+                    cog.media_access = AsyncMock(return_value=True)
+                    self.assertEqual(await cog.copy_media(source, target, 1, 'x', asyncio.Event()),
+                                     (0, 0, 1, False))
+                    cog = Clone(None)
+            target.send.assert_awaited_once()
 
     async def test_copies_category_into_existing_target_category(self):
         source_category = Channel(30, 'Source', discord.ChannelType.category)
@@ -108,6 +199,129 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(target_default, target.create_category.await_args.kwargs['overwrites'])
         self.assertIn(target_role, target.create_text_channel.await_args.kwargs['overwrites'])
         self.assertIs(target_category, target.create_text_channel.await_args.kwargs['category'])
+
+    async def test_category_clones_only_used_roles_in_source_order(self):
+        default, low, high, unused = [Role(i, str(i)) for i in (1, 2, 3, 4)]
+        cat = Channel(30, 'Category', discord.ChannelType.category)
+        ch = Channel(31, 'General', discord.ChannelType.text, 30, {
+            low: discord.PermissionOverwrite(view_channel=True),
+            high: discord.PermissionOverwrite(send_messages=False),
+        })
+        source = guild(1, [default, low, high, unused], [cat, ch])
+        target = guild(10, [Role(10, '@everyone')], [])
+        low_copy, high_copy = Role(20, '2'), Role(21, '3')
+        target.create_role.side_effect = [low_copy, high_copy]
+        target.me = SimpleNamespace(top_role=SimpleNamespace(position=5), guild_permissions=discord.Permissions(administrator=True))
+        target.edit_role_positions = AsyncMock()
+        target.create_category.return_value = Channel(40, 'Category', discord.ChannelType.category)
+        counts, issues, _ = await Clone(None).copy_structure(source, target, 30)
+        self.assertEqual(counts, [2, 1, 1])
+        self.assertFalse(issues)
+        self.assertEqual(target.edit_role_positions.await_args.kwargs['positions'], {low_copy: 1, high_copy: 2})
+
+    async def test_maps_same_bot_managed_role_and_skips_only_unmapped_allows(self):
+        default, bot_role, absent = Role(1, 'default'), Role(2, 'Bot', managed=True), Role(3, 'Absent', managed=True)
+        bot_role.tags = SimpleNamespace(bot_id=99)
+        match = Role(20, 'Different label', managed=True)
+        match.tags = SimpleNamespace(bot_id=99)
+        ch = Channel(31, 'General', discord.ChannelType.text, overwrites={
+            bot_role: discord.PermissionOverwrite(view_channel=False),
+            absent: discord.PermissionOverwrite(send_messages=True),
+        })
+        source = guild(1, [default, bot_role, absent], [ch])
+        target = guild(10, [Role(10, 'default'), match], [])
+        counts, issues, _ = await Clone(None).copy_structure(source, target)
+        self.assertEqual(counts, [0, 0, 1])
+        self.assertEqual(len(issues), 1)
+        self.assertIs(target.create_text_channel.await_args.kwargs['overwrites'][match].view_channel, False)
+
+    async def test_server_copy_reports_in_dm_and_continues_after_channel_failure(self):
+        permissions = discord.Permissions(manage_channels=True, manage_roles=True)
+        actor = SimpleNamespace(id=99, guild_permissions=permissions, send=AsyncMock())
+        actor.send.return_value.edit = AsyncMock()
+        source = SimpleNamespace(id=1, name='Source', me=actor, fetch_member=AsyncMock(return_value=actor))
+        target = SimpleNamespace(id=2, name='Target', me=actor, fetch_member=AsyncMock(return_value=actor))
+        guilds = {1: source, 2: target}
+        bot = SimpleNamespace(get_guild=guilds.get, is_owner=AsyncMock(return_value=True))
+        ctx = SimpleNamespace(author=actor, send=AsyncMock())
+        interaction = SimpleNamespace(user=actor, response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                                      followup=SimpleNamespace(send=AsyncMock()), message=SimpleNamespace(edit=AsyncMock()))
+        source_ch = Channel(20, 'First', discord.ChannelType.text)
+        second_ch = Channel(21, 'Second', discord.ChannelType.text)
+        target_ch = Channel(30, 'First', discord.ChannelType.text)
+        second_target = Channel(31, 'Second', discord.ChannelType.text)
+        cog = Clone(bot)
+        cog.copy_structure = AsyncMock(return_value=([0, 0, 0], [], [(source_ch, target_ch), (second_ch, second_target)]))
+        cog.media_access = AsyncMock(return_value=True)
+        cog.copy_media = AsyncMock(side_effect=[discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no'),
+                                               (1, 0, 0, False)])
+        with patch('cogs.clone.send_confirm', new_callable=AsyncMock) as confirm:
+            await cog.confirm_clone(ctx, 1, 2, None, {'messages'})
+            await confirm.await_args.args[3](interaction)
+        self.assertEqual(cog.copy_media.await_count, 2)
+        actor.send.assert_awaited_once()
+        actor.send.return_value.edit.assert_awaited_once()
+        interaction.message.edit.assert_not_awaited()
+
+    async def test_stop_prevents_structure_writes(self):
+        source = guild(1, [Role(1, 'default')], [Channel(31, 'General', discord.ChannelType.text)])
+        target = guild(10, [Role(10, 'default')], [])
+        stop = asyncio.Event()
+        stop.set()
+        await Clone(None).copy_structure(source, target, stop=stop)
+        target.create_text_channel.assert_not_awaited()
+
+    async def test_creates_forum_and_stage_channels(self):
+        forum = Channel(31, 'Forum', discord.ChannelType.forum)
+        stage = Channel(32, 'Stage', discord.ChannelType.stage_voice)
+        stage.bitrate, stage.user_limit = 128000, 13
+        source = guild(1, [Role(1, 'default')], [forum, stage])
+        target = guild(10, [Role(10, 'default')], [])
+        target.create_forum = AsyncMock(return_value=Channel(51, 'Forum', discord.ChannelType.forum))
+        target.create_stage_channel = AsyncMock(return_value=Channel(52, 'Stage', discord.ChannelType.stage_voice))
+        counts, issues, _ = await Clone(None).copy_structure(source, target)
+        self.assertEqual(counts, [0, 0, 2])
+        self.assertFalse(issues)
+        self.assertEqual(target.create_stage_channel.await_args.kwargs['bitrate'], target.bitrate_limit)
+        target.create_forum.assert_awaited_once()
+
+    async def test_destination_missing_member_allow_is_omitted_but_deny_is_not(self):
+        class Missing:
+            id = 123
+        missing = Missing()
+        allow = Channel(31, 'Allow', discord.ChannelType.text, overwrites={missing: discord.PermissionOverwrite(view_channel=True)})
+        deny = Channel(32, 'Deny', discord.ChannelType.text, overwrites={missing: discord.PermissionOverwrite(view_channel=False)})
+        source = guild(1, [Role(1, 'default')], [allow, deny])
+        target = guild(10, [Role(10, 'default')], [])
+        target.fetch_member = AsyncMock(side_effect=discord.NotFound(SimpleNamespace(status=404, reason='Not Found'), 'missing'))
+        counts, issues, _ = await Clone(None).copy_structure(source, target)
+        self.assertEqual(counts, [0, 0, 1])
+        self.assertEqual(len(issues), 2)
+        target.create_text_channel.assert_awaited_once()
+
+    async def test_bot_keeps_access_when_everyone_is_denied(self):
+        class BotMember:
+            guild_permissions = discord.Permissions(view_channel=True, manage_channels=True, send_messages=True)
+        default = Role(1, 'default')
+        source = guild(1, [default], [Channel(31, 'Private', discord.ChannelType.text,
+                       overwrites={default: discord.PermissionOverwrite(view_channel=False)})])
+        target = guild(10, [Role(10, 'default')], [])
+        target.me = BotMember()
+        counts, issues, _ = await Clone(None).copy_structure(source, target)
+        self.assertEqual(counts, [0, 0, 1])
+        self.assertFalse(issues)
+        overwrites = target.create_text_channel.await_args.kwargs['overwrites']
+        self.assertIs(overwrites[target.default_role].view_channel, False)
+        self.assertIs(overwrites[target.me].view_channel, True)
+
+    async def test_news_falls_back_when_feature_is_absent(self):
+        source = guild(1, [Role(1, 'default')], [Channel(31, 'news', discord.ChannelType.news)])
+        target = guild(10, [Role(10, 'default')], [])
+        target.features = []
+        counts, issues, _ = await Clone(None).copy_structure(source, target)
+        self.assertEqual(counts, [0, 0, 1])
+        self.assertFalse(target.create_text_channel.await_args.kwargs['news'])
+        self.assertTrue(issues)
 
     async def test_unmapped_overwrite_never_falls_back_to_everyone(self):
         source_default, private = Role(1, '@everyone'), Role(2, 'Private', 1024, managed=True)

@@ -53,9 +53,9 @@ class PublicResolver(aiohttp.abc.AbstractResolver):
         await self.delegate.close()
 
 
-async def fetch_public(url, limit=8_000_000, user_agent=None):
+async def fetch_public(url, limit=8_000_000, user_agent=None, *, timeout_seconds=15):
     resolver = PublicResolver()
-    timeout = aiohttp.ClientTimeout(total=15)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     try:
         async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=resolver), timeout=timeout, trust_env=False) as session:
             for _ in range(4):
