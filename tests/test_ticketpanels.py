@@ -609,6 +609,72 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
                                response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
                                followup=SimpleNamespace(send=AsyncMock()))
 
+    async def test_closed_controls_recover_from_guild_history_and_reopen(self):
+        self.owner.guild_permissions.manage_guild = True
+        self.channel.overwrites_for = lambda _: discord.PermissionOverwrite(view_channel=False, send_messages=False)
+        await db.execute('INSERT INTO ticket_panel_events VALUES (?,?,?,?,?,?,?,?)',
+                         200, 1, 685, 2, '[]', 'Closed', 99, int(time.time()))
+        interaction = self.close_interaction('tp:reopen')
+        await self.cog.on_interaction(interaction)
+        self.assertEqual((await self.cog.ticket(200))[10], 0)
+        self.assertEqual(await db.fetchone('SELECT owner_id,number,open FROM tickets WHERE channel_id=200'), (2, 685, 1))
+        interaction.followup.send.assert_awaited_once_with('Ticket reopened.', ephemeral=True)
+
+    async def test_old_close_event_does_not_recover_channel_with_open_access(self):
+        self.owner.guild_permissions.manage_guild = True
+        self.channel.name = 'closed-0685'
+        await db.execute('INSERT INTO ticket_panel_events VALUES (?,?,?,?,?,?,?,?)',
+                         200, 1, 685, 2, '[]', 'Closed', 99, int(time.time()))
+        interaction = self.close_interaction('tp:reopen')
+        await self.cog.on_interaction(interaction)
+        self.assertIsNone(await self.cog.ticket(200))
+        self.channel.set_permissions.assert_not_awaited()
+
+    async def test_source_topic_recovery_requires_manager_confirmation_then_keeps_ticket_closed(self):
+        self.channel.name = 'closed-0685'
+        self.channel.topic = 'xi-ticket:v1:123456789012345678:-:0685:1700000000000:closed'
+        self.channel.overwrites_for = lambda _: discord.PermissionOverwrite(view_channel=False, send_messages=False)
+        self.owner.guild_permissions.manage_guild = True
+        interaction = self.close_interaction('ticket_delete:200')
+        interaction.message = SimpleNamespace(author=self.guild.me, channel=self.channel, webhook_id=None)
+        await self.cog.on_interaction(interaction)
+        self.assertIsNone(await self.cog.ticket(200))
+        view = interaction.response.send_message.await_args.kwargs['view']
+        confirm = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Recover Ticket')
+        await confirm.callback(interaction)
+        row = await self.cog.ticket(200)
+        self.assertEqual((row[1], row[3], row[10]), (123456789012345678, 685, 1))
+        self.channel.set_permissions.assert_not_awaited()
+        self.channel.delete.assert_not_awaited()
+
+    async def test_native_closed_ticket_recovery_stays_valid_after_confirmation_delay(self):
+        self.channel.name = 'closed-0685'
+        self.channel.topic = 'Ticket of Example (123456789012345678) · Support'
+        self.channel.created_at = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+        self.channel.overwrites_for = lambda _: discord.PermissionOverwrite(view_channel=False, send_messages=False)
+        self.owner.guild_permissions.manage_guild = True
+        interaction = self.close_interaction('tp:transcript')
+        interaction.message = SimpleNamespace(author=self.guild.me, channel=self.channel, webhook_id=None)
+        with patch('cogs.ticketpanels.time.time', return_value=1800000000):
+            await self.cog.on_interaction(interaction)
+        view = interaction.response.send_message.await_args.kwargs['view']
+        confirm = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Recover Ticket')
+        with patch('cogs.ticketpanels.time.time', return_value=1800000010):
+            await confirm.callback(interaction)
+        record = await self.cog.ticket(200)
+        self.assertEqual((record[1], record[7], record[10]), (123456789012345678, int(self.channel.created_at.timestamp()), 1))
+
+    async def test_untrusted_closed_channel_metadata_does_not_register_a_ticket(self):
+        self.channel.name = 'closed-0685'
+        self.channel.topic = 'xi-ticket:v1:123456789012345678:-:0685:1700000000000:closed'
+        self.channel.overwrites_for = lambda _: discord.PermissionOverwrite(view_channel=False, send_messages=False)
+        self.owner.guild_permissions.manage_guild = True
+        interaction = self.close_interaction('tp:reopen')
+        interaction.message = SimpleNamespace(author=Member(777, self.guild), channel=self.channel, webhook_id=None)
+        await self.cog.on_interaction(interaction)
+        self.assertIsNone(await self.cog.ticket(200))
+        self.assertNotIn('view', interaction.response.send_message.await_args.kwargs)
+
     async def test_source_close_button_requires_confirmation_and_checks_ticket_channel(self):
         await self.add_open_ticket()
         wrong = self.close_interaction('ticket_close:201:2')
