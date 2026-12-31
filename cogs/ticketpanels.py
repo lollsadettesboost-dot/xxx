@@ -19,7 +19,7 @@ from utils import db, transcript
 from utils.components import TextModal, send_confirm
 from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, close_result_view, owner_overwrite, set_owner_overwrite
 from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
-from utils.legacy_ticket import legacy_panel_id
+from utils.legacy_ticket import closed_ticket_topic, legacy_panel_id
 from utils.ui import ACCENT, box, error, neutral_box, success
 
 STYLES = {'primary': discord.ButtonStyle.primary, 'secondary': discord.ButtonStyle.secondary,
@@ -1023,6 +1023,116 @@ class TicketPanels(commands.Cog):
                 row = await cursor.fetchone()
         return row[0] if row else 0
 
+    async def restore_closed_record(self, channel, owner, number, opened, *, panel_id=0, category='Support', roles='[]'):
+        """Restore both ticket records together, without changing existing access or publishing anything."""
+        guild_id = channel.guild.id
+        async with self.lock_for(channel.id):
+            async with self.transaction():
+                async with self.conn.execute('SELECT guild_id,owner_id,number,closed FROM ticket_panel_tickets '
+                                             'WHERE channel_id=?', (channel.id,)) as cursor:
+                    advanced = await cursor.fetchone()
+                if advanced is not None:
+                    return advanced == (guild_id, owner, number, 1)
+                async with self.conn.execute('SELECT guild_id,owner_id,number,open FROM tickets WHERE channel_id=?',
+                                             (channel.id,)) as cursor:
+                    basic = await cursor.fetchone()
+                if basic is not None and basic != (guild_id, owner, number, 0):
+                    return False
+                await self.conn.execute(
+                    'INSERT INTO ticket_panel_tickets (channel_id,guild_id,owner_id,panel_id,number,category_name,'
+                    'support_roles,opened,last_activity,closed,activity_known) VALUES (?,?,?,?,?,?,?,?,?,1,0)',
+                    (channel.id, guild_id, owner, panel_id, number, category, roles, opened, opened))
+                await self.conn.execute(
+                    'INSERT OR IGNORE INTO tickets (channel_id,guild_id,owner_id,number,open) VALUES (?,?,?,?,0)',
+                    (channel.id, guild_id, owner, number))
+                await self.conn.execute(
+                    'INSERT INTO ticket_panel_settings (guild_id,counter) VALUES (?,?) '
+                    'ON CONFLICT(guild_id) DO UPDATE SET counter=MAX(counter,excluded.counter)', (guild_id, number))
+            self.known_channels.add(channel.id)
+            self.active_channels.discard(channel.id)
+        return True
+
+    async def restore_closed_history(self, interaction):
+        if not interaction.channel or interaction.channel.guild.id != interaction.guild_id:
+            return False
+        record = await db.fetchone(
+            "SELECT owner_id,number,created,support_roles,action FROM ticket_panel_events WHERE channel_id=? "
+            "AND guild_id=? AND action IN ('Opened','Closed','Reopened') ORDER BY rowid DESC LIMIT 1",
+            interaction.channel_id, interaction.guild_id)
+        if not record or record[4] != 'Closed':
+            return False
+        try:
+            saved_roles = json.loads(record[3])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(saved_roles, list) or any(type(role_id) is not int for role_id in saved_roles):
+            return False
+        role_ids = {role.id for role in interaction.user.roles}
+        if not (await is_support(interaction.user, interaction.channel_id) or
+                interaction.user.guild_permissions.manage_channels or role_ids.intersection(saved_roles)):
+            return False
+        owner, number, opened, roles, _ = record
+        if not self.has_closed_ticket_access(interaction.channel, owner):
+            return False
+        return await self.restore_closed_record(interaction.channel, owner, number, opened, roles=roles)
+
+    @staticmethod
+    def has_closed_ticket_access(channel, owner_id):
+        _, overwrite = owner_overwrite(channel, owner_id)
+        return (channel.overwrites_for(channel.guild.default_role).view_channel is False and
+                overwrite.view_channel is False and overwrite.send_messages is False)
+
+    @staticmethod
+    def closed_recovery_hint(channel, message):
+        if (channel is None or message is None or getattr(message, 'webhook_id', None) is not None or
+                getattr(getattr(message, 'channel', None), 'id', None) != channel.id or
+                getattr(getattr(message, 'author', None), 'id', None) != getattr(channel.guild.me, 'id', None) or
+                not getattr(channel.guild, 'me', None)):
+            return None
+        created = getattr(channel, 'created_at', None)
+        hint = closed_ticket_topic(getattr(channel, 'topic', None), getattr(channel, 'name', ''),
+                                   now=int(time.time()), created_at=int(created.timestamp()) if created else None)
+        if not hint or hint[0] == channel.guild.me.id:
+            return None
+        return hint if TicketPanels.has_closed_ticket_access(channel, hint[0]) else None
+
+    async def offer_closed_recovery(self, interaction):
+        if not interaction.user.guild_permissions.manage_guild:
+            return False
+        channel, message = interaction.channel, getattr(interaction, 'message', None)
+        hint = self.closed_recovery_hint(channel, message)
+        if not hint:
+            return False
+        owner, number, _, _, _ = hint
+        view = ui.View(timeout=60)
+        recover = ui.Button(label='Recover Ticket', style=discord.ButtonStyle.primary)
+        running = False
+
+        async def confirm(i):
+            nonlocal running
+            if (running or i.user.id != interaction.user.id or i.guild_id != interaction.guild_id or
+                    i.channel_id != interaction.channel_id or not i.user.guild_permissions.manage_guild):
+                return await i.response.send_message('This recovery is unavailable.', ephemeral=True)
+            running = True
+            await i.response.defer(ephemeral=True, thinking=True)
+            if not i.channel or i.channel.guild.id != i.guild_id or self.closed_recovery_hint(i.channel, message) != hint:
+                return await i.followup.send('The channel metadata changed. Review the ticket again.', ephemeral=True)
+            owner_id, num, opened, index, category = hint
+            panel_id = legacy_panel_id(i.guild_id, index) if index is not None else 0
+            restored = await self.restore_closed_record(i.channel, owner_id, num, opened, panel_id=panel_id, category=category)
+            text = ('Closed ticket recovered. Use the original controls again.' if restored else
+                    'The stored record conflicts with this recovery. No settings were changed.')
+            await i.followup.send(text, ephemeral=True)
+            view.stop()
+
+        recover.callback = confirm
+        view.add_item(recover)
+        await interaction.response.send_message(
+            f'The closed ticket record is missing. Verify that ticket **#{number}** belongs to <@{owner}> before recovering it. '
+            'Recovery keeps the channel closed and does not send a transcript or delete anything.',
+            view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        return True
+
     @commands.Cog.listener()
     async def on_interaction(self, interaction):
         if interaction.type != discord.InteractionType.component or not interaction.guild:
@@ -1109,8 +1219,15 @@ class TicketPanels(commands.Cog):
                 await interaction.followup.send('Could not open the ticket.', ephemeral=True)
             return
         row = await self.ticket(interaction.channel_id)
+        if not row and len(parts) == 2 and parts[1] in ('reopen', 'delete', 'transcript'):
+            if await self.restore_closed_history(interaction):
+                row = await self.ticket(interaction.channel_id)
+            elif await self.offer_closed_recovery(interaction):
+                return
         if not row or row[0] != interaction.guild_id:
-            return await interaction.response.send_message('This is not a recognized ticket.', ephemeral=True)
+            return await interaction.response.send_message(
+                'This is not a recognized ticket. If the stored ticket is missing, ask a server manager to check its controls or restore its backup.',
+                ephemeral=True)
         staff = await is_support(interaction.user, interaction.channel_id)
         if parts[1] == 'transcript':
             if not staff:
