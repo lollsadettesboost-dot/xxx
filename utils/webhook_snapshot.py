@@ -15,8 +15,12 @@ WEBHOOK_URL = re.compile(
     r'https?://(?:[a-z0-9-]+\.)*(?:discord\.com|discordapp\.com)'
     r'(?::\d+)?/api/(?:v\d+/)?webhooks/[^\s<>()\]\[\x27"]+', re.I,
 )
-EMOJI_TAG = re.compile(r'<a?:[A-Za-z0-9_]{2,32}:([0-9]{1,20})>')
+EMOJI_TAG = re.compile(r'<a?:(?P<name>[A-Za-z0-9_]{2,32}):(?P<id>[0-9]{1,20})>')
 EMOJI_PATH = re.compile(r'^/emojis/([0-9]{1,20})\.(gif|png|webp|jpe?g)$', re.I)
+EMOJI_CDN_URL = re.compile(
+    r'https?://(?:cdn\.discordapp\.com|media\.discordapp\.net)/emojis/[0-9]{1,20}'
+    r'\.(?:gif|png|webp|jpe?g)(?:\?[^\s<>()\[\]\x27"\x60]*)?', re.I,
+)
 API_WEBHOOK_PATH = re.compile(r'^/api/(?:v\d+/)?webhooks(?:/|$)', re.I)
 
 
@@ -59,30 +63,42 @@ class StaticWebhookLayout(discord.ui.LayoutView):
 
 
 class WebhookSnapshot:
-    def __init__(self, emoji_map=None):
+    def __init__(self, emoji_map=None, target_emoji_ids=None):
         self.emoji_map = emoji_map or {}
+        self.target_emoji_ids = target_emoji_ids
         self.files = []
         self.adjusted = False
         self.uploads = {}
         self.attachment_names = set()
         self.options = {'allowed_mentions': discord.AllowedMentions.none(), 'wait': True}
 
+    def link_url(self, value):
+        safe = public_url(value)
+        if safe is None:
+            return None
+        parsed = urlsplit(safe)
+        if parsed.hostname in CDN_HOSTS and (match := EMOJI_PATH.fullmatch(parsed.path)):
+            original = int(match[1])
+            emoji = self.emoji_map.get(original)
+            if emoji is not None:
+                return parsed._replace(path=f'/emojis/{emoji.id}.{match[2]}').geturl()
+            if self.target_emoji_ids is not None and original not in self.target_emoji_ids:
+                self.adjusted = True
+                return None
+        return safe
+
     def media_url(self, value, *, attachment_required=False):
         if not isinstance(value, str):
             self.adjusted = True
             return None
-        parsed = urlsplit(value)
-        path = parsed.path
-        if (parsed.hostname in CDN_HOSTS and (match := EMOJI_PATH.fullmatch(path)) and
-                (emoji := self.emoji_map.get(int(match[1]))) is not None and public_url(value)):
-            return parsed._replace(path=f'/emojis/{emoji.id}.{match[2]}').geturl()
+        path = urlsplit(value).path
         if path in self.uploads and attachment_url(value):
             return 'attachment://' + self.uploads[path]
         if value.startswith('attachment://'):
             if value[13:] in self.attachment_names:
                 return value
         elif not attachment_required and not attachment_url(value):
-            if safe := public_url(value):
+            if safe := self.link_url(value):
                 return safe
         self.adjusted = True
         return None
@@ -92,12 +108,19 @@ class WebhookSnapshot:
         self.adjusted |= cleaned != value
 
         def replace(match):
-            emoji = self.emoji_map.get(int(match[1]))
-            if emoji is None:
-                return match[0]
-            return f'<{"a" if emoji.animated else ""}:{emoji.name}:{emoji.id}>'
+            ident = int(match['id'])
+            emoji = self.emoji_map.get(ident)
+            if emoji is not None:
+                return f'<{"a" if emoji.animated else ""}:{emoji.name}:{emoji.id}>'
+            if self.target_emoji_ids is not None and ident not in self.target_emoji_ids:
+                self.adjusted = True
+                return f':{match["name"]}:'
+            return match[0]
 
-        return EMOJI_TAG.sub(replace, cleaned) if self.emoji_map else cleaned
+        if self.emoji_map or self.target_emoji_ids is not None:
+            cleaned = EMOJI_TAG.sub(replace, cleaned)
+            cleaned = EMOJI_CDN_URL.sub(lambda match: self.link_url(match[0]) or '[emoji unavailable]', cleaned)
+        return cleaned
 
     def component(self, original):
         kind = original.get('type')
@@ -119,7 +142,7 @@ class WebhookSnapshot:
             if kind == 17:
                 result.update({key: original[key] for key in ('accent_color', 'spoiler') if key in original})
             return [result]
-        if kind == 2 and original.get('style') == 5 and (url := public_url(original.get('url'))):
+        if kind == 2 and original.get('style') == 5 and (url := self.link_url(original.get('url'))):
             button = {'type': kind, 'style': 5, 'url': url, 'disabled': bool(original.get('disabled', False))}
             if label := original.get('label'):
                 button['label'] = self.text(label)
@@ -130,6 +153,9 @@ class WebhookSnapshot:
                 elif (str(emoji.get('id')).isdigit() and
                       (mapped := self.emoji_map.get(int(emoji['id']))) is not None):
                     button['emoji'] = {'id': str(mapped.id), 'name': mapped.name, 'animated': mapped.animated}
+                elif (self.target_emoji_ids is not None and str(emoji.get('id')).isdigit() and
+                      int(emoji['id']) in self.target_emoji_ids):
+                    button['emoji'] = {key: emoji[key] for key in ('id', 'name', 'animated') if key in emoji}
                 else:
                     self.adjusted = True
             if not button.get('emoji') and not button.get('label'):
@@ -159,7 +185,7 @@ class WebhookSnapshot:
         for field in ('title', 'description'):
             if value := original.get(field):
                 result[field] = self.text(value)
-        if value := public_url(original.get('url')):
+        if value := self.link_url(original.get('url')):
             result['url'] = value
         elif original.get('url'):
             self.adjusted = True
@@ -168,7 +194,7 @@ class WebhookSnapshot:
             data = original.get(field, {})
             if label := data.get(text_key):
                 item = {text_key: self.text(label)}
-                if data.get('url') and (url := public_url(data['url'])):
+                if data.get('url') and (url := self.link_url(data['url'])):
                     item['url'] = url
                 if data.get('icon_url') and (url := self.media_url(data['icon_url'])):
                     item['icon_url'] = url
@@ -185,8 +211,8 @@ class WebhookSnapshot:
         return discord.Embed.from_dict({'type': 'rich', **result}) if len(result.keys() - {'color', 'timestamp', 'url'}) else None
 
     @classmethod
-    async def build(cls, message, *, limit, timeout, download=fetch_public, emoji_map=None):
-        snapshot = cls(emoji_map)
+    async def build(cls, message, *, limit, timeout, download=fetch_public, emoji_map=None, target_emoji_ids=None):
+        snapshot = cls(emoji_map, target_emoji_ids)
         try:
             await snapshot.populate(message, limit=limit, timeout=timeout, download=download)
             return snapshot

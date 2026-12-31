@@ -36,6 +36,7 @@ class EmojiCopy:
     skipped: int = 0
     failed: int = 0
     mapping: dict = field(default_factory=dict)
+    destination_ids: set[int] | None = None
     reasons: Counter = field(default_factory=Counter)
 
     def note(self, field, reason):
@@ -118,6 +119,7 @@ async def copy_emojis(source, target, base, user_id, stop, *, timeout):
         return result
 
     existing = {emoji.id: emoji for emoji in target_emojis}
+    result.destination_ids = set(existing)
     taken = {emoji.name.casefold() for emoji in target_emojis}
     occupied = Counter(emoji.animated for emoji in target_emojis if not emoji.managed)
     required = {role for emoji in originals if not emoji.managed for role in restriction_ids(emoji)}
@@ -198,6 +200,7 @@ async def copy_emojis(source, target, base, user_id, stop, *, timeout):
         result.created += 1
         result.mapping[original.id] = copied
         existing[copied.id] = copied
+        result.destination_ids.add(copied.id)
         taken.add(copied.name.casefold())
         occupied[copied.animated] += 1
         number += 1
