@@ -64,8 +64,8 @@ CATEGORIES = {
         "Staff": ["staff setup", "staff enable", "staff disable", "staff reset", "staff apply"]}),
     "Tickets": ("Support ticket system with categories and panels",
                 "Full-featured support ticket system with categories, panels and ticket management", {
-        "Ticket": ["ticket setup", "ticket form", "ticket reset", "ticket panelsend", "ticket create", "ticket claim", "ticket close", "ticket rename",
-                   "ticket transfer", "ticket adduser", "ticket removeuser", "ticket transcript", "ticket controls", "ticket log"],
+        "Ticket": ["ticket setup", "ticket form", "ticket reset", "ticket panelsend", "ticket create", "ticket close", "ticket rename",
+                   "ticket adduser", "ticket removeuser", "ticket transcript", "ticket controls", "ticket log"],
         "Additional Panels": ["ticketpanel setup", "ticketpanel list", "ticketpanel manage", "ticketpanel send", "ticketpanel delete", "ticketpanel timeout"],
         "Category": ["category add", "category remove", "category list"],
         "Support Role": ["supportrole add", "supportrole remove", "supportrole list"]}),

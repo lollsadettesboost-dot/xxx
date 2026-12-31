@@ -62,7 +62,7 @@ class WebhookSnapshot:
         self.adjusted = False
         self.uploads = {}
         self.attachment_names = set()
-        self.options = {'allowed_mentions': discord.AllowedMentions.none(), 'silent': True, 'wait': True}
+        self.options = {'allowed_mentions': discord.AllowedMentions.none(), 'wait': True}
 
     def media_url(self, value, *, attachment_required=False):
         if not isinstance(value, str):

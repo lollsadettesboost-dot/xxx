@@ -17,7 +17,7 @@ from utils.ui import sep, error, success, ACCENT
 from utils.banners import banner
 from utils.components import finish, button, row, panel, Owned, TextModal, confirm_view
 from utils import transcript
-from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, close_result_view, owner_overwrite, set_owner_overwrite
+from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, close_owner_access, close_result_view, set_owner_overwrite
 from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
 
 PLACEHOLDER = "— Ticket category buttons / select menu will appear here —"
@@ -106,8 +106,8 @@ async def categories(gid):
 
 
 async def ticket_row(channel_id, *, closed=False):
-    r = await db.fetchone("SELECT guild_id, owner_id, number, category_id, claimed_by FROM tickets WHERE channel_id=? AND open=?", channel_id, int(not closed))
-    return {"guild": r[0], "owner": r[1], "number": r[2], "category": r[3], "claimed": r[4]} if r else None
+    r = await db.fetchone("SELECT guild_id, owner_id, number, category_id FROM tickets WHERE channel_id=? AND open=?", channel_id, int(not closed))
+    return {"guild": r[0], "owner": r[1], "number": r[2], "category": r[3]} if r else None
 
 
 async def is_support(member: discord.Member, channel_id=None):
@@ -795,38 +795,13 @@ class Tickets(commands.Cog):
             return None
         return t
 
-    @ticket.command(name="claim", extras={"perm": "Support Role"})
-    async def t_claim(self, ctx):
-        """Claim this ticket."""
-        if not (t := await self._in_ticket(ctx, staff_only=True)):
-            return
-        await self.claim(ctx.channel, ctx.author, t, lambda **kw: ctx.send(**kw))
-
-    @ticket.command(name="unclaim", extras={"perm": "Support Role"})
-    async def t_unclaim(self, ctx):
-        """Release the claim on an open ticket."""
-        t = await self._in_ticket(ctx, staff_only=True)
-        if not t or not await is_support(ctx.author, ctx.channel.id):
-            return
-        if not t['claimed']:
-            return await ctx.send(view=error('This ticket is not claimed.'))
-        async with db.transaction() as connection:
-            cursor = await connection.execute(
-                'UPDATE tickets SET claimed_by=NULL WHERE channel_id=? AND guild_id=? AND open=1 AND claimed_by=?',
-                (ctx.channel.id, ctx.guild.id, t['claimed']))
-            changed = cursor.rowcount
-        if not changed:
-            return await ctx.send(view=error('The ticket claim changed. Please try again.'))
-        await ctx.send(view=success('Ticket claim released.'))
-
     @ticket.command(name="status", extras={"perm": "Support Role / Ticket Owner"})
     async def t_status(self, ctx):
         """Show the status of the current ticket."""
         t = await self._in_ticket(ctx)
         if not t:
             return
-        claim = f'<@{t["claimed"]}>' if t['claimed'] else 'Unclaimed'
-        await ctx.send(view=panel(ui.TextDisplay(f'### Ticket #{t["number"]}\n**Owner:** <@{t["owner"]}>\n**Status:** Open\n**Claimed by:** {claim}'), timeout=None),
+        await ctx.send(view=panel(ui.TextDisplay(f'### Ticket #{t["number"]}\n**Owner:** <@{t["owner"]}>\n**Status:** Open'), timeout=None),
                        allowed_mentions=discord.AllowedMentions.none())
 
     @ticket.command(name="list", extras={"perm": "Manage Server"})
@@ -971,34 +946,6 @@ class Tickets(commands.Cog):
         name = discord.utils.escape_mentions(discord.utils.escape_markdown(category.name))
         await ctx.send(view=success(f'Ticket moved to **{name}**.'), allowed_mentions=discord.AllowedMentions.none())
 
-    @ticket.command(name="transfer", extras={"perm": "Support Role", "usage": "ticket transfer <@user>"})
-    async def t_transfer(self, ctx, user: discord.Member):
-        """Transfer the claim to another staff member."""
-        t = await self._in_ticket(ctx, staff_only=True)
-        if not t:
-            return
-        advanced = self.bot.get_cog('TicketPanels')
-        if advanced and not await advanced.claims_enabled(ctx.channel.id):
-            return await ctx.send(view=error('Claims are disabled for this ticket panel.'))
-        if not await is_support(user, ctx.channel.id):
-            return await ctx.send(view=error('Choose a support staff member.'))
-        async with db.transaction() as connection:
-            cursor = await connection.execute(
-                'UPDATE tickets SET claimed_by=? WHERE channel_id=? AND guild_id=? AND open=1 AND claimed_by IS ?',
-                (user.id, ctx.channel.id, ctx.guild.id, t['claimed']))
-            changed = cursor.rowcount
-        if not changed:
-            return await ctx.send(view=error('The ticket claim changed. Please try again.'))
-        try:
-            await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
-        except discord.HTTPException:
-            async with db.transaction() as connection:
-                await connection.execute('UPDATE tickets SET claimed_by=? WHERE channel_id=? AND guild_id=? AND open=1 AND claimed_by=?',
-                                         (t['claimed'], ctx.channel.id, ctx.guild.id, user.id))
-            logging.exception('Could not update ticket permissions during claim transfer')
-            return await ctx.send(view=error('Could not transfer the ticket. Check my channel permissions.'))
-        await ctx.send(view=panel(ui.TextDisplay(f"{user.mention}\nThis ticket has been transferred to {user.mention}."), timeout=None))
-
     @ticket.command(name="adduser", aliases=["add"], extras={"perm": "Support Role", "usage": "ticket adduser <@user>"})
     async def t_adduser(self, ctx, user: discord.Member):
         """Add a user to this ticket."""
@@ -1038,13 +985,11 @@ class Tickets(commands.Cog):
         if record and record[0] == ctx.guild.id:
             if not await is_support(ctx.author, ctx.channel.id):
                 return await ctx.send(view=error('Only support staff can do that.'))
-            return await ctx.send(view=advanced.controls(closed=bool(record[10]),
-                                                        claims=await advanced.claims_enabled(ctx.channel.id)))
+            return await ctx.send(view=advanced.controls(closed=bool(record[10])))
         if not await self._in_ticket(ctx, advanced_staff_only=True):
             return
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
-        controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
         await ctx.send(view=panel(ui.TextDisplay("Ticket controls"), controls, timeout=None))
 
     @ticket.command(name="create", aliases=["open", "new"], extras={"perm": "None"})
@@ -1152,7 +1097,6 @@ class Tickets(commands.Cog):
                 parts += [sep(), ui.TextDisplay("### Information Provided by User\n" + details)]
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
-        controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
         parts += [sep(), controls]
         v = ui.LayoutView(timeout=None)
         v.add_item(ui.Container(*parts, accent_colour=ACCENT))
@@ -1170,19 +1114,6 @@ class Tickets(commands.Cog):
             if attachment:
                 attachment.close()
         await i.followup.send(f"{E.TICK} Your ticket has been created: {ch.mention}", ephemeral=True)
-
-    async def claim(self, channel, member, t, send):
-        advanced = self.bot.get_cog('TicketPanels')
-        if advanced and not await advanced.claims_enabled(channel.id):
-            return await send(view=error('Claims are disabled for this ticket panel.'))
-        async with db.transaction() as connection:
-            cursor = await connection.execute(
-                "UPDATE tickets SET claimed_by=? WHERE channel_id=? AND open=1 AND claimed_by IS NULL",
-                (member.id, channel.id))
-            changed = cursor.rowcount
-        if not changed:
-            return await send(view=error('This ticket is already claimed or closed.'))
-        await send(view=panel(ui.TextDisplay(f"<@{t['owner']}>\nYour ticket has been claimed by {member.mention}\nPlease be patient!"), timeout=None))
 
     async def send_transcript(self, channel, *, refresh=False):
         t = await ticket_row(channel.id, closed=True)
@@ -1218,18 +1149,16 @@ class Tickets(commands.Cog):
         async with ticket_open_lock(self.bot, channel.guild.id, t['owner']):
             if not await ticket_row(channel.id):
                 raise TicketCloseError('This ticket is already closed or unavailable.')
-            owner, previous = owner_overwrite(channel, t['owner'])
-            overwrite = discord.PermissionOverwrite.from_pair(*previous.pair())
-            overwrite.view_channel = overwrite.send_messages = False
-            await set_owner_overwrite(channel, t['owner'], owner, overwrite, reason='Ticket closed')
+            owner, previous, restore_access = await close_owner_access(channel, t['owner'])
             try:
                 await db.execute("UPDATE tickets SET open=0 WHERE channel_id=?", channel.id)
             except Exception:
-                try:
-                    await set_owner_overwrite(channel, t['owner'], owner, previous if not previous.is_empty() else None,
-                                              reason='Ticket close failed')
-                except Exception:
-                    logging.exception('Could not restore ticket %s permissions after close failure', channel.id)
+                if restore_access:
+                    try:
+                        await set_owner_overwrite(channel, t['owner'], owner, previous if not previous.is_empty() else None,
+                                                  reason='Ticket close failed')
+                    except Exception:
+                        logging.exception('Could not restore ticket %s permissions after close failure', channel.id)
                 raise
             try:
                 await self.send_transcript(channel)
@@ -1242,6 +1171,32 @@ class Tickets(commands.Cog):
                     logging.warning('Could not notify staff about the transcript failure for ticket %s.', channel.id)
                 return ClosedTicket.RETAINED
             return ClosedTicket.ARCHIVED
+
+    async def retire_claim_button(self, interaction):
+        notice = 'Ticket claiming has been removed.'
+        message = getattr(interaction, 'message', None)
+        own_id = getattr(getattr(self.bot, 'user', None), 'id', None)
+        if (message and own_id is not None and getattr(message.author, 'id', None) == own_id and
+                getattr(message.channel, 'id', None) == interaction.channel_id and not message.webhook_id):
+            try:
+                cls = ui.LayoutView if message.flags.components_v2 else ui.View
+                view = cls.from_message(message, timeout=None)
+                items = view.walk_children() if isinstance(view, ui.LayoutView) else iter(view.children)
+                claim = next((item for item in items if getattr(item, 'custom_id', None) == 'tkt:claim'), None)
+                if claim is not None:
+                    parent = claim.parent
+                    if parent is None:
+                        view.remove_item(claim)
+                    else:
+                        parent.remove_item(claim)
+                        if not parent.children:
+                            (parent.parent or view).remove_item(parent)
+                    await interaction.response.edit_message(view=view, allowed_mentions=discord.AllowedMentions.none())
+                    return await interaction.followup.send(notice, ephemeral=True)
+            except (discord.HTTPException, ValueError, TypeError):
+                if interaction.response.is_done():
+                    return
+        await interaction.response.send_message(notice, ephemeral=True)
 
     # ---------------- button / menu handler (restart ke baad bhi chalta hai)
     @commands.Cog.listener()
@@ -1274,15 +1229,12 @@ class Tickets(commands.Cog):
             return await i.response.send_modal(TextModal("Open a Ticket" if not cat["questions"] else cat["name"], fields, done))
         if cid == "tkt:transcript":
             return await i.response.send_message('Transcripts are posted in the configured channel after closing the ticket.', ephemeral=True)
+        if cid == "tkt:claim":
+            return await self.retire_claim_button(i)
         t = await ticket_row(i.channel_id)
         if not t:
             return await i.response.send_message("This ticket is already closed.", ephemeral=True)
-        if cid == "tkt:claim":
-            if not await is_support(i.user, i.channel_id):
-                return await i.response.send_message("Only support staff can claim tickets.", ephemeral=True)
-            await i.response.defer()
-            await self.claim(i.channel, i.user, t, lambda **kw: i.followup.send(**kw))
-        elif cid == "tkt:close":
+        if cid == "tkt:close":
             if i.user.id != t["owner"] and not await is_support(i.user, i.channel_id):
                 return await i.response.send_message("You can't close this ticket.", ephemeral=True)
             await i.response.defer(ephemeral=True, thinking=True)
