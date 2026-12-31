@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import discord
 from discord import ui
@@ -425,6 +425,8 @@ class TicketPanels(commands.Cog):
         self.known_channels = set()
         self.active_channels = set()
         self.recovery_ready = False
+        self.gateway_disconnected = False
+        self.recovery_lock = asyncio.Lock()
 
     async def cog_load(self):
         await db.conn.executescript('''
@@ -455,6 +457,8 @@ class TicketPanels(commands.Cog):
             await db.conn.execute('ALTER TABLE ticket_pending_deletions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
         if 'last_error' not in pending_columns:
             await db.conn.execute('ALTER TABLE ticket_pending_deletions ADD COLUMN last_error TEXT')
+        if 'confirmed' not in pending_columns:
+            await db.conn.execute('ALTER TABLE ticket_pending_deletions ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0')
         await db.conn.commit()
         self.conn = await db.open_connection()
         await self.refresh_ticket_cache()
@@ -707,7 +711,8 @@ class TicketPanels(commands.Cog):
             async with self.panel_lock(panel_id):
                 await db.execute('UPDATE ticket_panels SET deleted=1 WHERE id=? AND guild_id=?', panel_id, ctx.guild.id)
             await interaction.response.edit_message(embed=None, view=box(ui.TextDisplay('Panel deleted. Existing tickets retain their settings.')))
-        await send_confirm(ctx, f'Delete ticket panel {display_id}? Existing tickets will remain.', 'Delete Panel', confirm)
+        await send_confirm(ctx, f'Delete ticket panel {display_id}? Existing tickets will remain.', 'Delete Panel', confirm,
+                           cancel_text='Panel deletion cancelled.')
 
     async def settings(self, guild_id):
         row = await db.fetchone('SELECT no_response,inactivity FROM ticket_panel_settings WHERE guild_id=?', guild_id)
@@ -803,12 +808,12 @@ class TicketPanels(commands.Cog):
                 await self.log_event(channel, await self.ticket(channel.id), 'Opened', interaction.user)
                 await interaction.followup.send(f'Your ticket has been created: {channel.mention}', ephemeral=True)
 
-    async def transcript(self, channel):
+    async def transcript(self, channel, *, refresh=False):
         """Archive a closed ticket. Call with the ticket lock held."""
         row = await self.ticket(channel.id)
         if not row or not row[10]:
             raise ValueError('Close the ticket before creating a transcript.')
-        if await db.fetchone('SELECT 1 FROM ticket_panel_tickets WHERE channel_id=? AND archived=1', channel.id):
+        if not refresh and await db.fetchone('SELECT 1 FROM ticket_panel_tickets WHERE channel_id=? AND archived=1', channel.id):
             return False
         destination = await self.destination(row)
         if not destination or destination == channel.id:
@@ -846,7 +851,7 @@ class TicketPanels(commands.Cog):
             raise TicketCloseError('This ticket is already closed.')
         if automatic:
             no_response, inactivity = await self.settings(row[0])
-            if not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
+            if self.gateway_disconnected or not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
                 return False
         owner, previous = owner_overwrite(channel, row[1])
         overwrite = discord.PermissionOverwrite.from_pair(*previous.pair())
@@ -856,7 +861,8 @@ class TicketPanels(commands.Cog):
         try:
             if automatic:
                 current = await self.ticket(channel.id)
-                if not current or current[8] != row[8] or not self.inactivity_reason(current, int(time.time()), no_response, inactivity):
+                if (self.gateway_disconnected or not current or current[8] != row[8] or
+                        not self.inactivity_reason(current, int(time.time()), no_response, inactivity)):
                     await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
                                               reason='Ticket activity resumed')
                     return False
@@ -901,7 +907,7 @@ class TicketPanels(commands.Cog):
                 row = await self.ticket(channel.id)
                 if not row or not row[10]:
                     raise ValueError('This ticket is not closed.')
-                if await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=?', channel.id):
+                if await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=? AND confirmed=1', channel.id):
                     raise ValueError('This ticket is pending deletion.')
                 data = await self.ticket_panel_config(row)
                 existing = await self.open_tickets(channel.guild, row[1], exclude=channel.id)
@@ -947,7 +953,7 @@ class TicketPanels(commands.Cog):
             row = await self.ticket(channel.id)
             if not row or not row[10]:
                 raise ValueError('Close the ticket before deleting it.')
-            if await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=?', channel.id):
+            if await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=? AND confirmed=1', channel.id):
                 raise ValueError('This ticket is already pending deletion.')
             data = await self.ticket_panel_config(row)
             delay = data.get('delete_delay', 0)
@@ -956,11 +962,13 @@ class TicketPanels(commands.Cog):
 
     async def _delete_closed(self, channel, by, row, delay=0):
         if delay:
-            await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)',
+            await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due,confirmed) VALUES (?,?,?,1) '
+                             'ON CONFLICT(channel_id) DO UPDATE SET due=excluded.due,confirmed=1,attempts=0,last_error=NULL',
                              channel.id, row[0], int(time.time()) + delay)
             return delay
         await channel.delete(reason=f'Ticket deleted by {by}')
         async with self.transaction():
+            await self.conn.execute('DELETE FROM ticket_pending_deletions WHERE channel_id=?', (channel.id,))
             await self.conn.execute('DELETE FROM ticket_panel_tickets WHERE channel_id=?', (channel.id,))
             await self.conn.execute('DELETE FROM tickets WHERE channel_id=?', (channel.id,))
         self.active_channels.discard(channel.id)
@@ -968,14 +976,14 @@ class TicketPanels(commands.Cog):
         return 0
 
     async def process_pending_deletions(self, now):
-        rows = await db.fetchall('SELECT channel_id,guild_id FROM ticket_pending_deletions WHERE due<=?', now)
+        rows = await db.fetchall('SELECT channel_id,guild_id FROM ticket_pending_deletions WHERE confirmed=1 AND due<=?', now)
         for channel_id, guild_id in rows:
             guild = self.bot.get_guild(guild_id)
             if not guild:
                 await self.record_deletion_failure(channel_id, now, 'server unavailable')
                 continue
             async with self.lock_for(channel_id):
-                if not await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=? AND due<=?', channel_id, now):
+                if not await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=? AND confirmed=1 AND due<=?', channel_id, now):
                     continue
                 try:
                     channel = guild.get_channel(channel_id)
@@ -987,7 +995,7 @@ class TicketPanels(commands.Cog):
                         except discord.NotFound:
                             channel = None
                     if channel:
-                        await self.transcript(channel)
+                        await self.transcript(channel, refresh=True)
                         await channel.delete(reason='Scheduled ticket deletion')
                     async with self.transaction():
                         await self.conn.execute('DELETE FROM ticket_pending_deletions WHERE channel_id=?', (channel_id,))
@@ -1178,7 +1186,8 @@ class TicketPanels(commands.Cog):
                     await i.response.defer(ephemeral=True, thinking=True)
                     delay = await self.delete_ticket(i.channel, i.user)
                     text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
-                    await i.followup.send(text, ephemeral=True)
+                    with suppress(discord.NotFound):
+                        await i.followup.send(text, ephemeral=True)
                 except ValueError as exc:
                     started = False
                     await i.followup.send(str(exc), ephemeral=True)
@@ -1239,15 +1248,43 @@ class TicketPanels(commands.Cog):
         await db.execute('UPDATE ticket_panel_tickets SET activity_known=1,retry_after=0 WHERE channel_id=?', channel_id)
 
     async def recover_activity(self):
-        await db.execute('UPDATE ticket_panel_tickets SET activity_known=0 WHERE closed=0')
-        self.recovery_ready = True
-        rows = await db.fetchall('SELECT channel_id,guild_id,owner_id,opened FROM ticket_panel_tickets WHERE closed=0 AND retry_after<=?',
-                                 int(time.time()))
-        for channel_id, guild_id, owner_id, opened in rows:
-            await self.recover_one(channel_id, guild_id, owner_id, opened)
+        async with self.recovery_lock:
+            await db.execute('UPDATE ticket_panel_tickets SET activity_known=0 WHERE closed=0')
+            rows = await db.fetchall('SELECT channel_id,guild_id,owner_id,opened FROM ticket_panel_tickets '
+                                     'WHERE closed=0 AND retry_after<=?', int(time.time()))
+            for channel_id, guild_id, owner_id, opened in rows:
+                try:
+                    async with self.lock_for(channel_id):
+                        await self.recover_one(channel_id, guild_id, owner_id, opened)
+                except Exception:
+                    logging.exception('Could not reconcile activity for ticket %s', channel_id)
+            self.recovery_ready = True
+
+    @commands.Cog.listener()
+    async def on_disconnect(self):
+        self.gateway_disconnected = True
+
+    @commands.Cog.listener()
+    async def on_resumed(self):
+        self.gateway_disconnected = False
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # READY follows a fresh gateway session; RESUMED replays missed events.
+        self.gateway_disconnected = True
+        self.recovery_ready = False
+        try:
+            await self.recover_activity()
+        except Exception:
+            self.recovery_ready = False
+            logging.exception('Could not reconcile tickets after gateway READY')
+        finally:
+            self.gateway_disconnected = False
 
     @tasks.loop(minutes=1)
     async def timeout_loop(self):
+        if self.gateway_disconnected:
+            return
         if not self.recovery_ready:
             try:
                 await self.recover_activity()
@@ -1255,31 +1292,37 @@ class TicketPanels(commands.Cog):
                 logging.exception('Could not initialize advanced ticket recovery')
                 return
         now = int(time.time())
-        channels = await db.fetchall('SELECT channel_id,guild_id FROM ticket_panel_tickets WHERE closed=0 AND retry_after<=?', now)
+        try:
+            channels = await db.fetchall('SELECT channel_id,guild_id FROM ticket_panel_tickets WHERE closed=0 AND retry_after<=?', now)
+        except Exception:
+            logging.exception('Could not load inactive ticket candidates')
+            return
         for channel_id, guild_id in channels:
-            guild = self.bot.get_guild(guild_id)
-            channel = guild and guild.get_channel(channel_id)
-            if not channel:
-                continue
-            async with self.lock_for(channel_id):
-                row = await self.ticket(channel_id)
-                if row and not row[12]:
-                    await self.recover_one(channel_id, guild_id, row[1], row[7])
-                    row = await self.ticket(channel_id)
-                no_response, inactivity = await self.settings(guild_id)
-                if not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
+            try:
+                guild = self.bot.get_guild(guild_id)
+                channel = guild and guild.get_channel(channel_id)
+                if not channel:
                     continue
+                async with self.lock_for(channel_id):
+                    row = await self.ticket(channel_id)
+                    if row and not row[12]:
+                        await self.recover_one(channel_id, guild_id, row[1], row[7])
+                        row = await self.ticket(channel_id)
+                    no_response, inactivity = await self.settings(guild_id)
+                    if not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
+                        continue
+                    await self._close(channel, guild.me, automatic=True)
+            except Exception:
+                logging.exception('Could not close inactive advanced ticket %s', channel_id)
                 try:
-                    if await self._close(channel, guild.me, automatic=True) is ClosedTicket.ARCHIVED:
-                        data = await self.ticket_panel_config(row)
-                        delay = data.get('delete_delay', 0)
-                        due = int(time.time()) + delay if delay else now
-                        await db.execute('INSERT OR IGNORE INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)',
-                                         channel_id, guild_id, due)
+                    await db.execute('UPDATE ticket_panel_tickets SET retry_after=? WHERE channel_id=?',
+                                     int(time.time()) + 900, channel_id)
                 except Exception:
-                    logging.exception('Could not close inactive advanced ticket')
-                    await db.execute('UPDATE ticket_panel_tickets SET retry_after=? WHERE channel_id=?', int(time.time()) + 900, channel_id)
-        await self.process_pending_deletions(now)
+                    logging.exception('Could not schedule a retry for ticket %s', channel_id)
+        try:
+            await self.process_pending_deletions(now)
+        except Exception:
+            logging.exception('Could not process pending ticket deletions')
 
     @timeout_loop.before_loop
     async def before_timeout(self):

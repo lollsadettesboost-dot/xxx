@@ -54,7 +54,7 @@ async def build(channel: discord.TextChannel, title: str, info: str) -> BinaryIO
                 for value in component_text(comp):
                     body += f"<div class='e'>{html.escape(value)}</div>"
             for a in m.attachments:
-                body += f"<div><a href='{html.escape(a.url, quote=True)}'>{html.escape(a.filename)}</a></div>"
+                body += f"<div><a href='{html.escape(a.url, quote=True)}'>{html.escape(a.filename)}</a> <small>(not stored in this transcript; Discord link may expire)</small></div>"
             for sticker in getattr(m, 'stickers', ()):
                 body += f"<div>Sticker: {html.escape(sticker.name)}</div>"
             if getattr(m, 'edited_at', None):

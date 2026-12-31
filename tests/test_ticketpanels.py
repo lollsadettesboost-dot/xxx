@@ -269,7 +269,9 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.reopen(self.channel)
         await self.cog.process_pending_deletions(1299)
         self.channel.delete.assert_not_awaited()
-        await self.cog.process_pending_deletions(1300)
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'latest'))) as build:
+            await self.cog.process_pending_deletions(1300)
+        build.assert_awaited_once()
         self.channel.delete.assert_awaited_once()
         self.assertIsNone(await self.cog.ticket(200))
         self.assertIsNone(await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=?', 200))
@@ -453,6 +455,88 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         await OwnerExtras.database_tickets.callback(owner_cog, ctx, -1)
         self.assertEqual((await db.fetchone('SELECT counter FROM ticket_panel_settings WHERE guild_id=?', 1))[0], 41)
 
+    async def test_basic_reset_preserves_historical_ticket_number(self):
+        await db.execute('DELETE FROM ticket_panels WHERE guild_id=1')
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,open) VALUES (200,1,2,42,0)')
+        self.owner.guild_permissions.manage_guild = True
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, send=AsyncMock())
+        await Tickets.t_reset.callback(self.tickets, ctx)
+        button = next(item for item in ctx.send.await_args.kwargs['view'].walk_children()
+                      if getattr(item, 'label', None) == 'Confirm Reset')
+        await button.callback(SimpleNamespace(user=self.owner, guild_id=1, response=SimpleNamespace(defer=AsyncMock()),
+            message=SimpleNamespace(delete=AsyncMock()), channel=SimpleNamespace(send=AsyncMock())))
+        self.assertEqual(await next_ticket_number(self.bot, 1), 43)
+
+    async def test_basic_ticket_preserves_long_answers_in_an_attachment(self):
+        cat = await db.insert("INSERT INTO ticket_categories (guild_id,name) VALUES (1,'Support')")
+        interaction = self.close_interaction()
+        answers = [(str(i), str(i) * 999 + '!') for i in range(5)]
+        captured = []
+        async def send(**kwargs):
+            text = ''.join(getattr(item, 'content', '') for item in kwargs['view'].walk_children())
+            self.assertLessEqual(len(text), 4000)
+            captured.append(kwargs['file'].fp.read().decode())
+        self.channel.send.side_effect = send
+        await self.tickets._open_ticket(interaction, cat, answers)
+        for _, answer in answers:
+            self.assertIn(answer, captured[0])
+
+    async def test_basic_ticket_rolls_back_if_posting_controls_fails(self):
+        cat = await db.insert("INSERT INTO ticket_categories (guild_id,name) VALUES (1,'Support')")
+        self.channel.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no')
+        with self.assertRaises(discord.HTTPException):
+            await self.tickets._open_ticket(self.close_interaction(), cat)
+        self.channel.delete.assert_awaited_once()
+        self.assertIsNone(await db.fetchone('SELECT 1 FROM tickets WHERE channel_id=200'))
+
+    async def test_nonstaff_ticket_owner_gets_claim_and_transfer_errors(self):
+        await self.add_open_ticket()
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
+        await Tickets.t_claim.callback(self.tickets, ctx)
+        await Tickets.t_transfer.callback(self.tickets, ctx, self.owner)
+        self.assertEqual(ctx.send.await_count, 2)
+
+    async def test_ticket_member_http_errors_are_reported(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
+        self.channel.set_permissions.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no')
+        for command in (Tickets.t_adduser, Tickets.t_removeuser):
+            await command.callback(self.tickets, ctx, Member(3, self.guild))
+        self.assertEqual(ctx.send.await_count, 2)
+
+    async def test_staff_can_confirm_basic_delete_even_when_reply_channel_disappears(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,open) VALUES (200,1,2,6,0)')
+        self.owner.guild_permissions.manage_guild = True
+        ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
+        await Tickets.t_delete.callback(self.tickets, ctx)
+        view = ctx.send.await_args.kwargs['view']
+        yes = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Confirm Delete')
+        self.channel.delete.assert_not_awaited()
+        i = self.close_interaction()
+        i.followup.send.side_effect = discord.NotFound(SimpleNamespace(status=404, reason='Not Found'), 'channel removed')
+        with patch.object(self.tickets, 'send_transcript', AsyncMock(return_value=True)) as archive:
+            await yes.callback(i)
+        archive.assert_awaited_once()
+        self.channel.delete.assert_awaited_once()
+
+    async def test_gateway_session_rechecks_activity(self):
+        self.cog.recover_activity = AsyncMock()
+        await self.cog.on_ready()
+        self.cog.recover_activity.assert_awaited_once()
+
+    async def test_inactivity_loop_continues_after_one_bad_ticket(self):
+        await self.add_open_ticket()
+        await db.execute("INSERT INTO ticket_panel_tickets SELECT 201,guild_id,owner_id,panel_id,number,category_name,support_roles,transcript_id,opened,last_activity,creator_sent,closed,retry_after,activity_known,archived FROM ticket_panel_tickets WHERE channel_id=200")
+        self.channels[201] = SimpleNamespace(id=201)
+        real = self.cog.ticket
+        async def lookup(channel_id):
+            if channel_id == 200:
+                raise RuntimeError('database busy')
+            return await real(channel_id)
+        with patch.object(self.cog, 'ticket', side_effect=lookup), patch.object(self.cog, '_close', AsyncMock(return_value=None)) as close, self.assertLogs(level='ERROR'):
+            await self.cog.timeout_loop.coro(self.cog)
+        self.assertEqual(close.await_args.args[0].id, 201)
+
     async def test_legacy_reset_resets_legacy_counter_without_advanced_panels(self):
         await db.execute('DELETE FROM ticket_panels WHERE guild_id=?', 1)
         await next_ticket_number(self.bot, 1)
@@ -478,11 +562,23 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.send_message.assert_awaited_once()
         self.assertIsNotNone(await db.fetchone('SELECT 1 FROM ticket_config WHERE guild_id=?', 1))
 
+    async def test_legacy_queue_does_not_delete_until_reconfirmed(self):
+        await self.add_open_ticket()
+        await db.execute('UPDATE tickets SET open=0 WHERE channel_id=200')
+        await db.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=200')
+        await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (200,1,0)')
+        with patch.object(self.cog, 'transcript', new_callable=AsyncMock) as archive:
+            await self.cog.process_pending_deletions(100)
+            archive.assert_not_awaited()
+            self.channel.delete.assert_not_awaited()
+            await self.cog.delete_ticket(self.channel, self.owner)
+        self.channel.delete.assert_awaited_once()
+
     async def test_scheduled_deletion_stops_after_repeated_failures_and_can_retry(self):
         await self.add_open_ticket()
         await db.execute('UPDATE tickets SET open=0 WHERE channel_id=?', 200)
         await db.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=?', 200)
-        await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due) VALUES (?,?,?)', 200, 1, 0)
+        await db.execute('INSERT INTO ticket_pending_deletions (channel_id,guild_id,due,confirmed) VALUES (?,?,?,1)', 200, 1, 0)
         self.owner.guild_permissions.manage_guild = True
         for now in (0, 900, 1800, 2700, 3600):
             with patch.object(self.cog, 'transcript', AsyncMock(side_effect=ValueError('missing transcript channel'))):
@@ -714,6 +810,23 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum('file' in call.kwargs for call in log.send.await_args_list), 2)
         self.owner.send.assert_not_awaited()
 
+    async def test_basic_close_does_not_delete_without_confirmation(self):
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
+        with patch.object(self.tickets, 'send_transcript', AsyncMock(return_value=True)), patch('cogs.tickets.asyncio.sleep', AsyncMock()):
+            await self.tickets.close(self.channel, self.owner)
+        self.channel.delete.assert_not_awaited()
+
+    async def test_inactivity_does_not_schedule_unconfirmed_deletion(self):
+        await self.add_open_ticket(transcript_id=201)
+        self.channels[201] = SimpleNamespace(id=201, send=AsyncMock())
+        data = initial_panel()
+        data['delete_delay'] = 60
+        await db.execute('UPDATE ticket_panels SET data=? WHERE id=1', json.dumps(data))
+        with patch('cogs.ticketpanels.transcript.build', AsyncMock(side_effect=lambda *a: io.BytesIO(b'test'))):
+            await self.cog.timeout_loop.coro(self.cog)
+        self.assertIsNone(await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=200'))
+        self.channel.delete.assert_not_awaited()
+
     async def test_legacy_close_archives_only_in_the_log_channel(self):
         await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
         await db.execute('UPDATE ticket_config SET log_channel=201 WHERE guild_id=1')
@@ -726,7 +839,7 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.tickets.send_transcript(self.channel))
         self.owner.send.assert_not_awaited()
         log.send.assert_awaited_once()
-        self.channel.delete.assert_awaited_once()
+        self.channel.delete.assert_not_awaited()
 
     async def test_recovery_uses_latest_owner_activity(self):
         opened = int(time.time()) - 2000
@@ -742,7 +855,7 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(row[9])
         self.assertTrue(row[12])
 
-    async def test_inactivity_archives_after_close_before_deleting(self):
+    async def test_inactivity_archives_after_close_and_preserves_channel(self):
         await self.add_open_ticket(transcript_id=201)
 
         async def archive(**kwargs):
@@ -754,10 +867,10 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))):
             await self.cog.timeout_loop.coro(self.cog)
         self.assertEqual(sum('file' in call.kwargs for call in log.send.await_args_list), 1)
-        self.channel.delete.assert_awaited_once()
+        self.channel.delete.assert_not_awaited()
         self.owner.send.assert_not_awaited()
 
-    async def test_inactivity_respects_configured_delete_delay(self):
+    async def test_confirmed_delete_after_inactivity_respects_configured_delay(self):
         await self.add_open_ticket(transcript_id=201)
         data = initial_panel()
         data['delete_delay'] = 60
@@ -765,10 +878,12 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.channels[201] = SimpleNamespace(id=201, send=AsyncMock())
         now = int(time.time())
         with patch('cogs.ticketpanels.time.time', return_value=now), patch(
-            'cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))
+            'cogs.ticketpanels.transcript.build', AsyncMock(side_effect=lambda *args: io.BytesIO(b'test'))
         ):
             await self.cog.timeout_loop.coro(self.cog)
             self.channel.delete.assert_not_awaited()
+            self.assertIsNone(await db.fetchone('SELECT 1 FROM ticket_pending_deletions WHERE channel_id=200'))
+            self.assertEqual(await self.cog.delete_ticket(self.channel, self.owner), 60)
             self.assertEqual(await db.fetchone('SELECT due FROM ticket_pending_deletions WHERE channel_id=200'), (now + 60,))
             await self.cog.process_pending_deletions(now + 60)
         self.channel.delete.assert_awaited_once()

@@ -66,6 +66,25 @@ class TicketSetupTests(unittest.IsolatedAsyncioTestCase):
         os.chdir(self.old)
         self.directory.cleanup()
 
+    async def test_large_imported_builder_stays_renderable(self):
+        setup = TicketSetup(self.ctx, None)
+        setup.blocks.extend({'type': 'text', 'content': 'a' * 1000} for _ in range(28))
+        view = setup.builder()
+        selects = [item for item in view.walk_children() if isinstance(item, discord.ui.Select)]
+        self.assertTrue(all(len(item.options) <= 25 for item in selects))
+        self.assertLessEqual(len(list(view.walk_children())), 40)
+        self.assertLessEqual(sum(len(item.content) for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)), 4000)
+        self.assertEqual(len(setup.blocks), 30)
+
+    async def test_category_add_rejects_plain_text_as_emoji(self):
+        await Tickets.cat_add.callback(self.tickets, self.ctx)
+        i = interaction(self.author, self.guild)
+        await button(self.ctx.send.await_args.kwargs['view'], 'Add Category').callback(i)
+        modal = i.response.send_modal.await_args.args[0]
+        await modal._cb(i, ['Support', 'not an emoji'])
+        self.assertIsNone(await db.fetchone('SELECT id FROM ticket_categories WHERE guild_id=1'))
+        i.response.send_message.assert_awaited()
+
     async def test_channel_and_role_mentions_resolve_uncached_and_update_panel(self):
         category = MagicMock(spec=discord.CategoryChannel)
         text = MagicMock(spec=discord.TextChannel)

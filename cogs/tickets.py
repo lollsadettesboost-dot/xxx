@@ -1,8 +1,11 @@
 import asyncio
+import io
 import json
 import logging
+import re
 import sqlite3
 import time
+from contextlib import suppress
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 import discord
@@ -18,6 +21,23 @@ from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, c
 from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
 
 PLACEHOLDER = "— Ticket category buttons / select menu will appear here —"
+
+
+def category_emoji_valid(emoji):
+    if not emoji:
+        return True
+    if re.fullmatch(r'<a?:[A-Za-z0-9_]{2,32}:[0-9]{15,20}>', emoji):
+        return True
+    return bool(re.fullmatch(r'(?:[0-9#*]\ufe0f?\u20e3|[\U0001f1e6-\U0001f1ff]{2}|'
+                             r'[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u21ff\u2300-\u23ff'
+                             r'\u25aa-\u27bf\u2934\u2935\u2b00-\u2bff\u3030\u303d\u3297\u3299'
+                             r'\U0001f000-\U0001faff][\ufe0f\u200d\U0001f000-\U0001faff'
+                             r'\U000e0020-\U000e007f\u2600-\u27bf]*)', emoji))
+
+
+def validate_panel_view(view):
+    if sum(len(item.content) for item in view.walk_children() if isinstance(item, ui.TextDisplay)) > 4000:
+        raise ValueError('The panel text exceeds 4,000 characters.')
 
 
 def component_url(value):
@@ -193,7 +213,7 @@ class TicketSetup(Owned):
         self.sel = min(self.sel, len(self.blocks) - 1)
         pick = ui.Select(placeholder="Select a component to manage...", options=[
             discord.SelectOption(label=f"{n + 1}. {names[b['type']]}"[:100], value=str(n), default=n == self.sel,
-                                 description=(b.get("content") or b.get("url") or "")[:90] or None) for n, b in enumerate(self.blocks)])
+                                 description=(b.get("content") or b.get("url") or "")[:90] or None) for n, b in enumerate(self.blocks) if n // 25 == self.sel // 25])
 
         async def choose(i):
             self.sel = int(pick.values[0])
@@ -209,6 +229,8 @@ class TicketSetup(Owned):
 
         async def add_cb(i):
             k = add.values[0]
+            if len(self.blocks) >= 25:
+                return await i.response.send_message('Remove a block before adding another (maximum 25).', ephemeral=True)
             if k == "sep":
                 self.blocks.append({"type": "sep"})
                 self.sel = len(self.blocks) - 1
@@ -231,6 +253,8 @@ class TicketSetup(Owned):
                         return await mi.response.send_message(str(exc), ephemeral=True)
                 if k == "thumb" and not component_url(vals[1].strip()):
                     return await mi.response.send_message("Enter a valid thumbnail URL.", ephemeral=True)
+                if len(self.blocks) >= 25:
+                    return await mi.response.send_message('Remove a block before adding another (maximum 25).', ephemeral=True)
                 self.blocks.append(blk)
                 self.sel = len(self.blocks) - 1
                 await self.update_modal(mi, self.builder())
@@ -313,9 +337,19 @@ class TicketSetup(Owned):
         async def nxt(i):
             await i.response.edit_message(view=self.configure())
 
+        try:
+            preview = self.preview()
+            # Reserve room for the builder's own menus and buttons.
+            trial = panel(*preview)
+            if len(list(trial.walk_children())) > 20:
+                raise ValueError('Preview needs a compact display.')
+            if sum(len(item.content) for item in trial.walk_children() if isinstance(item, ui.TextDisplay)) > 3500:
+                raise ValueError('Preview needs a compact display.')
+        except (KeyError, TypeError, ValueError):
+            preview = [ui.TextDisplay('Full preview exceeds the editor limit. Select a block to edit it.')]
         return panel(
             ui.TextDisplay(f"### Ticket Panel — Container Builder\nAccent Color: {('#' + self.accent) if self.accent else 'none'}\nPanel type: {self.kind}\nBlocks: {len(self.blocks)}"),
-            sep(), *self.preview(), sep(), row(pick),
+            sep(), *preview, sep(), row(pick),
             row(button("Edit", self.guard(edit)), button("Move Up", mover(-1)), button("Move Down", mover(1)),
                 button("Remove", self.guard(remove), discord.ButtonStyle.danger)),
             row(add),
@@ -360,6 +394,12 @@ class TicketSetup(Owned):
     async def save(self, i):
         if not self.panel_channel:
             return await i.response.send_message("Select a panel channel first.", ephemeral=True)
+        if self.style == 'container':
+            try:
+                validate_panel_view(panel(*blocks_to_items(self.blocks, opener_row(
+                    [{'id': n, 'name': str(n), 'emoji': None} for n in range(5)], self.kind))))
+            except ValueError:
+                return await i.response.send_message('Reduce the panel text or component count before saving.', ephemeral=True)
         data = {"blocks": self.blocks, "accent": self.accent, "embed": self.embed}
         await db.execute("INSERT INTO ticket_config (guild_id, panel_style, panel_data, panel_type, log_channel, parent_category, counter, panel_channel) "
                          "VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(guild_id) DO UPDATE SET panel_style=excluded.panel_style, "
@@ -551,6 +591,15 @@ class Tickets(commands.Cog):
             if i.guild_id != ctx.guild.id or not i.user.guild_permissions.manage_guild:
                 return await i.response.send_message('Manage Server permission is required.', ephemeral=True)
             async with db.transaction() as conn:
+                async with conn.execute('SELECT MAX(number) FROM tickets WHERE guild_id=?', (i.guild_id,)) as cursor:
+                    previous_number = (await cursor.fetchone())[0]
+                if previous_number is not None:
+                    async with conn.execute('SELECT counter FROM ticket_config WHERE guild_id=?', (i.guild_id,)) as cursor:
+                        previous_config = await cursor.fetchone()
+                    previous_number = max(previous_number, (previous_config or (0,))[0])
+                    await conn.execute('INSERT INTO ticket_panel_settings (guild_id,counter) VALUES (?,?) '
+                                       'ON CONFLICT(guild_id) DO UPDATE SET counter=MAX(counter,excluded.counter)',
+                                       (i.guild_id, previous_number))
                 for table in ("ticket_config", "ticket_categories", "ticket_support"):
                     await conn.execute(f"DELETE FROM {table} WHERE guild_id=?", (i.guild_id,))
                 async with conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_panels'") as cursor:
@@ -561,7 +610,7 @@ class Tickets(commands.Cog):
                         panels = await cursor.fetchone()
                 async with conn.execute("SELECT 1 FROM ticket_panel_tickets WHERE guild_id=? LIMIT 1", (i.guild_id,)) as cursor:
                     history = await cursor.fetchone()
-                if not panels and not history:
+                if not panels and not history and previous_number is None:
                     await conn.execute("UPDATE ticket_panel_settings SET counter=0 WHERE guild_id=?", (i.guild_id,))
             await finish(i, "Ticket configuration has been reset.", ctx.guild)
         await ctx.send(view=confirm_view(ctx, "Reset basic ticket configuration and support roles? Existing tickets, history and additional panels are kept.", "Confirm Reset", yes))
@@ -580,6 +629,18 @@ class Tickets(commands.Cog):
             return await ctx.send(view=error('At most 25 categories fit in a panel.'))
         channel = channel or (ctx.guild.get_channel(c["panel_channel"]) if c.get("panel_channel") else None) or ctx.channel
         kind = "select" if len(cats) > 5 else c["type"]
+        if len(cats) > 25:
+            return await ctx.send(view=error('A ticket panel supports up to 25 categories. Reduce the category count before sending.'))
+        if any(not category_emoji_valid(category['emoji']) for category in cats):
+            return await ctx.send(view=error('A ticket category has an invalid emoji. Update the category before sending.'))
+        try:
+            await self.send_ticket_panel(channel, c, cats, kind)
+        except (discord.HTTPException, KeyError, TypeError, ValueError):
+            return await ctx.send(view=error('Could not send the ticket panel. Check its size, emojis and my permissions.'))
+        if channel != ctx.channel:
+            await ctx.send(view=success(f"Ticket panel sent to {channel.mention}."))
+
+    async def send_ticket_panel(self, channel, c, cats, kind):
         if c["style"] == "embed":
             e = c["data"]["embed"]
             try:
@@ -589,15 +650,15 @@ class Tickets(commands.Cog):
             v = ui.View(timeout=None)
             for item in opener_row(cats, kind).children:
                 v.add_item(item)
-            await channel.send(embed=discord.Embed(title=e.get("title"), description=e.get("description"), color=col), view=v)
+            await channel.send(embed=discord.Embed(title=e.get("title"), description=e.get("description"), color=col),
+                               view=v, allowed_mentions=discord.AllowedMentions.none())
         else:
             parts = blocks_to_items(c["data"]["blocks"], opener_row(cats, kind))
             acc = c["data"].get("accent")
             v = ui.LayoutView(timeout=None)
             v.add_item(ui.Container(*parts, accent_colour=int(acc, 16) if acc else None))
-            await channel.send(view=v)
-        if channel != ctx.channel:
-            await ctx.send(view=success(f"Ticket panel sent to {channel.mention}."))
+            validate_panel_view(v)
+            await channel.send(view=v, allowed_mentions=discord.AllowedMentions.none())
 
     # ---------------- categories
     @commands.group(name="category", invoke_without_command=True, extras={"perm": "Manage Server"}, case_insensitive=True)
@@ -636,7 +697,7 @@ class Tickets(commands.Cog):
                     if not await allowed(mi):
                         return
                     name, emoji = vals[0].strip(), (vals[1] or "").strip() or None
-                    if not name or len(name) > 80 or (emoji and len(emoji) > 100):
+                    if not name or len(name) > 80 or (emoji and (len(emoji) > 100 or not category_emoji_valid(emoji))):
                         return await mi.response.send_message('Enter a category name of up to 80 characters and a valid emoji.', ephemeral=True)
                     category_id = await db.insert("INSERT INTO ticket_categories (guild_id, name, emoji, questions) VALUES (?, ?, ?, '[]')", mi.guild_id, name, emoji)
                     await update_modal(mi, added_page(category_id, name))
@@ -737,7 +798,7 @@ class Tickets(commands.Cog):
     @ticket.command(name="claim", extras={"perm": "Support Role"})
     async def t_claim(self, ctx):
         """Claim this ticket."""
-        if not (t := await self._in_ticket(ctx)) or not await is_support(ctx.author, ctx.channel.id):
+        if not (t := await self._in_ticket(ctx, staff_only=True)):
             return
         await self.claim(ctx.channel, ctx.author, t, lambda **kw: ctx.send(**kw))
 
@@ -805,10 +866,11 @@ class Tickets(commands.Cog):
 
     @ticket.command(name="delete", extras={"perm": "Support Role"})
     async def t_delete(self, ctx):
-        """Archive and delete an advanced ticket after confirmation."""
+        """Archive and delete a closed ticket after confirmation."""
         advanced = self.bot.get_cog('TicketPanels')
-        if not advanced or not await advanced.is_advanced(ctx.channel.id):
-            return await ctx.send(view=error('This is not an advanced ticket.'))
+        is_advanced = advanced and await advanced.is_advanced(ctx.channel.id)
+        if not is_advanced and not (await ticket_row(ctx.channel.id) or await ticket_row(ctx.channel.id, closed=True)):
+            return await ctx.send(view=error('This is not a ticket.'))
         if not await is_support(ctx.author, ctx.channel.id):
             return await ctx.send(view=error('Only support staff can delete tickets.'))
         if await ticket_row(ctx.channel.id):
@@ -824,7 +886,16 @@ class Tickets(commands.Cog):
                 if not await is_support(i.user, i.channel_id):
                     started = False
                     return await i.followup.send('Only support staff can delete tickets.', ephemeral=True)
-                delay = await advanced.delete_ticket(i.channel, i.user)
+                if is_advanced:
+                    delay = await advanced.delete_ticket(i.channel, i.user)
+                else:
+                    ticket = await ticket_row(i.channel_id, closed=True)
+                    if not ticket or ticket['guild'] != i.guild_id:
+                        raise ValueError('Close the ticket before deleting it.')
+                    async with ticket_open_lock(self.bot, i.guild_id, ticket['owner']):
+                        await self.send_transcript(i.channel, refresh=True)
+                        await i.channel.delete(reason=f'Ticket deleted by {i.user}')
+                    delay = 0
             except ValueError as exc:
                 started = False
                 return await i.followup.send(str(exc), ephemeral=True)
@@ -833,8 +904,10 @@ class Tickets(commands.Cog):
                 logging.exception('Could not archive and delete ticket %s', i.channel_id)
                 return await i.followup.send('Could not archive and delete the ticket.', ephemeral=True)
             text = f'Ticket archived; deletion scheduled in {delay} seconds.' if delay else 'Ticket archived and deleted.'
-            await i.followup.send(text, ephemeral=True)
-        await ctx.send(view=confirm_view(ctx, 'Archive and delete this ticket?', 'Confirm Delete', yes))
+            with suppress(discord.NotFound):
+                await i.followup.send(text, ephemeral=True)
+        await ctx.send(view=confirm_view(ctx, 'Archive and delete this ticket?', 'Confirm Delete', yes,
+                                         on_cancel_text='Ticket deletion cancelled.'))
 
     @ticket.command(name='retrydelete', extras={'perm': 'Support Role'})
     async def t_retrydelete(self, ctx):
@@ -846,7 +919,7 @@ class Tickets(commands.Cog):
             return await ctx.send(view=error('This is not an advanced ticket.'))
         async with db.transaction() as connection:
             cursor = await connection.execute(
-                'UPDATE ticket_pending_deletions SET attempts=0,last_error=NULL,due=? WHERE channel_id=? AND guild_id=? AND attempts>=5',
+                'UPDATE ticket_pending_deletions SET attempts=0,last_error=NULL,due=? WHERE channel_id=? AND guild_id=? AND confirmed=1 AND attempts>=5',
                 (int(time.time()), ctx.channel.id, ctx.guild.id))
             changed = cursor.rowcount
         if not changed:
@@ -901,8 +974,8 @@ class Tickets(commands.Cog):
     @ticket.command(name="transfer", extras={"perm": "Support Role", "usage": "ticket transfer <@user>"})
     async def t_transfer(self, ctx, user: discord.Member):
         """Transfer the claim to another staff member."""
-        t = await self._in_ticket(ctx)
-        if not t or not await is_support(ctx.author, ctx.channel.id):
+        t = await self._in_ticket(ctx, staff_only=True)
+        if not t:
             return
         advanced = self.bot.get_cog('TicketPanels')
         if advanced and not await advanced.claims_enabled(ctx.channel.id):
@@ -935,7 +1008,10 @@ class Tickets(commands.Cog):
         advanced = self.bot.get_cog('TicketPanels')
         if advanced and await advanced.is_advanced(ctx.channel.id) and user.id in (t['owner'], ctx.guild.me.id):
             return await ctx.send(view=error('Choose a member other than the ticket owner or bot.'))
-        await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+        try:
+            await ctx.channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+        except discord.HTTPException:
+            return await ctx.send(view=error('Could not change ticket access. Check my channel permissions.'))
         await ctx.send(view=success(f"{user.mention} has been added to the ticket."))
 
     @ticket.command(name="removeuser", aliases=["remove"], extras={"perm": "Support Role", "usage": "ticket removeuser <@user>"})
@@ -948,7 +1024,10 @@ class Tickets(commands.Cog):
             return await ctx.send(view=error('Choose a member other than the ticket owner or bot.'))
         if ctx.author.id == t['owner'] and await is_support(user, ctx.channel.id):
             return await ctx.send(view=error('Only staff can remove another support member.'))
-        await ctx.channel.set_permissions(user, overwrite=None)
+        try:
+            await ctx.channel.set_permissions(user, overwrite=None)
+        except discord.HTTPException:
+            return await ctx.send(view=error('Could not change ticket access. Check my channel permissions.'))
         await ctx.send(view=success(f"{user.mention} has been removed from the ticket."))
 
     @ticket.command(name="controls", extras={"perm": "Support Role"})
@@ -1063,15 +1142,33 @@ class Tickets(commands.Cog):
                 logging.exception('Could not remove unsaved ticket channel %s', ch.id)
             raise
         parts = [ui.TextDisplay(f"## {cat['emoji'] or '🎫'} {cat['name']}\nHello {i.user.mention}, support will be with you shortly.\n-# Ticket #{num:03d}")]
+        attachment = None
         if answers:
-            parts += [sep(), ui.TextDisplay("### Information Provided by User\n" + "\n".join(f"**{q}**\n{a or '—'}" for q, a in answers))]
+            details = "\n".join(f"**{q}**\n{a or '—'}" for q, a in answers)
+            if len(details) + len(parts[0].content) + 40 > 4000:
+                attachment = discord.File(io.BytesIO(details.encode()), filename='ticket-answers.txt')
+                parts += [sep(), ui.TextDisplay('### Information Provided by User'), ui.File(media='attachment://ticket-answers.txt')]
+            else:
+                parts += [sep(), ui.TextDisplay("### Information Provided by User\n" + details)]
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
         controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))
         parts += [sep(), controls]
         v = ui.LayoutView(timeout=None)
         v.add_item(ui.Container(*parts, accent_colour=ACCENT))
-        await ch.send(view=v)
+        try:
+            kwargs = {'file': attachment} if attachment else {}
+            await ch.send(view=v, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+        except (discord.HTTPException, OSError, ValueError):
+            try:
+                await ch.delete(reason='Could not post ticket controls')
+            except discord.HTTPException:
+                logging.exception('Could not remove incomplete ticket channel %s', ch.id)
+            await db.execute('DELETE FROM tickets WHERE channel_id=? AND guild_id=?', ch.id, g.id)
+            raise
+        finally:
+            if attachment:
+                attachment.close()
         await i.followup.send(f"{E.TICK} Your ticket has been created: {ch.mention}", ephemeral=True)
 
     async def claim(self, channel, member, t, send):
@@ -1087,12 +1184,12 @@ class Tickets(commands.Cog):
             return await send(view=error('This ticket is already claimed or closed.'))
         await send(view=panel(ui.TextDisplay(f"<@{t['owner']}>\nYour ticket has been claimed by {member.mention}\nPlease be patient!"), timeout=None))
 
-    async def send_transcript(self, channel):
+    async def send_transcript(self, channel, *, refresh=False):
         t = await ticket_row(channel.id, closed=True)
         g = channel.guild
         if not t or t['guild'] != g.id:
             raise ValueError('Close the ticket before creating a transcript.')
-        if await db.fetchone('SELECT 1 FROM ticket_legacy_archives WHERE channel_id=?', channel.id):
+        if not refresh and await db.fetchone('SELECT 1 FROM ticket_legacy_archives WHERE channel_id=?', channel.id):
             return False
         c = await cfg(g.id)
         log = g.get_channel(c['log']) if c and c['log'] else None
@@ -1144,13 +1241,7 @@ class Tickets(commands.Cog):
                 except discord.HTTPException:
                     logging.warning('Could not notify staff about the transcript failure for ticket %s.', channel.id)
                 return ClosedTicket.RETAINED
-            await asyncio.sleep(5)
-            try:
-                await channel.delete(reason=f"Ticket closed by {by}")
-            except discord.HTTPException:
-                logging.exception('Could not delete the archived ticket channel')
-                return ClosedTicket.ARCHIVED
-            return ClosedTicket.DELETED
+            return ClosedTicket.ARCHIVED
 
     # ---------------- button / menu handler (restart ke baad bhi chalta hai)
     @commands.Cog.listener()

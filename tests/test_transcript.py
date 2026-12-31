@@ -34,3 +34,12 @@ class TranscriptTests(unittest.IsolatedAsyncioTestCase):
     async def test_oversized_transcript_fails_instead_of_truncating(self):
         with self.assertRaisesRegex(ValueError, 'upload limit'):
             await transcript.build(self.channel(self.message(), limit=50), 'Title', 'Info')
+
+    async def test_unstored_attachments_are_labelled(self):
+        message = self.message()
+        message.attachments = [NS(url='https://cdn.discordapp.com/photo.png', filename='photo.png')]
+        with await transcript.build(self.channel(message), 'Title', 'Info') as file:
+            body = file.read().decode()
+        self.assertIn('photo.png', body)
+        self.assertIn('not stored in this transcript', body)
+        self.assertIn('Discord link may expire', body)
