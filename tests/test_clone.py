@@ -243,6 +243,38 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await fresh.load_clone_settings(10, 'server'), {})
             self.assertEqual(await fresh.load_clone_settings(9, 'category'), {})
 
+    async def test_replays_excluded_and_deleted_webhook_messages_through_one_neutral_webhook(self):
+        async with temporary_db():
+            standard = SimpleNamespace(id=501, send=AsyncMock(return_value=SimpleNamespace(id=1001)))
+            replay = SimpleNamespace(id=502, send=AsyncMock(side_effect=[SimpleNamespace(id=1002), SimpleNamespace(id=1003)]))
+            author = SimpleNamespace(display_name='Original app', display_avatar=SimpleNamespace(url='https://example.com/a.png'))
+            def message(mid, wid):
+                return SimpleNamespace(id=mid, webhook_id=wid, content='Announcement', embeds=[discord.Embed(title='Update')],
+                                       components=[], attachments=[], author=author, flags=discord.MessageFlags())
+            async def history(**_):
+                for item in (message(91, None), message(92, 101), message(93, 100), message(94, 102)):
+                    yield item
+            source = SimpleNamespace(id=5, history=history, _state=SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=[{'id': '100', 'type': 1, 'name': 'Updates'},
+                                                       {'id': '101', 'type': 1, 'application_id': '789', 'name': 'App'}]))))
+            target = SimpleNamespace(id=6, webhooks=AsyncMock(side_effect=[[], [standard, replay]]),
+                                     create_webhook=AsyncMock(side_effect=[standard, replay]))
+            cog = Clone(None)
+            await cog.cog_load()
+            first = await cog.copy_webhooks(source, target, history=True, include_unmapped=True)
+            second = await Clone(None).copy_webhooks(source, target, history=True, include_unmapped=True)
+            self.assertEqual((first.created, first.skipped, first.messages, first.messages_via_replay), (1, 1, 3, 2))
+            self.assertEqual((second.messages, second.messages_present, second.messages_unmapped), (0, 3, 0))
+            standard.send.assert_awaited_once()
+            self.assertEqual(replay.send.await_count, 2)
+            sent = replay.send.await_args.kwargs
+            self.assertNotIn('username', sent)
+            self.assertNotIn('avatar_url', sent)
+            self.assertEqual(sent['embeds'][0].title, 'Update')
+            self.assertFalse(sent['allowed_mentions'].everyone)
+            self.assertEqual(target.create_webhook.await_count, 2)
+            self.assertTrue(all(call.kwargs['name'] != 'App' for call in target.create_webhook.await_args_list))
+
     async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
         async with temporary_db():
             raw = [

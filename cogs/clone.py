@@ -308,6 +308,7 @@ class WebhookCopy:
     messages_failed: int = 0
     messages_adjusted: int = 0
     messages_unmapped: int = 0
+    messages_via_replay: int = 0
     reasons: dict[str, int] = field(default_factory=dict)
 
     def note(self, result, reason):
@@ -320,6 +321,8 @@ class WebhookCopy:
                  f'**{self.skipped}** skipped · **{self.failed}** failed.')
         messages = (f'**{self.messages}** messages copied · **{self.messages_present}** already copied · '
                     f'**{self.messages_adjusted}** adapted · **{self.messages_failed}** failed or unconfirmed.')
+        if self.messages_via_replay:
+            messages += f'\n**{self.messages_via_replay}** republished through Liability Replay.'
         if self.messages_unmapped:
             messages += f'\n**{self.messages_unmapped}** from excluded or unavailable webhooks skipped.'
         return '\n'.join(part for part in (hooks, messages, reasons) if part)
@@ -353,6 +356,9 @@ class Clone(commands.Cog):
                 source_message INTEGER NOT NULL, target_channel INTEGER NOT NULL, target_message INTEGER,
                 PRIMARY KEY (source_message, target_channel)
             );
+            CREATE TABLE IF NOT EXISTS clone_webhook_replay (
+                target_channel INTEGER PRIMARY KEY, target_hook INTEGER
+            );
             CREATE TABLE IF NOT EXISTS clone_panel_settings (
                 owner_id INTEGER NOT NULL, action TEXT NOT NULL, settings TEXT NOT NULL,
                 PRIMARY KEY (owner_id, action)
@@ -381,7 +387,7 @@ class Clone(commands.Cog):
             return await ctx.send(view=await ClonePanel(ctx, self).entry())
         await ctx.send(view=box(ui.TextDisplay('### Clone\n`clone server <source server ID> <target server ID> [options]`\n'
                                               '`clone category <source server ID> <target server ID> <category ID> [target category ID] [webhooks]`\n'
-                                              '`clone webhooks <source channel ID> <target channel ID> [profiles-only]`\n'
+                                              '`clone webhooks <source channel ID> <target channel ID> [profiles-only|incoming-only]`\n'
                                               '`clone media <source channel ID> <target channel ID> [prefix mode padding start extension]`\n'
                                               '`clone paid <source server ID> <target server ID> <target channel 1 ID> <target channel 2 ID> [prefix mode padding start extension]`\n'
                                               '`clone stop <target server or channel ID>`\n'
@@ -431,7 +437,7 @@ class Clone(commands.Cog):
             return False
         return not history or (isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel))
 
-    async def copy_webhooks(self, source, target, *, user_id=None, stop=None, history=False):
+    async def copy_webhooks(self, source, target, *, user_id=None, stop=None, history=False, include_unmapped=False):
         # discord.py's Webhook model does not expose application_id. Project
         # the authenticated response to metadata without reading its token.
         raw = await source._state.http.channel_webhooks(source.id)
@@ -506,29 +512,66 @@ class Clone(commands.Cog):
                              created.id, ident, target.id)
             existing[created.id] = mapped[ident] = created
             result.created += 1
-        if history and mapped and (stop is None or not stop.is_set()):
+        if history and (mapped or include_unmapped) and (stop is None or not stop.is_set()):
             if getattr(source, 'history', None) is None or isinstance(target, discord.ForumChannel):
                 result.note('messages_failed', 'Forum posts and threads are not included in webhook history')
             elif user_id is not None and not await self.webhook_access(source, target, user_id, history=True):
                 result.note('messages_failed', 'History access or destination send permission missing')
             else:
-                await self.replay_webhook_messages(source, target, mapped, result, user_id=user_id, stop=stop)
+                async def resolve_replay_hook():
+                    return await self.replay_webhook(target, existing)
+
+                await self.replay_webhook_messages(source, target, mapped, result, user_id=user_id, stop=stop,
+                                                   replay_hook=resolve_replay_hook if include_unmapped else None)
         return result
 
-    async def replay_webhook_messages(self, source, target, mapped, result, *, user_id=None, stop=None):
+    @staticmethod
+    async def replay_webhook(target, existing):
+        """Reuse only a replay webhook created and recorded by Liability."""
+        row = await db.fetchone('SELECT target_hook FROM clone_webhook_replay WHERE target_channel=?', target.id)
+        if row is not None:
+            if row[0] is None:
+                raise ValueError('Previous replay webhook creation is unconfirmed')
+            if row[0] in existing:
+                return existing[row[0]]
+            await db.execute('DELETE FROM clone_webhook_replay WHERE target_channel=? AND target_hook=?',
+                             target.id, row[0])
+        if len(existing) >= 15:
+            raise ValueError('Destination webhook limit reached')
+        async with db.transaction() as conn:
+            async with conn.execute('INSERT OR IGNORE INTO clone_webhook_replay (target_channel) VALUES (?)',
+                                    (target.id,)) as cursor:
+                if cursor.rowcount != 1:
+                    raise ValueError('Another clone reserved the replay webhook')
+        try:
+            hook = await target.create_webhook(name='Liability Replay', reason='Replay public webhook messages')
+        except (discord.HTTPException, ValueError) as exc:
+            if isinstance(exc, ValueError) or 400 <= exc.status < 500:
+                await db.execute('DELETE FROM clone_webhook_replay WHERE target_channel=? AND target_hook IS NULL',
+                                 target.id)
+            raise
+        await db.execute('UPDATE clone_webhook_replay SET target_hook=? WHERE target_channel=?', hook.id, target.id)
+        existing[hook.id] = hook
+        return hook
+
+    async def replay_webhook_messages(self, source, target, mapped, result, *, user_id=None, stop=None, replay_hook=None):
         def stopped():
             return stop is not None and stop.is_set()
 
+        fallback = None
+        fallback_unavailable = False
         try:
             limit = min(25 * 1024 * 1024, getattr(getattr(target, 'guild', None), 'filesize_limit', 25 * 1024 * 1024))
             async for message in source.history(limit=None, oldest_first=True):
                 if stopped():
                     break
-                if message.webhook_id not in mapped:
-                    if message.webhook_id is not None:
-                        result.messages_unmapped += 1
+                if message.webhook_id is None:
                     continue
-                hook = mapped[message.webhook_id]
+                hook = mapped.get(message.webhook_id)
+                remapped = hook is None or (isinstance(hook, discord.Webhook) and hook.token is None)
+                if remapped and replay_hook is None:
+                    result.messages_unmapped += 1
+                    continue
                 args = (message.id, target.id)
                 previous = await db.fetchone(
                     'SELECT target_message FROM clone_webhook_message WHERE source_message=? AND target_channel=?', *args)
@@ -554,6 +597,28 @@ class Clone(commands.Cog):
                     ):
                         result.note('messages_failed', 'Permissions changed or destination cannot attach files')
                         continue
+                    if stopped():
+                        break
+                    if remapped:
+                        if not fallback_unavailable and fallback is None:
+                            try:
+                                fallback = await replay_hook()
+                            except (discord.HTTPException, ValueError, OSError, asyncio.TimeoutError):
+                                fallback_unavailable = True
+                            if fallback is not None and user_id is not None and not await self.webhook_access(
+                                source, target, user_id, history=True, files=bool(snapshot.files)
+                            ):
+                                result.note('messages_failed', 'History permissions changed; stopped copying messages')
+                                break
+                        if fallback is None:
+                            result.note('messages_failed', 'Liability Replay webhook unavailable; check permissions and channel limits')
+                            continue
+                        if stopped():
+                            break
+                        # The replacement is intentionally identifiable as Liability.
+                        snapshot.options.pop('username', None)
+                        snapshot.options.pop('avatar_url', None)
+                        hook = fallback
                     async with db.transaction() as conn:
                         async with conn.execute(
                             'INSERT OR IGNORE INTO clone_webhook_message (source_message,target_channel) VALUES (?,?)', args
@@ -570,6 +635,7 @@ class Clone(commands.Cog):
                     await db.execute('UPDATE clone_webhook_message SET target_message=? '
                                      'WHERE source_message=? AND target_channel=?', sent.id, *args)
                     result.messages += 1
+                    result.messages_via_replay += int(remapped)
                     result.messages_adjusted += int(snapshot.adjusted)
                 except (TypeError, ValueError, aiohttp.ClientError, OSError, asyncio.TimeoutError, discord.HTTPException):
                     result.note('messages_failed', 'Discord rejected a message, or its delivery could not be confirmed')
@@ -584,13 +650,14 @@ class Clone(commands.Cog):
     async def clone_webhooks(self, ctx, source_id: int, target_id: int, *, options: str = ''):
         """Copy incoming webhooks and replay their messages in a different channel."""
         option = options.strip().lower()
-        if option not in ('', 'profiles-only'):
-            return await ctx.send(view=error('Use no option to include messages, or use profiles-only.'))
+        if option not in ('', 'profiles-only', 'incoming-only'):
+            return await ctx.send(view=error('Use profiles-only, incoming-only, or no option to replay all webhook messages.'))
         source, target = self.bot.get_channel(source_id), self.bot.get_channel(target_id)
         access_error = 'You and I need Manage Webhooks and channel access in both channels.'
         if not await self.webhook_access(source, target, ctx.author.id):
             return await ctx.send(view=error(access_error))
-        history = not option and isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel)
+        history = option != 'profiles-only' and isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel)
+        include_unmapped = history and option != 'incoming-only'
         if history and not await self.webhook_access(source, target, ctx.author.id, history=True):
             return await ctx.send(view=error('We also need Read Message History in the source and Send Messages in the destination.'))
         lock = self.lock_for(target.guild.id)
@@ -615,7 +682,8 @@ class Clone(commands.Cog):
                     if not await self.webhook_access(source, target, interaction.user.id, history=history):
                         started = False
                         return await self.update_progress(progress, 'Access changed. Nothing was copied.')
-                    result = await self.copy_webhooks(source, target, user_id=interaction.user.id, stop=stop, history=history)
+                    result = await self.copy_webhooks(source, target, user_id=interaction.user.id, stop=stop,
+                                                      history=history, include_unmapped=include_unmapped)
                     title = 'Webhook clone stopped' if stop.is_set() else 'Webhook clone finished'
                     await self.update_progress(progress, f'### {title}\n{result.summary()}')
             except (discord.HTTPException, asyncio.TimeoutError):
@@ -625,9 +693,13 @@ class Clone(commands.Cog):
                 if self.media_stops.get(target.id) is stop:
                     self.media_stops.pop(target.id, None)
 
-        note = (' This also replays public messages from those webhooks into the destination, including supported embeds '
+        note = (' This replays webhook messages into the destination, including supported embeds '
                 'and layouts, with mentions turned off. Verify who can view the destination first.' if history else
                 ' This copies profiles only. Webhook history is supported for text and announcement channels.')
+        if include_unmapped:
+            note += ' Messages from excluded or deleted webhooks are republished as Liability Replay.'
+        elif history:
+            note += ' Only messages from mapped incoming webhooks are included.'
         await send_confirm(ctx, f'Copy incoming webhooks from channel `{source.id}` to channel `{target.id}`? '
                            'Existing copies will be reused.' + note, 'Copy Webhooks', confirm, 'Webhook clone cancelled.')
 
@@ -1114,12 +1186,13 @@ class Clone(commands.Cog):
                             else:
                                 try:
                                     result = await self.copy_webhooks(source_channel, target_channel,
-                                                                     user_id=interaction.user.id, stop=stop, history=text_channel)
+                                                                     user_id=interaction.user.id, stop=stop, history=text_channel,
+                                                                     include_unmapped=text_channel)
                                 except (discord.HTTPException, asyncio.TimeoutError):
                                     hook_results.note('failed', 'Could not list channel webhooks')
                                 else:
                                     for key in ('created', 'present', 'skipped', 'failed', 'messages', 'messages_present',
-                                                'messages_failed', 'messages_adjusted', 'messages_unmapped'):
+                                                'messages_failed', 'messages_adjusted', 'messages_unmapped', 'messages_via_replay'):
                                         setattr(hook_results, key, getattr(hook_results, key) + getattr(result, key))
                                     for reason, n in result.reasons.items():
                                         hook_results.reasons[reason] = hook_results.reasons.get(reason, 0) + n
@@ -1167,13 +1240,14 @@ class Clone(commands.Cog):
 
         name1, name2 = (discord.utils.escape_markdown(g.name)[:100] for g in (source, target))
         media_note = (' Media will be visible to people with access to the matching target channels.'
-                      if category_id is not None or 'messages' in options else ' No messages are copied by this operation.')
+                      if category_id is not None or 'messages' in options else
+                      '' if 'webhooks' in options else ' No messages are copied by this operation.')
         if 'nopermissions' in options:
             media_note += ' Permissions will not be copied, which can make channels visible to more people.'
         if options:
             media_note += ' Options: ' + ', '.join(sorted(options)) + '.'
         if 'webhooks' in options:
-            media_note += ' Incoming webhooks and their text-channel messages will be copied where permissions allow. Check destination visibility.'
+            media_note += ' Incoming webhook profiles and webhook messages will be copied where permissions allow. Excluded profiles use Liability Replay for their messages. Check destination visibility.'
         if target_category_id is not None:
             media_note += f' Channels will go into target category `{target_category_id}`.'
         await send_confirm(ctx, f'Copy structure from **{name1}** to **{name2}**? Existing matching roles and channels will be reused.'
