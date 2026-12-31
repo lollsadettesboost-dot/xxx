@@ -3,12 +3,14 @@ import asyncio
 import io
 import json
 import re
+import weakref
 
 import aiohttp
 import discord
 from discord import ui
 from discord.ext import commands
 
+from utils.components import Owned, panel, row
 from utils.expression_media import MAX_INPUT, to_emoji, to_sticker
 from utils.public_fetch import fetch_public
 from utils.ui import box, error, success
@@ -19,6 +21,7 @@ CUSTOM_EMOJI = re.compile(r'<(a?):(\w+):(\d+)>')
 class Expressions(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.rename_locks = weakref.WeakValueDictionary()
 
     async def source_sticker(self, ctx):
         if ctx.message.stickers:
@@ -80,11 +83,21 @@ class Expressions(commands.Cog):
     async def emoji_remove(self, ctx, target: str):
         await self.remove_emoji(ctx, target)
 
-    @emoji.command(name='rename')
+    @emoji.group(name='rename', invoke_without_command=True, case_insensitive=True,
+                 extras={'perm': 'Manage Expressions', 'usage': 'emoji rename <emoji|name> <new name>'})
     @commands.has_guild_permissions(manage_expressions=True)
     @commands.bot_has_guild_permissions(manage_expressions=True)
     async def emoji_rename(self, ctx, target: str, name: str):
+        """Rename one emoji or use emoji rename all to rename the server's emojis."""
         await Expressions.rename_emoji.callback(self, ctx, target, name)
+
+    @emoji_rename.command(name='all', extras={'perm': 'Manage Expressions', 'usage': 'emoji rename all <base name>'})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_expressions=True)
+    @commands.bot_has_guild_permissions(manage_expressions=True)
+    async def emoji_rename_all(self, ctx, *, prefix: str):
+        """Rename custom emojis in this server in place, using a numbered base name."""
+        await self.bulk_rename(ctx, 'emoji', prefix)
 
     @emoji.command(name='list')
     @commands.guild_only()
@@ -190,10 +203,35 @@ class Expressions(commands.Cog):
             return await ctx.send(view=error('I could not rename that sticker.'))
         await ctx.send(view=success(f'Sticker renamed to **{discord.utils.escape_markdown(name)}**.'))
 
-    @commands.command(name='sticker', extras={'usage': 'sticker <name>'})
+    @commands.group(name='sticker', invoke_without_command=True, case_insensitive=True, extras={'usage': 'sticker <name>'})
     @commands.guild_only()
     async def sticker(self, ctx, *, name: str):
-        """Send a server sticker by name."""
+        """Send a server sticker by name or manage names with sticker rename."""
+        await self.send_sticker(ctx, name)
+
+    @sticker.command(name='send')
+    async def sticker_send(self, ctx, *, name: str):
+        """Send a sticker even if its name starts with a subcommand."""
+        await self.send_sticker(ctx, name)
+
+    @sticker.group(name='rename', invoke_without_command=True, case_insensitive=True,
+                   extras={'perm': 'Manage Expressions', 'usage': 'sticker rename <name> <new name>'})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_expressions=True)
+    @commands.bot_has_guild_permissions(manage_expressions=True)
+    async def sticker_rename(self, ctx, target: str, *, new_name: str):
+        """Rename one sticker or use sticker rename all to rename the server's stickers."""
+        await Expressions.rename_sticker.callback(self, ctx, target, new_name=new_name)
+
+    @sticker_rename.command(name='all', extras={'perm': 'Manage Expressions', 'usage': 'sticker rename all <base name>'})
+    @commands.guild_only()
+    @commands.has_guild_permissions(manage_expressions=True)
+    @commands.bot_has_guild_permissions(manage_expressions=True)
+    async def sticker_rename_all(self, ctx, *, prefix: str):
+        """Rename this server's stickers in place, using a numbered base name."""
+        await self.bulk_rename(ctx, 'sticker', prefix)
+
+    async def send_sticker(self, ctx, name):
         sticker = next((s for s in ctx.guild.stickers if s.name.casefold() == name.casefold()), None)
         if not sticker:
             return await ctx.send(view=error('Sticker not found.'))
@@ -201,6 +239,111 @@ class Expressions(commands.Cog):
             await ctx.send(stickers=[sticker], allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             await ctx.send(view=error('I could not send that sticker.'))
+
+    async def bulk_rename(self, ctx, kind, prefix):
+        prefix = prefix.strip()
+        is_emoji = kind == 'emoji'
+        plural = 'emojis' if is_emoji else 'stickers'
+        valid = r'[a-zA-Z0-9_]+' if is_emoji else r'[a-zA-Z0-9_ -]+'
+        if not re.fullmatch(valid, prefix):
+            chars = 'letters, numbers and underscores' if is_emoji else 'letters, numbers, spaces, hyphens and underscores'
+            return await ctx.send(view=error(f'Use only {chars} in the base name.'))
+
+        fetch = ctx.guild.fetch_emojis if is_emoji else ctx.guild.fetch_stickers
+        limit = 32 if is_emoji else 30
+        try:
+            assets = await fetch()
+        except (discord.HTTPException, asyncio.TimeoutError):
+            return await ctx.send(view=error(f'Could not list this server’s {plural}.'))
+        editable = sorted((asset for asset in assets if not getattr(asset, 'managed', False)), key=lambda asset: asset.id)
+        width = max(2, len(str(len(editable))))
+        if len(prefix) + width > limit:
+            return await ctx.send(view=error(f'Use a base name of at most {limit - width} characters for this batch.'))
+
+        names = {}
+        for asset in assets:
+            names.setdefault(asset.name.casefold(), set()).add(asset.id)
+        plan = []
+        skipped = len(assets) - len(editable)
+        for index, asset in enumerate(editable, 1):
+            desired = f'{prefix}{index:0{width}d}'
+            if asset.name == desired or names.get(desired.casefold(), set()) - {asset.id}:
+                skipped += 1
+            else:
+                plan.append((asset.id, asset.name, desired))
+        if not plan:
+            return await ctx.send(view=error(f'No {plural} can be renamed with that base. Matching, managed or occupied names are skipped.'))
+
+        owner = Owned(ctx)
+        lock = self.rename_locks.setdefault(ctx.guild.id, asyncio.Lock())
+        started = False
+        confirm = ui.Button(label='Rename All', style=discord.ButtonStyle.danger)
+        cancel = ui.Button(label='Cancel', style=discord.ButtonStyle.secondary)
+
+        async def apply(i):
+            nonlocal started
+            if i.guild_id != ctx.guild.id or started or lock.locked():
+                return await i.response.send_message('A rename is already running or this confirmation is unavailable.', ephemeral=True)
+            if (not i.user.guild_permissions.manage_expressions or not i.guild.me or
+                    not i.guild.me.guild_permissions.manage_expressions):
+                return await i.response.send_message('You and I both need Manage Expressions.', ephemeral=True)
+            started = True
+            async with lock:
+                await i.response.defer(ephemeral=True, thinking=True)
+                try:
+                    current = await fetch()
+                except (discord.HTTPException, asyncio.TimeoutError):
+                    started = False
+                    return await i.followup.send(view=error(f'Could not refresh this server’s {plural}. Nothing was renamed.'), ephemeral=True)
+                by_id = {asset.id: asset for asset in current}
+                by_name = {}
+                for asset in current:
+                    by_name.setdefault(asset.name.casefold(), set()).add(asset.id)
+                changed = failed = 0
+                omitted = skipped
+                for asset_id, previous, desired in plan:
+                    asset = by_id.get(asset_id)
+                    if (asset is None or asset.name != previous or getattr(asset, 'managed', False) or
+                            by_name.get(desired.casefold(), set()) - {asset_id}):
+                        omitted += 1
+                        continue
+                    try:
+                        await asset.edit(name=desired, reason=f'Bulk {kind} rename requested by {i.user.id}')
+                    except (discord.HTTPException, asyncio.TimeoutError):
+                        failed += 1
+                    else:
+                        changed += 1
+                        by_name[previous.casefold()].discard(asset_id)
+                        by_name.setdefault(desired.casefold(), set()).add(asset_id)
+                view.stop()
+                result = success(f'Renamed **{changed}** {plural} · **{omitted}** skipped · **{failed}** failed.')
+                try:
+                    await i.followup.send(view=result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                except discord.NotFound:
+                    if message:
+                        await message.edit(view=result, allowed_mentions=discord.AllowedMentions.none())
+
+        async def cancelled(i):
+            nonlocal started
+            if started:
+                return await i.response.send_message('This rename has already started.', ephemeral=True)
+            started = True
+            view.stop()
+            await i.response.edit_message(view=box(ui.TextDisplay('Rename cancelled.')))
+
+        confirm.callback = owner.guard(apply)
+        cancel.callback = owner.guard(cancelled)
+
+        def display(name):
+            return discord.utils.escape_markdown(discord.utils.escape_mentions(name)).replace('\n', ' ')[:80]
+
+        examples = [f'{display(previous)} → {display(desired)}' for _, previous, desired in plan[:12]]
+        summary = f'Rename **{len(plan)}** {plural} in place. **{skipped}** skipped.'
+        if len(plan) > len(examples):
+            examples.append(f'…and {len(plan) - len(examples)} more.')
+        view = panel(ui.TextDisplay('### Rename All\n' + summary), ui.TextDisplay('\n'.join(examples)),
+                     row(confirm, cancel), timeout=120)
+        message = await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name='findemoji', extras={'perm': 'Manage Expressions', 'usage': 'findemoji <emojis> or reply to a message'})
     @commands.guild_only()

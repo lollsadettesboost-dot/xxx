@@ -149,7 +149,7 @@ CATEGORIES = {
         "Games": ["tictactoe", "numberguess", "wyr", "neverhaveiever", "truthordare", "slots", "team", "boomer", "randomhex", "randomuser"]}),
     "Image & Meme Tools": ("Create memes, apply image effects and work with emoji images",
                            "Create memes, apply image effects, remove backgrounds, and work with emoji images", {
-        "Image & Meme Tools": ["enlarge", "steal", "steals", "raw", "emoji add", "emoji remove", "emoji rename", "emoji list", "findemoji", "find-sticker", "steal-sticker", "emoji2sticker", "sticker2emoji", "rename-emoji", "rename-sticker", "sticker", "rbg", "drake", "poo", "didyoumean", "wanted", "sadcat", "alert",
+        "Image & Meme Tools": ["enlarge", "steal", "steals", "raw", "emoji add", "emoji remove", "emoji rename", "emoji rename all", "emoji list", "findemoji", "find-sticker", "steal-sticker", "emoji2sticker", "sticker2emoji", "rename-emoji", "rename-sticker", "sticker rename", "sticker rename all", "sticker", "rbg", "drake", "poo", "didyoumean", "wanted", "sadcat", "alert",
                                "facts", "quote", "randomquote", "caption", "rip", "distracted", "twobuttons",
                                "changemymind", "blur", "canny", "glitch", "invert", "reflection", *EFFECTS]}),
 }
