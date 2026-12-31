@@ -513,6 +513,61 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
                                response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
                                followup=SimpleNamespace(send=AsyncMock()))
 
+    async def test_source_close_button_requires_confirmation_and_checks_ticket_channel(self):
+        await self.add_open_ticket()
+        wrong = self.close_interaction('ticket_close:201:2')
+        await self.cog.on_interaction(wrong)
+        self.assertIn('another ticket', wrong.response.send_message.await_args.args[0])
+        old = self.close_interaction('ticket_close:200:2')
+        await self.cog.on_interaction(old)
+        old.response.send_message.assert_awaited_once()
+        self.assertFalse((await self.cog.ticket(200))[10])
+        confirmation = old.response.send_message.await_args.kwargs['view']
+        old.response.edit_message = AsyncMock()
+        old.edit_original_response = AsyncMock()
+        await confirmation.children[0].callback(old)
+        self.assertTrue((await self.cog.ticket(200))[10])
+
+    async def test_source_ticket_state_import_preserves_local_closure_and_recovers_counter(self):
+        from contextlib import closing
+        import sqlite3
+        from pathlib import Path
+        from utils.postgres_preferences import apply_source, refresh_caches
+
+        data = {'200': {'guildId': '1', 'creatorId': '2', 'panelIdx': None, 'ticketNum': '0066',
+                        'openedAt': 1700000000000, 'lastActivity': 1700000010000,
+                        'closed': False, 'creatorMsgSent': True, 'supportRoles': ['7']}}
+        path = Path(db.DB_PATH)
+        with closing(sqlite3.connect(path)) as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM tickets').fetchone(), (0,))
+        applied, unsupported = await asyncio.to_thread(apply_source, path, {'ticket_state': (json.dumps(data), 'v1')})
+        self.assertFalse(unsupported)
+        self.assertEqual(applied['ticket_state.record'], 1)
+        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
+        await refresh_caches(self.bot)
+        self.assertIn(200, self.cog.active_channels)
+        self.assertEqual(await db.fetchone('SELECT number,open FROM tickets WHERE channel_id=200'), (66, 1))
+        self.assertEqual(await self.cog.next_number(1), 67)
+        await self.cog.close(self.channel, self.owner)
+        await asyncio.to_thread(apply_source, path, {'ticket_state': (json.dumps(data), 'v2')})
+        self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (0,))
+
+    async def test_source_category_button_reports_stale_label_and_opens_on_matching_label(self):
+        panel_id = -4200000000000000000
+        data = await self.add_imported_panel(panel_id)
+        data['categories'] = [{'name': 'Support', 'emoji': ''}]
+        await db.execute('UPDATE ticket_panels SET data=? WHERE id=?', json.dumps(data), panel_id)
+        custom_id = 'ticket_create:1:0:0'
+        old = self.close_interaction(custom_id)
+        button = SimpleNamespace(custom_id=custom_id, label='Old category')
+        old.message = SimpleNamespace(components=[SimpleNamespace(children=[button])])
+        with patch('cogs.ticketpanels.legacy_panel_id', return_value=panel_id), patch.object(self.cog, 'open_ticket', AsyncMock()) as opened:
+            await self.cog.on_interaction(old)
+            opened.assert_not_awaited()
+            button.label = 'Support'
+            await self.cog.on_interaction(old)
+            opened.assert_awaited_once_with(old, panel_id, 0, expected_version=category_version(data))
+
     async def test_old_close_button_closes_uncached_owner_and_uploads_real_transcript(self):
         await self.add_open_ticket(transcript_id=201)
         self.guild.get_member = lambda _: None

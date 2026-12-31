@@ -954,11 +954,15 @@ class Tickets(commands.Cog):
     @ticket.command(name="controls", extras={"perm": "Support Role"})
     async def t_controls(self, ctx):
         """Post ticket controls again."""
+        advanced = self.bot.get_cog('TicketPanels')
+        record = await advanced.ticket(ctx.channel.id) if advanced else None
+        if record and record[0] == ctx.guild.id:
+            if not await is_support(ctx.author, ctx.channel.id):
+                return await ctx.send(view=error('Only support staff can do that.'))
+            return await ctx.send(view=advanced.controls(closed=bool(record[10]),
+                                                        claims=await advanced.claims_enabled(ctx.channel.id)))
         if not await self._in_ticket(ctx, advanced_staff_only=True):
             return
-        advanced = self.bot.get_cog('TicketPanels')
-        if advanced and await advanced.is_advanced(ctx.channel.id):
-            return await ctx.send(view=advanced.controls(claims=await advanced.claims_enabled(ctx.channel.id)))
         controls = ui.ActionRow()
         controls.add_item(ui.Button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="tkt:close"))
         controls.add_item(ui.Button(label="Claim", emoji="🙋", style=discord.ButtonStyle.success, custom_id="tkt:claim"))

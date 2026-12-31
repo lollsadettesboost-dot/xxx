@@ -14,7 +14,8 @@ from tools.import_legacy import MAX_EXPORT, build_plan, execute_plan, number, ob
 from utils import db, postgres_restore
 
 SOURCE_KEYS = frozenset(('guild_configs', 'music_247', 'bot_vc_last', 'economy', 'xp', 'birthdays', 'afk', 'highlights',
-                         'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor', 'bot_config'))
+                         'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor', 'bot_config',
+                         'ticket_state'))
 KNOWN_OTHER_KEYS = frozenset(('moderation_notes', 'warns', 'giveaways', 'sticky', 'reminders', 'booster_state',
                               'massdm', 'bot_config', 'cases', 'polls', 'todos', 'tags', 'temp_bans',
                               'server_stats', 'mute_history', 'channel_perms', 'scraper_cfg', 'scraper_cursor',
@@ -207,6 +208,8 @@ def apply_source(path, rows):
 
 async def refresh_caches(bot):
     """Refresh state loaded by cogs before the one-time startup migration."""
+    if cog := bot.get_cog('TicketPanels'):
+        await cog.refresh_ticket_cache()
     if cog := bot.get_cog('CustomCommands'):
         cog.responses = {(g, n): value for g, n, value in await db.fetchall('SELECT guild_id,name,response FROM custom_responses')}
         cog.aliases = {(g, n): value for g, n, value in await db.fetchall('SELECT guild_id,name,target FROM custom_aliases')}
