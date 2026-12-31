@@ -80,12 +80,12 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
                     modal = response.send_modal.await_args.args[0]
                     await modal._cb(interaction, values)
                     view = response.edit_message.await_args.kwargs['view']
-                    review = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Review and run')
+                    review = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Launch')
                     self.assertFalse(review.disabled)
                     await review.callback(interaction)
-                    self.assertEqual(run.await_args.args[1].__name__, getattr(
-                        cog, {'stop': 'stop_media', 'hide': 'hide', 'unhide': 'unhide'}.get(action, 'clone_' + action)
-                    ).callback.__name__)
+                    expected = {'stop': 'stop_media', 'hide': 'hide', 'unhide': 'unhide',
+                                'category': 'category_setup'}.get(action, 'clone_' + action)
+                    self.assertEqual(run.await_args.args[1].__name__, expected)
             self.assertEqual(run.await_count, len(scenarios))
 
     async def test_cancelling_an_ephemeral_confirmation_keeps_it_private(self):
@@ -275,6 +275,24 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(target.create_webhook.await_count, 2)
             self.assertTrue(all(call.kwargs['name'] != 'App' for call in target.create_webhook.await_args_list))
 
+    async def test_source_setup_panel_renders_saved_category_video_configuration(self):
+        async with temporary_db():
+            bot = SimpleNamespace(is_owner=AsyncMock(return_value=True))
+            owner = SimpleNamespace(id=9)
+            ctx = SimpleNamespace(author=owner, guild=SimpleNamespace(id=1, name='Server'))
+            cog = Clone(bot)
+            await cog.cog_load()
+            await cog.save_clone_settings(9, 'category', {'source': '1', 'target': '2',
+                                                        'category': 'Exclusive', 'naming': 'Liability prefix 2 1 keep'})
+            view = await ClonePanel(ctx, cog, action='category').view()
+            serialized = str(view.to_components())
+            for label in ('Setup Panel', 'Category + Videos', 'Source', 'Target', 'Clone options',
+                          'Video rename', 'Liability01.mp4', 'Liability02.mp4', 'Extra param', 'Exclusive'):
+                self.assertIn(label, serialized)
+            buttons = {item.label: item for item in view.walk_children() if isinstance(item, discord.ui.Button)}
+            self.assertTrue({'Source', 'Target', 'Extra', 'Launch'} <= buttons.keys())
+            self.assertFalse(buttons['Launch'].disabled)
+
     async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
         async with temporary_db():
             raw = [
@@ -363,6 +381,40 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
                                      (0, 0, 1, False))
                     cog = Clone(None)
             target.send.assert_awaited_once()
+
+    async def test_category_setup_resolves_unique_source_name_and_passes_naming(self):
+        source = guild(1, [Role(1, '@everyone')], [Channel(31, 'Exclusive', discord.ChannelType.category)])
+        target = guild(2, [Role(2, '@everyone')], [])
+        cog = Clone(SimpleNamespace(get_guild={1: source, 2: target}.get))
+        cog.structure_access = AsyncMock(return_value=True)
+        cog.confirm_clone = AsyncMock()
+        ctx = SimpleNamespace(author=SimpleNamespace(id=10), send=AsyncMock())
+        rename = media_naming('Liability', 'prefix', 2, 1, 'keep')
+        await cog.category_setup(ctx, 1, 2, 'exclusive', 41, options='webhooks', naming=rename)
+        cog.confirm_clone.assert_awaited_once_with(ctx, 1, 2, 31, {'webhooks'}, target_category_id=41, naming=rename)
+        source.fetch_channels.return_value.append(Channel(32, 'EXCLUSIVE', discord.ChannelType.category))
+        await cog.category_setup(ctx, 1, 2, 'exclusive')
+        ctx.send.assert_awaited_once()
+        self.assertEqual(cog.confirm_clone.await_count, 1)
+
+    async def test_category_videos_share_the_same_numbering_across_channels(self):
+        import itertools
+        cog = Clone(None)
+        cog.media_access = AsyncMock(return_value=True)
+        sequence = itertools.count()
+        naming = media_naming('Liability', 'prefix', 2, 1, 'keep')
+        async def history(**kwargs):
+            yield SimpleNamespace(content='', embeds=[], attachments=[
+                SimpleNamespace(url='https://cdn.discordapp.com/a/video.mp4', filename='video.mp4', size=3)])
+        first = SimpleNamespace(guild=SimpleNamespace(filesize_limit=100), send=AsyncMock())
+        second = SimpleNamespace(guild=SimpleNamespace(filesize_limit=100), send=AsyncMock())
+        with patch('cogs.clone.fetch_public', AsyncMock(return_value=b'mp4')):
+            await cog.copy_media(SimpleNamespace(history=history), first, 9, 'Liability', asyncio.Event(),
+                                 video_only=True, sequence=sequence, naming=naming)
+            await cog.copy_media(SimpleNamespace(history=history), second, 9, 'Liability', asyncio.Event(),
+                                 video_only=True, sequence=sequence, naming=naming)
+        self.assertEqual(first.send.await_args.kwargs['file'].filename, 'Liability01.mp4')
+        self.assertEqual(second.send.await_args.kwargs['file'].filename, 'Liability02.mp4')
 
     async def test_copies_category_into_existing_target_category(self):
         source_category = Channel(30, 'Source', discord.ChannelType.category)
