@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -72,10 +73,10 @@ def media_urls(message):
 
 class ClonePanel(AdminPanel):
     ACTIONS = {
-        'server': ('Server structure', 'Copy roles, categories and channels to another server.', 'clone_server'),
-        'category': ('One category', 'Copy one category into another server or an existing category.', 'clone_category'),
+        'server': ('Full Server Clone', 'Copy roles, categories and channels to another server.', 'clone_server'),
+        'category': ('Category + Videos', 'Clone one category and copy its videos into the matching channels.', 'category_setup'),
         'webhooks': ('Webhooks and messages', 'Copy incoming webhooks and replay their messages in another channel.', 'clone_webhooks'),
-        'media': ('Channel media', 'Copy attachments and video links between two channels.', 'clone_media'),
+        'media': ('Single Channel Clone', 'Copy attachments and video links between two channels.', 'clone_media'),
         'paid': ('Distribute videos', 'Copy a server and alternate videos between two destination channels.', 'clone_paid'),
         'stop': ('Stop a clone', 'Stop a copy by its destination server or channel.', 'stop_media'),
         'hide': ('Hide channels', 'Hide a selection of channels from @everyone.', 'hide'),
@@ -85,7 +86,9 @@ class ClonePanel(AdminPanel):
     CHANNEL_PAIR = (('source', 'Source channel', 'channel'), ('target', 'Destination channel', 'channel'))
     FIELDS = {
         'server': SERVER_PAIR,
-        'category': (*SERVER_PAIR, ('category', 'Source category', 'channel'), ('destination', 'Existing destination category', 'optional_channel')),
+        'category': (*SERVER_PAIR, ('category', 'Source category name or ID', 'category'),
+                     ('destination', 'Existing destination category', 'optional_channel'),
+                     ('naming', 'File naming', 'naming')),
         'webhooks': CHANNEL_PAIR,
         'media': (*CHANNEL_PAIR, ('naming', 'File naming', 'naming')),
         'paid': (*SERVER_PAIR, ('first', 'First destination channel', 'channel'),
@@ -125,7 +128,7 @@ class ClonePanel(AdminPanel):
                                           allowed_mentions=discord.AllowedMentions.none())
 
         open_button.callback = opened
-        return panel(ui.TextDisplay('### Clone\nOpen your private workspace to choose what to copy. '
+        return panel(ui.TextDisplay('### Setup Panel · owner only\nOpen your private workspace to choose what to copy. '
                                     'Settings are saved for next time.'), sep(), row(open_button))
 
     async def settings(self, action):
@@ -152,9 +155,9 @@ class ClonePanel(AdminPanel):
         raise ValueError('Use a Discord ID or a Discord channel link.')
 
     @classmethod
-    def clean_inputs(cls, action, values):
+    def clean_inputs(cls, fields, values):
         cleaned = {}
-        for (key, label, kind), value in zip(cls.FIELDS[action], values):
+        for (key, label, kind), value in zip(fields, values):
             value = value.strip()
             try:
                 if kind == 'naming':
@@ -168,6 +171,11 @@ class ClonePanel(AdminPanel):
                     if not value.isdigit() or not 1 <= int(value) <= 200:
                         raise ValueError('Use a number from 1 to 200.')
                     value = str(int(value))
+                elif kind == 'category':
+                    if not value or len(value) > 100:
+                        raise ValueError('Enter the category name or ID.')
+                    if value.isdigit() or value.startswith(('<#', 'https://')):
+                        value = cls.address(value, 'channel')
                 elif value or kind != 'optional_channel':
                     value = cls.address(value, kind)
             except ValueError as exc:
@@ -177,7 +185,11 @@ class ClonePanel(AdminPanel):
 
     @classmethod
     def endpoint(cls, action, settings):
-        required = {'guild', 'channel', 'either'}
+        required = {'guild', 'channel', 'either', 'category'}
+        if action not in ('stop', 'hide', 'unhide') and settings.get('source') == settings.get('target'):
+            # Category + Videos can clone a category into a different server only,
+            # matching the existing structure clone confirmation contract.
+            return False
         return all(settings.get(k) for k, _, kind in cls.FIELDS[action] if kind in required)
 
     async def run(self, interaction, callback, *args, **kwargs):
@@ -204,28 +216,32 @@ class ClonePanel(AdminPanel):
 
         select.callback = choose
 
-        async def edit(i):
-            if not await self.allowed(i):
-                return
-            current = await self.settings(action)
-            fields = [(field, current.get(key, ''), False, kind in ('guild', 'channel', 'either'),
-                       'Discord ID or channel link' if kind in ('guild', 'channel', 'either', 'optional_channel') else
-                       'prefix mode padding start extension' if kind == 'naming' else '20')
-                      for key, field, kind in self.FIELDS[action]]
-
-            async def saved(submission, values):
-                if not await self.allowed(submission):
+        def open_editor(title, fields):
+            async def edit(i):
+                if not await self.allowed(i):
                     return
-                try:
-                    updated = self.clean_inputs(action, values)
-                except ValueError as exc:
-                    return await submission.response.send_message(str(exc), ephemeral=True)
-                current_settings = await self.settings(action)
-                current_settings.update(updated)
-                await self.cog.save_clone_settings(self.author_id, action, current_settings)
-                await submission.response.edit_message(view=await self.view())
+                current = await self.settings(action)
+                inputs = [(field, current.get(key, ''), False, kind in ('guild', 'channel', 'either', 'category'),
+                           'Category name or ID' if kind == 'category' else
+                           'Discord ID or channel link' if kind in ('guild', 'channel', 'either', 'optional_channel') else
+                           'prefix mode padding start extension' if kind == 'naming' else '20')
+                          for key, field, kind in fields]
 
-            await i.response.send_modal(TextModal(f'Edit {label}', fields, saved))
+                async def saved(submission, values):
+                    if not await self.allowed(submission):
+                        return
+                    try:
+                        updated = self.clean_inputs(fields, values)
+                    except ValueError as exc:
+                        return await submission.response.send_message(str(exc), ephemeral=True)
+                    current_settings = await self.settings(action)
+                    current_settings.update(updated)
+                    await self.cog.save_clone_settings(self.author_id, action, current_settings)
+                    await submission.response.edit_message(view=await self.view())
+
+                await i.response.send_modal(TextModal(title, inputs, saved))
+
+            return edit
 
         async def review(i):
             if not await self.allowed(i):
@@ -238,35 +254,44 @@ class ClonePanel(AdminPanel):
             if action in ('server', 'category', 'webhooks'):
                 opts['options'] = current.get('options', '')
             if action == 'category':
-                args.append(int(current['destination']) if current.get('destination') else None)
+                args.extend((current['category'], int(current['destination']) if current.get('destination') else None))
+                if current.get('naming'):
+                    prefix, mode, padding, start, ext = current['naming'].split()
+                    opts['naming'] = (prefix, mode, int(padding), int(start), ext)
             if action == 'hide':
                 args.append(int(current.get('count') or '20'))
             if action in ('media', 'paid') and current.get('naming'):
                 prefix, mode, padding, start, ext = current['naming'].split()
                 args.extend((prefix, mode, int(padding), int(start), ext))
-            callback = getattr(self.cog, method).callback.__get__(self.cog)
+            command = getattr(self.cog, method)
+            callback = command.callback.__get__(self.cog) if isinstance(command, commands.Command) else command
             await self.run(i, callback, *args, **opts)
 
-        details = []
-        for key, field, kind in self.FIELDS[action]:
+        field_defs = self.FIELDS[action]
+
+        def display(key, kind):
             value = settings.get(key)
-            if value and kind in ('guild', 'channel', 'optional_channel'):
+            if not value:
+                return 'Not set'
+            name = ''
+            if kind in ('guild', 'channel', 'optional_channel', 'category') and value.isdigit():
                 getter = getattr(self.cog.bot, 'get_guild' if kind == 'guild' else 'get_channel', None)
                 obj = getter(int(value)) if getter else None
-                name = discord.utils.escape_markdown(discord.utils.escape_mentions(obj.name)) if obj else ''
-                value = f'{name} · `{value}`' if name else f'`{value}`'
-            elif value:
-                value = f'`{value}`'
-            else:
-                value = {'destination': 'Create or reuse a matching category',
-                         'naming': 'Default naming', 'count': '20'}.get(key, 'Not set')
-            details.append(f'**{field}:** {value}')
+                if obj:
+                    name = discord.utils.escape_markdown(discord.utils.escape_mentions(obj.name))[:110]
+            identifier = value.replace('`', 'ˋ').replace('\n', ' ')
+            return f'`{identifier}` · **{name}**' if name else f'`{identifier}`'
+
+        details = [f'**Operation**\n**{label}**\n*{description}*']
+        lookup = {key: kind for key, _, kind in field_defs}
+        for key, label in (('source', 'Source'), ('target', 'Target')):
+            if key in lookup:
+                details.append(f'**{label}**\n{display(key, lookup[key])}')
 
         extra = []
-        if action in ('server', 'category', 'webhooks'):
+        if action in ('server', 'category'):
             choices = (self.SERVER_OPTIONS if action == 'server' else
-                       (('Copy webhooks and messages', 'webhooks', False),) if action == 'category' else
-                       (('Replay webhook messages', 'profiles-only', True),))
+                       tuple(option for option in self.SERVER_OPTIONS if option[1] not in ('messages', 'nocategories')))
             current_opts = set(settings.get('options', '').split())
             options = ui.Select(placeholder='Choose what to include', min_values=0, max_values=len(choices),
                                 options=[discord.SelectOption(label=name, value=key, default=default != (key in current_opts))
@@ -283,19 +308,70 @@ class ClonePanel(AdminPanel):
 
             options.callback = configure
             extra.append(row(options))
-            details.append('**Include:** ' + (', '.join(name for name, key, default in choices
-                                                        if default != (key in current_opts)) or 'None'))
+            active = [name for name, key, default in choices if default != (key in current_opts)]
+            if action == 'category':
+                active.append('Videos')
+            if action in ('category', 'server') and 'duplicates' not in current_opts:
+                active.append('Skip duplicates')
+            details.append('**Clone options**\n' + (' · '.join(active) or 'None'))
 
+        if action == 'webhooks':
+            modes = {'all': 'All webhook messages', 'incoming-only': 'Mapped incoming messages only',
+                     'profiles-only': 'Incoming webhook profiles only'}
+            selected_mode = settings.get('options') or 'all'
+            mode = ui.Select(placeholder='Choose how to copy webhooks', options=[
+                discord.SelectOption(label=name, value=key, default=selected_mode == key)
+                for key, name in modes.items()
+            ])
+
+            async def set_mode(i):
+                if not await self.allowed(i):
+                    return
+                current = await self.settings(action)
+                current['options'] = '' if mode.values[0] == 'all' else mode.values[0]
+                await self.cog.save_clone_settings(self.author_id, action, current)
+                await i.response.edit_message(view=await self.view())
+
+            mode.callback = set_mode
+            extra.append(row(mode))
+            details.append('**Clone options**\n' + modes.get(selected_mode, modes['all']))
+
+        if action in ('category', 'media', 'paid'):
+            args = settings.get('naming', 'liability prefix 2 1 keep').split()
+            rename = media_naming(args[0], args[1], int(args[2]), int(args[3]), args[4])
+            examples = (media_filename(rename, n, '.mp4') for n in (0, 1))
+            first, second = examples
+            details.append(f'**Video rename**\n`{first}` → `{second}` *(preview)*')
+        other = [(key, title, kind) for key, title, kind in field_defs if key not in ('source', 'target', 'naming')]
+        if other:
+            values = [f'{title}: {display(key, kind)}' for key, title, kind in other if settings.get(key)]
+            details.append('**Extra param**\n' + ('\n'.join(values) or
+                           ('*Required — press Extra to set the source category.*' if action == 'category' else '*Optional.*')))
+
+        controls = []
+        for key, title in (('source', 'Source'), ('target', 'Target'), ('extra', 'Extra')):
+            fields = [item for item in field_defs if (item[0] == key if key != 'extra'
+                                                     else item[0] not in ('source', 'target'))]
+            if fields:
+                button = ui.Button(label=title, style=discord.ButtonStyle.secondary)
+                button.callback = open_editor(f'Clone · {title}', fields)
+                controls.append(button)
         edit_button = ui.Button(label='Edit settings', style=discord.ButtonStyle.secondary)
-        edit_button.callback = edit
-        run_button = ui.Button(label='Review and run', style=discord.ButtonStyle.primary,
-                               disabled=not self.endpoint(action, settings))
+        edit_button.callback = open_editor('Clone · Edit settings', field_defs)
+        controls.append(edit_button)
+        ready = self.endpoint(action, settings)
+        run_button = ui.Button(label='Launch', style=discord.ButtonStyle.primary, disabled=not ready)
         run_button.callback = review
-        note = (' Review opens a confirmation.' if action not in ('stop',) else '')
-        return panel(ui.TextDisplay(f'### Clone · {label}\n{description}'), row(select), sep(),
-                     ui.TextDisplay('\n'.join(details)), *extra,
-                     ui.TextDisplay(f'-# Settings are saved for this operation.{note}'),
-                     row(edit_button, run_button), timeout=600)
+        controls.append(run_button)
+        status = ('> **All set!** Press **Launch** to review.' if ready else
+                  '> **Not ready** — fill in the required fields below.')
+        instructions = ('Choose an **operation**, set **Source** and **Target**, then press **Launch**.'
+                        if action not in ('stop', 'hide', 'unhide') else
+                        'Choose an **operation** and set the **Target**, then press **Launch**.')
+        return panel(ui.TextDisplay(f'### Setup Panel · owner only\n{instructions}\n\n{status}'),
+                     ui.TextDisplay('\n\n'.join(details)), sep(), row(select), *extra, row(*controls),
+                     ui.TextDisplay('-# Liability · Setup Panel · Settings saved for next time'), timeout=600)
+
 
 @dataclass
 class WebhookCopy:
@@ -308,6 +384,7 @@ class WebhookCopy:
     messages_failed: int = 0
     messages_adjusted: int = 0
     messages_unmapped: int = 0
+    messages_via_replay: int = 0
     reasons: dict[str, int] = field(default_factory=dict)
 
     def note(self, result, reason):
@@ -320,6 +397,8 @@ class WebhookCopy:
                  f'**{self.skipped}** skipped · **{self.failed}** failed.')
         messages = (f'**{self.messages}** messages copied · **{self.messages_present}** already copied · '
                     f'**{self.messages_adjusted}** adapted · **{self.messages_failed}** failed or unconfirmed.')
+        if self.messages_via_replay:
+            messages += f'\n**{self.messages_via_replay}** republished through Liability Replay.'
         if self.messages_unmapped:
             messages += f'\n**{self.messages_unmapped}** from excluded or unavailable webhooks skipped.'
         return '\n'.join(part for part in (hooks, messages, reasons) if part)
@@ -353,6 +432,9 @@ class Clone(commands.Cog):
                 source_message INTEGER NOT NULL, target_channel INTEGER NOT NULL, target_message INTEGER,
                 PRIMARY KEY (source_message, target_channel)
             );
+            CREATE TABLE IF NOT EXISTS clone_webhook_replay (
+                target_channel INTEGER PRIMARY KEY, target_hook INTEGER
+            );
             CREATE TABLE IF NOT EXISTS clone_panel_settings (
                 owner_id INTEGER NOT NULL, action TEXT NOT NULL, settings TEXT NOT NULL,
                 PRIMARY KEY (owner_id, action)
@@ -381,7 +463,7 @@ class Clone(commands.Cog):
             return await ctx.send(view=await ClonePanel(ctx, self).entry())
         await ctx.send(view=box(ui.TextDisplay('### Clone\n`clone server <source server ID> <target server ID> [options]`\n'
                                               '`clone category <source server ID> <target server ID> <category ID> [target category ID] [webhooks]`\n'
-                                              '`clone webhooks <source channel ID> <target channel ID> [profiles-only]`\n'
+                                              '`clone webhooks <source channel ID> <target channel ID> [profiles-only|incoming-only]`\n'
                                               '`clone media <source channel ID> <target channel ID> [prefix mode padding start extension]`\n'
                                               '`clone paid <source server ID> <target server ID> <target channel 1 ID> <target channel 2 ID> [prefix mode padding start extension]`\n'
                                               '`clone stop <target server or channel ID>`\n'
@@ -405,6 +487,30 @@ class Clone(commands.Cog):
         if selected - {'webhooks'}:
             return await ctx.send(view=error('The available category option is webhooks.'))
         await self.confirm_clone(ctx, source_id, target_id, category_id, selected, target_category_id=target_category_id)
+
+    async def category_setup(self, ctx, source_id, target_id, category, target_category_id=None, *,
+                             options='', naming=None):
+        """Resolve the source panel's category field and launch the regular confirmed clone."""
+        selected = set(options.lower().split())
+        if selected - {'noroles', 'nochannels', 'nopermissions', 'duplicates', 'webhooks'}:
+            return await ctx.send(view=error('Invalid category clone options.'))
+        if str(category).isdigit():
+            category_id = int(category)
+        else:
+            source, target = self.bot.get_guild(source_id), self.bot.get_guild(target_id)
+            if not await self.structure_access(source, target, ctx.author.id):
+                return await ctx.send(view=error('You and I need Manage Channels in both servers and Manage Roles in the destination.'))
+            try:
+                categories = await source.fetch_channels()
+            except (discord.HTTPException, asyncio.TimeoutError):
+                return await ctx.send(view=error('Could not read the source categories.'))
+            matches = [channel.id for channel in categories if channel.type is discord.ChannelType.category and
+                       channel.name.casefold() == category.casefold()]
+            if len(matches) != 1:
+                return await ctx.send(view=error('Use a category ID or a unique source category name.'))
+            category_id = matches[0]
+        await self.confirm_clone(ctx, source_id, target_id, category_id, selected,
+                                 target_category_id=target_category_id, naming=naming)
 
     async def webhook_access(self, source, target, user_id, *, history=False, files=False):
         channel_types = (discord.TextChannel, discord.ForumChannel)
@@ -431,7 +537,7 @@ class Clone(commands.Cog):
             return False
         return not history or (isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel))
 
-    async def copy_webhooks(self, source, target, *, user_id=None, stop=None, history=False):
+    async def copy_webhooks(self, source, target, *, user_id=None, stop=None, history=False, include_unmapped=False):
         # discord.py's Webhook model does not expose application_id. Project
         # the authenticated response to metadata without reading its token.
         raw = await source._state.http.channel_webhooks(source.id)
@@ -506,29 +612,66 @@ class Clone(commands.Cog):
                              created.id, ident, target.id)
             existing[created.id] = mapped[ident] = created
             result.created += 1
-        if history and mapped and (stop is None or not stop.is_set()):
+        if history and (mapped or include_unmapped) and (stop is None or not stop.is_set()):
             if getattr(source, 'history', None) is None or isinstance(target, discord.ForumChannel):
                 result.note('messages_failed', 'Forum posts and threads are not included in webhook history')
             elif user_id is not None and not await self.webhook_access(source, target, user_id, history=True):
                 result.note('messages_failed', 'History access or destination send permission missing')
             else:
-                await self.replay_webhook_messages(source, target, mapped, result, user_id=user_id, stop=stop)
+                async def resolve_replay_hook():
+                    return await self.replay_webhook(target, existing)
+
+                await self.replay_webhook_messages(source, target, mapped, result, user_id=user_id, stop=stop,
+                                                   replay_hook=resolve_replay_hook if include_unmapped else None)
         return result
 
-    async def replay_webhook_messages(self, source, target, mapped, result, *, user_id=None, stop=None):
+    @staticmethod
+    async def replay_webhook(target, existing):
+        """Reuse only a replay webhook created and recorded by Liability."""
+        row = await db.fetchone('SELECT target_hook FROM clone_webhook_replay WHERE target_channel=?', target.id)
+        if row is not None:
+            if row[0] is None:
+                raise ValueError('Previous replay webhook creation is unconfirmed')
+            if row[0] in existing:
+                return existing[row[0]]
+            await db.execute('DELETE FROM clone_webhook_replay WHERE target_channel=? AND target_hook=?',
+                             target.id, row[0])
+        if len(existing) >= 15:
+            raise ValueError('Destination webhook limit reached')
+        async with db.transaction() as conn:
+            async with conn.execute('INSERT OR IGNORE INTO clone_webhook_replay (target_channel) VALUES (?)',
+                                    (target.id,)) as cursor:
+                if cursor.rowcount != 1:
+                    raise ValueError('Another clone reserved the replay webhook')
+        try:
+            hook = await target.create_webhook(name='Liability Replay', reason='Replay public webhook messages')
+        except (discord.HTTPException, ValueError) as exc:
+            if isinstance(exc, ValueError) or 400 <= exc.status < 500:
+                await db.execute('DELETE FROM clone_webhook_replay WHERE target_channel=? AND target_hook IS NULL',
+                                 target.id)
+            raise
+        await db.execute('UPDATE clone_webhook_replay SET target_hook=? WHERE target_channel=?', hook.id, target.id)
+        existing[hook.id] = hook
+        return hook
+
+    async def replay_webhook_messages(self, source, target, mapped, result, *, user_id=None, stop=None, replay_hook=None):
         def stopped():
             return stop is not None and stop.is_set()
 
+        fallback = None
+        fallback_unavailable = False
         try:
             limit = min(25 * 1024 * 1024, getattr(getattr(target, 'guild', None), 'filesize_limit', 25 * 1024 * 1024))
             async for message in source.history(limit=None, oldest_first=True):
                 if stopped():
                     break
-                if message.webhook_id not in mapped:
-                    if message.webhook_id is not None:
-                        result.messages_unmapped += 1
+                if message.webhook_id is None:
                     continue
-                hook = mapped[message.webhook_id]
+                hook = mapped.get(message.webhook_id)
+                remapped = hook is None or (isinstance(hook, discord.Webhook) and hook.token is None)
+                if remapped and replay_hook is None:
+                    result.messages_unmapped += 1
+                    continue
                 args = (message.id, target.id)
                 previous = await db.fetchone(
                     'SELECT target_message FROM clone_webhook_message WHERE source_message=? AND target_channel=?', *args)
@@ -554,6 +697,28 @@ class Clone(commands.Cog):
                     ):
                         result.note('messages_failed', 'Permissions changed or destination cannot attach files')
                         continue
+                    if stopped():
+                        break
+                    if remapped:
+                        if not fallback_unavailable and fallback is None:
+                            try:
+                                fallback = await replay_hook()
+                            except (discord.HTTPException, ValueError, OSError, asyncio.TimeoutError):
+                                fallback_unavailable = True
+                            if fallback is not None and user_id is not None and not await self.webhook_access(
+                                source, target, user_id, history=True, files=bool(snapshot.files)
+                            ):
+                                result.note('messages_failed', 'History permissions changed; stopped copying messages')
+                                break
+                        if fallback is None:
+                            result.note('messages_failed', 'Liability Replay webhook unavailable; check permissions and channel limits')
+                            continue
+                        if stopped():
+                            break
+                        # The replacement is intentionally identifiable as Liability.
+                        snapshot.options.pop('username', None)
+                        snapshot.options.pop('avatar_url', None)
+                        hook = fallback
                     async with db.transaction() as conn:
                         async with conn.execute(
                             'INSERT OR IGNORE INTO clone_webhook_message (source_message,target_channel) VALUES (?,?)', args
@@ -570,6 +735,7 @@ class Clone(commands.Cog):
                     await db.execute('UPDATE clone_webhook_message SET target_message=? '
                                      'WHERE source_message=? AND target_channel=?', sent.id, *args)
                     result.messages += 1
+                    result.messages_via_replay += int(remapped)
                     result.messages_adjusted += int(snapshot.adjusted)
                 except (TypeError, ValueError, aiohttp.ClientError, OSError, asyncio.TimeoutError, discord.HTTPException):
                     result.note('messages_failed', 'Discord rejected a message, or its delivery could not be confirmed')
@@ -584,13 +750,14 @@ class Clone(commands.Cog):
     async def clone_webhooks(self, ctx, source_id: int, target_id: int, *, options: str = ''):
         """Copy incoming webhooks and replay their messages in a different channel."""
         option = options.strip().lower()
-        if option not in ('', 'profiles-only'):
-            return await ctx.send(view=error('Use no option to include messages, or use profiles-only.'))
+        if option not in ('', 'profiles-only', 'incoming-only'):
+            return await ctx.send(view=error('Use profiles-only, incoming-only, or no option to replay all webhook messages.'))
         source, target = self.bot.get_channel(source_id), self.bot.get_channel(target_id)
         access_error = 'You and I need Manage Webhooks and channel access in both channels.'
         if not await self.webhook_access(source, target, ctx.author.id):
             return await ctx.send(view=error(access_error))
-        history = not option and isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel)
+        history = option != 'profiles-only' and isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel)
+        include_unmapped = history and option != 'incoming-only'
         if history and not await self.webhook_access(source, target, ctx.author.id, history=True):
             return await ctx.send(view=error('We also need Read Message History in the source and Send Messages in the destination.'))
         lock = self.lock_for(target.guild.id)
@@ -615,7 +782,8 @@ class Clone(commands.Cog):
                     if not await self.webhook_access(source, target, interaction.user.id, history=history):
                         started = False
                         return await self.update_progress(progress, 'Access changed. Nothing was copied.')
-                    result = await self.copy_webhooks(source, target, user_id=interaction.user.id, stop=stop, history=history)
+                    result = await self.copy_webhooks(source, target, user_id=interaction.user.id, stop=stop,
+                                                      history=history, include_unmapped=include_unmapped)
                     title = 'Webhook clone stopped' if stop.is_set() else 'Webhook clone finished'
                     await self.update_progress(progress, f'### {title}\n{result.summary()}')
             except (discord.HTTPException, asyncio.TimeoutError):
@@ -625,9 +793,13 @@ class Clone(commands.Cog):
                 if self.media_stops.get(target.id) is stop:
                     self.media_stops.pop(target.id, None)
 
-        note = (' This also replays public messages from those webhooks into the destination, including supported embeds '
+        note = (' This replays webhook messages into the destination, including supported embeds '
                 'and layouts, with mentions turned off. Verify who can view the destination first.' if history else
                 ' This copies profiles only. Webhook history is supported for text and announcement channels.')
+        if include_unmapped:
+            note += ' Messages from excluded or deleted webhooks are republished as Liability Replay.'
+        elif history:
+            note += ' Only messages from mapped incoming webhooks are included.'
         await send_confirm(ctx, f'Copy incoming webhooks from channel `{source.id}` to channel `{target.id}`? '
                            'Existing copies will be reused.' + note, 'Copy Webhooks', confirm, 'Webhook clone cancelled.')
 
@@ -1009,7 +1181,7 @@ class Clone(commands.Cog):
         return True
 
     async def copy_media(self, source, target, user_id, prefix, stop, *, video_only=False, naming=None,
-                         skip_replayed_webhooks=False):
+                         skip_replayed_webhooks=False, sequence=None):
         copied = linked = failed = ordinal = 0
         naming = naming or media_naming(prefix, 'prefix', 2, 1, 'keep')
         limit = min(25 * 1024 * 1024, target.guild.filesize_limit)
@@ -1026,6 +1198,7 @@ class Clone(commands.Cog):
                     continue
                 if stop.is_set() or not await self.media_access(source, target, user_id, cached=True):
                     return copied, linked, failed, True
+                index = next(sequence) if sequence is not None else ordinal
                 ordinal += 1
                 checkpoint = self.checkpoint(message, target, url)
                 state = await self.media_state(checkpoint)
@@ -1046,7 +1219,7 @@ class Clone(commands.Cog):
                     data = await fetch_public(url, limit=limit, timeout_seconds=self.media_timeout)
                     if stop.is_set() or not await self.media_access(source, target, user_id):
                         return copied, linked, failed, True
-                    upload = discord.File(io.BytesIO(data), filename=media_filename(naming, ordinal - 1, extension))
+                    upload = discord.File(io.BytesIO(data), filename=media_filename(naming, index, extension))
                     try:
                         if await self.post_media(target, checkpoint, file=upload):
                             copied += 1
@@ -1070,7 +1243,7 @@ class Clone(commands.Cog):
             return False
         return True
 
-    async def confirm_clone(self, ctx, source_id, target_id, category_id, options=frozenset(), *, target_category_id=None):
+    async def confirm_clone(self, ctx, source_id, target_id, category_id, options=frozenset(), *, target_category_id=None, naming=None):
         source, target = self.bot.get_guild(source_id), self.bot.get_guild(target_id)
         access_error = 'You and I need Manage Channels in both servers and Manage Roles in the destination.'
         if not await self.structure_access(source, target, ctx.author.id):
@@ -1104,6 +1277,8 @@ class Clone(commands.Cog):
                     media_count = media_linked = media_failed = 0
                     media = category_id is not None or 'messages' in options
                     hook_results = WebhookCopy()
+                    sequence = itertools.count() if category_id is not None else None
+                    last_update = -float('inf')
                     for source_channel, target_channel in channels:
                         if stop.is_set():
                             break
@@ -1114,12 +1289,13 @@ class Clone(commands.Cog):
                             else:
                                 try:
                                     result = await self.copy_webhooks(source_channel, target_channel,
-                                                                     user_id=interaction.user.id, stop=stop, history=text_channel)
+                                                                     user_id=interaction.user.id, stop=stop, history=text_channel,
+                                                                     include_unmapped=text_channel)
                                 except (discord.HTTPException, asyncio.TimeoutError):
                                     hook_results.note('failed', 'Could not list channel webhooks')
                                 else:
                                     for key in ('created', 'present', 'skipped', 'failed', 'messages', 'messages_present',
-                                                'messages_failed', 'messages_adjusted', 'messages_unmapped'):
+                                                'messages_failed', 'messages_adjusted', 'messages_unmapped', 'messages_via_replay'):
                                         setattr(hook_results, key, getattr(hook_results, key) + getattr(result, key))
                                     for reason, n in result.reasons.items():
                                         hook_results.reasons[reason] = hook_results.reasons.get(reason, 0) + n
@@ -1132,9 +1308,15 @@ class Clone(commands.Cog):
                             continue
                         self.media_stops[target_channel.id] = stop
                         try:
+                            if category_id is not None and time.monotonic() - last_update >= 5:
+                                await self.update_progress(progress, '### Category + Videos\nScanning **#' +
+                                                           discord.utils.escape_markdown(source_channel.name)[:100] +
+                                                           '** for videos…')
+                                last_update = time.monotonic()
                             uploaded, linked, failed, stopped = await self.copy_media(
                                 source_channel, target_channel, interaction.user.id, 'liability', stop,
-                                video_only=category_id is not None, skip_replayed_webhooks='webhooks' in options)
+                                video_only=category_id is not None, skip_replayed_webhooks='webhooks' in options,
+                                naming=naming, sequence=sequence)
                             media_count += uploaded
                             media_linked += linked
                             media_failed += failed + int(stopped and not stop.is_set())
@@ -1167,13 +1349,14 @@ class Clone(commands.Cog):
 
         name1, name2 = (discord.utils.escape_markdown(g.name)[:100] for g in (source, target))
         media_note = (' Media will be visible to people with access to the matching target channels.'
-                      if category_id is not None or 'messages' in options else ' No messages are copied by this operation.')
+                      if category_id is not None or 'messages' in options else
+                      '' if 'webhooks' in options else ' No messages are copied by this operation.')
         if 'nopermissions' in options:
             media_note += ' Permissions will not be copied, which can make channels visible to more people.'
         if options:
             media_note += ' Options: ' + ', '.join(sorted(options)) + '.'
         if 'webhooks' in options:
-            media_note += ' Incoming webhooks and their text-channel messages will be copied where permissions allow. Check destination visibility.'
+            media_note += ' Incoming webhook profiles and webhook messages will be copied where permissions allow. Excluded profiles use Liability Replay for their messages. Check destination visibility.'
         if target_category_id is not None:
             media_note += f' Channels will go into target category `{target_category_id}`.'
         await send_confirm(ctx, f'Copy structure from **{name1}** to **{name2}**? Existing matching roles and channels will be reused.'
