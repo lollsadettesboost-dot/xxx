@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 from cogs.clone import Clone, ClonePanel, media_filename, media_naming, media_urls
@@ -106,7 +106,7 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
         async with temporary_db():
             cog = Clone(SimpleNamespace(is_owner=AsyncMock(return_value=True)))
             await cog.cog_load()
-            await cog.save_clone_settings(5, 'webhooks', {'source': '123', 'target': '456'})
+            await cog.save_clone_settings(5, 'webhooks', {'source': '123', 'target': '456', 'emoji_base': 'copy'})
             ctx = SimpleNamespace(author=SimpleNamespace(id=5), guild=SimpleNamespace(id=1, name='Server'))
             panel = ClonePanel(ctx, cog, action='webhooks')
             panel.run = AsyncMock()
@@ -115,7 +115,7 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             i = SimpleNamespace(user=ctx.author, guild_id=1, response=SimpleNamespace(send_modal=AsyncMock()))
             await edit.callback(i)
             modal = i.response.send_modal.await_args.args[0]
-            self.assertEqual([item.default for item in modal.inputs], ['123', '456'])
+            self.assertEqual([item.default for item in modal.inputs], ['123', '456', 'copy'])
             panel.run.assert_not_awaited()
 
     async def test_clones_emoji_bytes_and_reuses_persisted_ids(self):
@@ -223,6 +223,55 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             cog.confirm_clone = AsyncMock()
             await cog.clone_server.callback(cog, ctx, 1, 2, options='webhooks emojis=Renamed')
             cog.confirm_clone.assert_awaited_once_with(ctx, 1, 2, None, {'webhooks'}, emoji_prefix='Renamed')
+
+    async def test_direct_cross_server_webhook_copy_transfers_and_remaps_emojis_before_replay(self):
+        async with temporary_db():
+            actor = SimpleNamespace(id=5, guild_permissions=discord.Permissions(manage_expressions=True))
+            source_guild = SimpleNamespace(id=30, me=actor, fetch_member=AsyncMock(return_value=actor),
+                fetch_emojis=AsyncMock(return_value=[SimpleNamespace(id=123, animated=False, managed=False, roles=[])]))
+            copied = SimpleNamespace(id=1001, name='new01', animated=False, managed=False)
+            target_guild = SimpleNamespace(id=40, me=actor, fetch_member=AsyncMock(return_value=actor), emoji_limit=50,
+                fetch_emojis=AsyncMock(return_value=[]), create_custom_emoji=AsyncMock(return_value=copied))
+            hook = SimpleNamespace(id=500, send=AsyncMock(return_value=SimpleNamespace(id=991)))
+            source, target = MagicMock(spec=discord.TextChannel), MagicMock(spec=discord.TextChannel)
+            source.id, source.guild = 5, source_guild
+            target.id, target.guild = 6, target_guild
+            source._state = SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=[{'id': '100', 'type': 1, 'name': 'Updates'}])))
+            target.webhooks = AsyncMock(return_value=[])
+            target.create_webhook = AsyncMock(return_value=hook)
+            async def history(**kwargs):
+                yield SimpleNamespace(id=7, webhook_id=100, content='', attachments=[], components=[],
+                                      embeds=[discord.Embed(description='<:old:123> <:no_copy:124>')],
+                                      flags=discord.MessageFlags(), author=None)
+            source.history = history
+            cog = Clone(SimpleNamespace(get_channel={5: source, 6: target}.get, is_owner=AsyncMock(return_value=True)))
+            await cog.cog_load()
+            cog.webhook_access = AsyncMock(return_value=True)
+            cog.progress_message = AsyncMock(return_value=object())
+            cog.update_progress = AsyncMock()
+            with patch('cogs.clone.send_confirm', new_callable=AsyncMock) as dialog, patch(
+                'utils.clone_emojis.fetch_public', AsyncMock(return_value=b'\x89PNG\r\n\x1a\n')
+            ):
+                await cog.clone_webhooks.callback(cog, SimpleNamespace(author=actor, send=AsyncMock()), 5, 6,
+                                                  options='emojis=new')
+                target_guild.create_custom_emoji.assert_not_awaited()
+                await dialog.await_args.args[3](SimpleNamespace(user=actor))
+            self.assertEqual(target_guild.create_custom_emoji.await_args.kwargs['name'], 'new01')
+            self.assertEqual(hook.send.await_args.kwargs['embeds'][0].description, '<:new01:1001> :no_copy:')
+
+    async def test_strict_webhook_snapshot_never_keeps_unmapped_emoji_icons_or_cdn_urls(self):
+        from utils.webhook_snapshot import WebhookSnapshot
+        old_url = 'https://cdn.discordapp.com/emojis/123.png?size=128'
+        new = SimpleNamespace(id=777, name='local', animated=False)
+        message = SimpleNamespace(attachments=[], author=None, flags=discord.MessageFlags(),
+            content=f'<:local:777> <:old:123> {old_url}', components=[],
+            embeds=[discord.Embed(title='Update').set_thumbnail(url=old_url)])
+        snapshot = await WebhookSnapshot.build(message, limit=100, timeout=15, target_emoji_ids={777})
+        self.assertIn('<:local:777>', snapshot.options['content'])
+        self.assertNotIn('123', snapshot.options['content'])
+        self.assertNotIn('thumbnail', snapshot.options['embeds'][0].to_dict())
+        self.assertTrue(snapshot.adjusted)
 
     async def test_webhook_history_replays_oldest_first_with_embeds_and_only_mapped_authors(self):
         async with temporary_db():
