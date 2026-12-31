@@ -1,0 +1,230 @@
+"""Build a sendable snapshot of a Discord webhook message."""
+import asyncio
+import io
+import re
+from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
+
+import aiohttp
+import discord
+
+from utils.public_fetch import fetch_public, validate_url
+
+CDN_HOSTS = {'cdn.discordapp.com', 'media.discordapp.net'}
+WEBHOOK_URL = re.compile(
+    r'https?://(?:[a-z0-9-]+\.)*(?:discord\.com|discordapp\.com)'
+    r'(?::\d+)?/api/(?:v\d+/)?webhooks/[^\s<>()\]\[\x27"]+', re.I,
+)
+API_WEBHOOK_PATH = re.compile(r'^/api/(?:v\d+/)?webhooks(?:/|$)', re.I)
+
+
+def clean_text(text):
+    return WEBHOOK_URL.sub('[webhook URL removed]', text)
+
+
+def public_url(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        validate_url(value)
+        url = urlsplit(value)
+        if url.scheme != 'https':
+            return None
+        if API_WEBHOOK_PATH.match(unquote(url.path)) or WEBHOOK_URL.search(unquote(value)):
+            return None
+    except ValueError:
+        return None
+    return value
+
+
+def attachment_url(url):
+    return public_url(url) and urlsplit(url).hostname in CDN_HOSTS and urlsplit(url).path.startswith('/attachments/')
+
+
+class StaticWebhookLayout(discord.ui.LayoutView):
+    """A serialized Discord layout with no custom IDs or dispatchable items."""
+
+    def __init__(self, components, *, v2):
+        super().__init__(timeout=None)
+        self.snapshot = components
+        self.v2 = v2
+
+    def to_components(self):
+        return self.snapshot
+
+    def has_components_v2(self):
+        return self.v2
+
+
+class WebhookSnapshot:
+    def __init__(self):
+        self.files = []
+        self.adjusted = False
+        self.uploads = {}
+        self.attachment_names = set()
+        self.options = {'allowed_mentions': discord.AllowedMentions.none(), 'silent': True, 'wait': True}
+
+    def media_url(self, value, *, attachment_required=False):
+        if not isinstance(value, str):
+            self.adjusted = True
+            return None
+        path = urlsplit(value).path
+        if path in self.uploads and attachment_url(value):
+            return 'attachment://' + self.uploads[path]
+        if value.startswith('attachment://'):
+            if value[13:] in self.attachment_names:
+                return value
+        elif not attachment_required and not attachment_url(value):
+            if safe := public_url(value):
+                return safe
+        self.adjusted = True
+        return None
+
+    def text(self, value):
+        cleaned = clean_text(value)
+        self.adjusted |= cleaned != value
+        return cleaned
+
+    def component(self, original):
+        kind = original.get('type')
+        if kind == 10 and isinstance(original.get('content'), str):
+            return [{'type': kind, 'content': self.text(original['content'])}]
+        if kind == 14:
+            return [{key: original[key] for key in ('type', 'divider', 'spacing') if key in original}]
+        if kind in (1, 9, 17):
+            children = [item for child in original.get('components', []) for item in self.component(child)]
+            if not children:
+                return []
+            if kind == 9:
+                accessory = self.component(original.get('accessory') or {})
+                if not accessory:
+                    self.adjusted = True
+                    return children
+                return [{'type': kind, 'components': children, 'accessory': accessory[0]}]
+            result = {'type': kind, 'components': children}
+            if kind == 17:
+                result.update({key: original[key] for key in ('accent_color', 'spoiler') if key in original})
+            return [result]
+        if kind == 2 and original.get('style') == 5 and (url := public_url(original.get('url'))):
+            button = {'type': kind, 'style': 5, 'url': url, 'disabled': bool(original.get('disabled', False))}
+            if label := original.get('label'):
+                button['label'] = self.text(label)
+            if emoji := original.get('emoji'):
+                # A custom emoji from another server may not be usable by this webhook.
+                if not emoji.get('id') and emoji.get('name'):
+                    button['emoji'] = {'name': emoji['name']}
+                else:
+                    self.adjusted = True
+            if not button.get('emoji') and not button.get('label'):
+                button['label'] = 'Link'
+            return [button]
+        if kind in (11, 12, 13):
+            def media(item, field):
+                url = self.media_url(item.get(field, {}).get('url'), attachment_required=kind == 13)
+                if not url:
+                    return None
+                result = {field: {'url': url}, 'spoiler': bool(item.get('spoiler', False))}
+                if kind != 13 and item.get('description'):
+                    result['description'] = self.text(item['description'])
+                return result
+
+            if kind == 12:
+                items = [value for item in original.get('items', []) if (value := media(item, 'media'))]
+                return [{'type': kind, 'items': items}] if items else []
+            item = media(original, 'file' if kind == 13 else 'media')
+            return [{'type': kind, **item}] if item else []
+        self.adjusted = True
+        return []
+
+    def embed(self, value):
+        original = value.to_dict()
+        result = {k: original[k] for k in ('color', 'timestamp') if k in original}
+        for field in ('title', 'description'):
+            if value := original.get(field):
+                result[field] = self.text(value)
+        if value := public_url(original.get('url')):
+            result['url'] = value
+        elif original.get('url'):
+            self.adjusted = True
+        for field in ('author', 'footer'):
+            text_key = 'name' if field == 'author' else 'text'
+            data = original.get(field, {})
+            if label := data.get(text_key):
+                item = {text_key: self.text(label)}
+                if data.get('url') and (url := public_url(data['url'])):
+                    item['url'] = url
+                if data.get('icon_url') and (url := self.media_url(data['icon_url'])):
+                    item['icon_url'] = url
+                result[field] = item
+        for field in ('thumbnail', 'image'):
+            if field in original and (url := self.media_url(original[field].get('url'))):
+                result[field] = {'url': url}
+        if fields := original.get('fields'):
+            result['fields'] = [{'name': self.text(f['name']), 'value': self.text(f['value']),
+                                 'inline': f.get('inline', False)} for f in fields]
+        if original.get('type', 'rich') != 'rich' or original.get('video') or original.get('provider'):
+            self.adjusted = True
+        # An automatic preview with no sendable fields is not a rich embed.
+        return discord.Embed.from_dict({'type': 'rich', **result}) if len(result.keys() - {'color', 'timestamp', 'url'}) else None
+
+    @classmethod
+    async def build(cls, message, *, limit, timeout, download=fetch_public):
+        snapshot = cls()
+        try:
+            await snapshot.populate(message, limit=limit, timeout=timeout, download=download)
+            return snapshot
+        except BaseException:
+            snapshot.close()
+            raise
+
+    async def populate(self, message, *, limit, timeout, download):
+        remaining = limit
+        for attachment in message.attachments:
+            if len(self.files) >= 10 or not attachment_url(attachment.url) or not 0 <= attachment.size <= remaining or remaining == 0:
+                self.adjusted = True
+                continue
+            try:
+                data = await download(attachment.url, limit=remaining, timeout_seconds=timeout)
+            except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
+                self.adjusted = True
+                continue
+            filename = PurePosixPath(attachment.filename).name.replace('\\', '_')
+            while filename in self.attachment_names:
+                filename = f'{attachment.id}_{filename}'
+            file = discord.File(io.BytesIO(data), filename=filename,
+                                description=self.text(attachment.description) if attachment.description else None)
+            self.attachment_names.add(file.filename)
+            self.uploads[urlsplit(attachment.url).path] = file.filename
+            self.files.append(file)
+            remaining -= len(data)
+
+        v2 = message.flags.components_v2
+        components = [item for comp in message.components for item in self.component(comp.to_dict())]
+        if components:
+            self.options['view'] = StaticWebhookLayout(components, v2=v2)
+        elif v2 and self.files:
+            self.options['view'] = StaticWebhookLayout(
+                [{'type': 13, 'file': {'url': 'attachment://' + file.filename}} for file in self.files], v2=True)
+        if not v2:
+            if message.content:
+                self.options['content'] = self.text(message.content)
+            embeds = [embed for value in message.embeds if (embed := self.embed(value)) is not None]
+            if embeds:
+                self.options['embeds'] = embeds
+            if message.flags.suppress_embeds:
+                self.options['suppress_embeds'] = True
+        if self.files:
+            self.options['files'] = self.files
+        if not any(key in self.options for key in ('view', 'content', 'embeds', 'files')):
+            self.adjusted = True
+            self.options['content'] = '[No replayable content in this webhook message.]'
+
+        if (author := message.author) is not None:
+            if name := getattr(author, 'display_name', None):
+                self.options['username'] = self.text(name)[:80]
+            if avatar := public_url(getattr(getattr(author, 'display_avatar', None), 'url', None)):
+                self.options['avatar_url'] = avatar
+
+    def close(self):
+        for upload in self.files:
+            upload.close()

@@ -74,6 +74,120 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
                 await modal._cb(interaction, values)
         self.assertEqual(session.run.await_count, len(scenarios))
 
+    async def test_webhook_history_replays_oldest_first_with_embeds_and_only_mapped_authors(self):
+        async with temporary_db():
+            hook = SimpleNamespace(id=500, send=AsyncMock(return_value=SimpleNamespace(id=991)))
+            source_payload = [{'id': '100', 'type': 1, 'name': 'Updates'}]
+            embed = discord.Embed(title='Release', description='Original layout', color=0x253B55)
+            embed.add_field(name='Details', value='Shipped', inline=False)
+            messages = [
+                SimpleNamespace(id=91, webhook_id=None),
+                SimpleNamespace(id=92, webhook_id=101),
+                SimpleNamespace(id=93, webhook_id=100, content='Release @everyone', embeds=[embed],
+                                components=[], attachments=[], author=None, flags=discord.MessageFlags()),
+            ]
+            async def history(**kwargs):
+                self.assertEqual(kwargs, {'limit': None, 'oldest_first': True})
+                for message in messages:
+                    yield message
+            source = SimpleNamespace(id=5, history=history, _state=SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=source_payload))))
+            target = SimpleNamespace(id=6, webhooks=AsyncMock(side_effect=[[], [hook]]),
+                                     create_webhook=AsyncMock(return_value=hook))
+            cog = Clone(None)
+            await cog.cog_load()
+            first = await cog.copy_webhooks(source, target, history=True)
+            again = await Clone(None).copy_webhooks(source, target, history=True)
+            self.assertEqual((first.messages, again.messages, again.messages_present), (1, 0, 1))
+            hook.send.assert_awaited_once()
+            sent = hook.send.await_args.kwargs
+            self.assertEqual(sent['embeds'][0].to_dict(), embed.to_dict())
+            self.assertEqual(sent['content'], 'Release @everyone')
+            self.assertFalse(sent['allowed_mentions'].everyone)
+
+    async def test_webhook_layout_copies_v2_structure_without_forwarding_source_credentials(self):
+        async with temporary_db():
+            hook = SimpleNamespace(id=500, send=AsyncMock(return_value=SimpleNamespace(id=991)))
+            secret = 'https://discord.com/api/webhooks/123/private-source-token'
+            component = {'type': 17, 'accent_color': 0x253B55, 'components': [
+                {'type': 10, 'content': 'Release\n' + secret},
+                {'type': 14, 'divider': True, 'spacing': 1},
+                {'type': 1, 'components': [
+                    {'type': 2, 'style': 1, 'label': 'Open', 'custom_id': 'source:control'},
+                    {'type': 2, 'style': 5, 'label': 'Docs', 'url': 'https://example.org/docs'},
+                ]},
+            ]}
+            message = SimpleNamespace(id=81, webhook_id=100, content='', embeds=[], attachments=[], author=None,
+                                      flags=discord.MessageFlags(components_v2=True),
+                                      components=[SimpleNamespace(to_dict=lambda: component)])
+            async def history(**kwargs):
+                yield message
+            source = SimpleNamespace(id=5, history=history, _state=SimpleNamespace(http=SimpleNamespace(
+                channel_webhooks=AsyncMock(return_value=[{'id': '100', 'type': 1, 'name': 'Updates'}]))))
+            target = SimpleNamespace(id=6, webhooks=AsyncMock(return_value=[]),
+                                     create_webhook=AsyncMock(return_value=hook))
+            cog = Clone(None)
+            await cog.cog_load()
+            result = await cog.copy_webhooks(source, target, history=True)
+            self.assertEqual(result.messages, 1)
+            kwargs = hook.send.await_args.kwargs
+            view = kwargs['view']
+            payload = view.to_components()
+            self.assertTrue(view.has_components_v2())
+            from discord.http import handle_message_parameters
+            with handle_message_parameters(view=view, allowed_mentions=discord.AllowedMentions.none()) as params:
+                self.assertTrue(discord.MessageFlags._from_value(params.payload['flags']).components_v2)
+                self.assertEqual(params.payload['components'], payload)
+            self.assertEqual(payload[0]['accent_color'], 0x253B55)
+            self.assertEqual([item['type'] for item in payload[0]['components']], [10, 14, 1])
+            self.assertIn('https://example.org/docs', str(payload))
+            self.assertNotIn('source:control', str(payload))
+            self.assertNotIn('private-source-token', str(payload))
+
+    async def test_webhook_layout_rebinds_uploaded_files_and_embed_images(self):
+        from utils.webhook_snapshot import WebhookSnapshot
+        attachment_url = 'https://cdn.discordapp.com/attachments/1/2/image.png?sig=short-lived'
+        attachment = SimpleNamespace(id=2, url=attachment_url, filename='image.png', size=3, description='diagram')
+        v2 = SimpleNamespace(attachments=[attachment], author=None, flags=discord.MessageFlags(components_v2=True),
+                             components=[SimpleNamespace(to_dict=lambda: {'type': 12, 'items': [
+                                 {'media': {'url': attachment_url}, 'description': 'diagram', 'spoiler': True},
+                             ]})])
+        download = AsyncMock(return_value=b'png')
+        snapshot = await WebhookSnapshot.build(v2, limit=100, timeout=42, download=download)
+        try:
+            download.assert_awaited_once_with(attachment_url, limit=100, timeout_seconds=42)
+            self.assertEqual(snapshot.options['view'].to_components()[0]['items'][0]['media']['url'],
+                             'attachment://image.png')
+            self.assertEqual(snapshot.options['files'][0].description, 'diagram')
+        finally:
+            snapshot.close()
+        embed = discord.Embed(description='Diagram').set_image(url=attachment_url)
+        classic = SimpleNamespace(attachments=[attachment], author=None, flags=discord.MessageFlags(),
+                                  components=[], content='', embeds=[embed])
+        snapshot = await WebhookSnapshot.build(classic, limit=100, timeout=42, download=download)
+        try:
+            self.assertEqual(snapshot.options['embeds'][0].image.url, 'attachment://image.png')
+        finally:
+            snapshot.close()
+
+    async def test_webhook_posting_does_not_continue_after_permission_revocation(self):
+        hook = SimpleNamespace(send=AsyncMock())
+        message = SimpleNamespace(id=7, webhook_id=100, content='Private', embeds=[], components=[], attachments=[],
+                                  flags=discord.MessageFlags(), author=None)
+        async def history(**_):
+            yield message
+        source = SimpleNamespace(history=history)
+        target = SimpleNamespace(id=6)
+        cog = Clone(None)
+        cog.webhook_access = AsyncMock(side_effect=[True, False])
+        from cogs.clone import WebhookCopy
+        result = WebhookCopy()
+        async with temporary_db():
+            await cog.cog_load()
+            await cog.replay_webhook_messages(source, target, {100: hook}, result, user_id=9)
+        self.assertEqual(result.messages_failed, 1)
+        hook.send.assert_not_awaited()
+
     async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
         async with temporary_db():
             raw = [
