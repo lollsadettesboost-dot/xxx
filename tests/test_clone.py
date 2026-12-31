@@ -51,28 +51,72 @@ async def temporary_db():
 
 class CloneTests(unittest.IsolatedAsyncioTestCase):
     async def test_panel_routes_all_actions_to_existing_commands(self):
-        bot = SimpleNamespace(is_owner=AsyncMock(return_value=True))
-        cog = Clone(bot)
+        async with temporary_db():
+            bot = SimpleNamespace(is_owner=AsyncMock(return_value=True))
+            cog = Clone(bot)
+            await cog.cog_load()
+            author = SimpleNamespace(id=5)
+            ctx = SimpleNamespace(author=author, guild=SimpleNamespace(id=1, name='Server', icon=None))
+            session = ClonePanel(ctx, cog)
+            run_patch = patch.object(ClonePanel, "run", new_callable=AsyncMock)
+            run = run_patch.start()
+            self.addCleanup(run_patch.stop)
+            scenarios = {
+                'server': ['1', '2'], 'category': ['1', '2', '3', ''],
+                'media': ['1', '2', 'name prefix 2 1 keep'], 'paid': ['1', '2', '3', '4', ''],
+                'stop': ['1'], 'hide': ['1', '20'], 'unhide': ['1'], 'webhooks': ['1', '2'],
+            }
+            for action, values in scenarios.items():
+                with self.subTest(action=action):
+                    view = await session.view()
+                    choose = next(item for item in view.walk_children() if isinstance(item, discord.ui.Select))
+                    choose._values = [action]
+                    response = SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock())
+                    interaction = SimpleNamespace(user=author, guild_id=1, response=response)
+                    await choose.callback(interaction)
+                    view = response.edit_message.await_args.kwargs['view']
+                    edit = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Edit settings')
+                    await edit.callback(interaction)
+                    modal = response.send_modal.await_args.args[0]
+                    await modal._cb(interaction, values)
+                    view = response.edit_message.await_args.kwargs['view']
+                    review = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Review and run')
+                    self.assertFalse(review.disabled)
+                    await review.callback(interaction)
+                    self.assertEqual(run.await_args.args[1].__name__, getattr(
+                        cog, {'stop': 'stop_media', 'hide': 'hide', 'unhide': 'unhide'}.get(action, 'clone_' + action)
+                    ).callback.__name__)
+            self.assertEqual(run.await_count, len(scenarios))
+
+    async def test_cancelling_an_ephemeral_confirmation_keeps_it_private(self):
+        from utils.components import send_confirm
         author = SimpleNamespace(id=5)
-        ctx = SimpleNamespace(author=author, guild=SimpleNamespace(id=1, name='Server', icon=None))
-        session = ClonePanel(ctx, cog)
-        session.run = AsyncMock()
-        scenarios = {
-            'server': ['1', '2', 'noroles'], 'category': ['1', '2', '3'],
-            'media': ['1', '2', 'name prefix 2 1 keep'], 'paid': ['1', '2', '3', '4', ''],
-            'stop': ['1'], 'hide': ['1', '20'], 'unhide': ['1'], 'webhooks': ['1', '2'],
-        }
-        for action, values in scenarios.items():
-            with self.subTest(action=action):
-                view = await session.view()
-                select = next(item for item in view.walk_children() if isinstance(item, discord.ui.Select))
-                select._values = [action]
-                response = SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock())
-                interaction = SimpleNamespace(user=author, guild_id=1, response=response)
-                await select.callback(interaction)
-                modal = response.send_modal.await_args.args[0]
-                await modal._cb(interaction, values)
-        self.assertEqual(session.run.await_count, len(scenarios))
+        message = SimpleNamespace(flags=discord.MessageFlags(ephemeral=True), delete=AsyncMock())
+        ctx = SimpleNamespace(author=author, guild=None, send=AsyncMock(return_value=message))
+        channel = SimpleNamespace(send=AsyncMock())
+        interaction = SimpleNamespace(user=author, message=message, channel=channel,
+            response=SimpleNamespace(edit_message=AsyncMock(), defer=AsyncMock()))
+        await send_confirm(ctx, 'Copy messages?', 'Copy', AsyncMock(), 'Clone cancelled.')
+        view = ctx.send.await_args.kwargs['view']
+        await next(item for item in view.children if item.label == 'Cancel').callback(interaction)
+        self.assertIn('Clone cancelled.', interaction.response.edit_message.await_args.kwargs['embed'].description)
+        channel.send.assert_not_awaited()
+
+    async def test_reopening_panel_prefills_saved_inputs_and_does_not_launch(self):
+        async with temporary_db():
+            cog = Clone(SimpleNamespace(is_owner=AsyncMock(return_value=True)))
+            await cog.cog_load()
+            await cog.save_clone_settings(5, 'webhooks', {'source': '123', 'target': '456'})
+            ctx = SimpleNamespace(author=SimpleNamespace(id=5), guild=SimpleNamespace(id=1, name='Server'))
+            panel = ClonePanel(ctx, cog, action='webhooks')
+            panel.run = AsyncMock()
+            view = await panel.view()
+            edit = next(item for item in view.walk_children() if getattr(item, 'label', None) == 'Edit settings')
+            i = SimpleNamespace(user=ctx.author, guild_id=1, response=SimpleNamespace(send_modal=AsyncMock()))
+            await edit.callback(i)
+            modal = i.response.send_modal.await_args.args[0]
+            self.assertEqual([item.default for item in modal.inputs], ['123', '456'])
+            panel.run.assert_not_awaited()
 
     async def test_webhook_history_replays_oldest_first_with_embeds_and_only_mapped_authors(self):
         async with temporary_db():
@@ -187,6 +231,17 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             await cog.replay_webhook_messages(source, target, {100: hook}, result, user_id=9)
         self.assertEqual(result.messages_failed, 1)
         hook.send.assert_not_awaited()
+
+    async def test_clone_panel_settings_are_saved_by_owner_across_new_cogs(self):
+        async with temporary_db():
+            cog = Clone(None)
+            await cog.cog_load()
+            settings = {'source': '123', 'target': '456', 'options': 'webhooks'}
+            await cog.save_clone_settings(9, 'server', settings)
+            fresh = Clone(None)
+            self.assertEqual(await fresh.load_clone_settings(9, 'server'), settings)
+            self.assertEqual(await fresh.load_clone_settings(10, 'server'), {})
+            self.assertEqual(await fresh.load_clone_settings(9, 'category'), {})
 
     async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
         async with temporary_db():
@@ -556,7 +611,7 @@ class CloneHideTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.cog_load()
         self.ctx = SimpleNamespace(author=actor, send=AsyncMock())
         self.interaction = SimpleNamespace(user=actor, response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
-                                           message=SimpleNamespace(edit=AsyncMock()))
+                                           message=SimpleNamespace(edit=AsyncMock()), edit_original_response=AsyncMock())
 
     async def asyncTearDown(self):
         await db.conn.close()

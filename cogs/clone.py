@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import io
+import json
 import logging
 import os
 import random
@@ -17,9 +18,8 @@ import discord
 from discord import ui
 from discord.ext import commands
 
-from utils.components import AdminPanel, TextModal, header, panel, row, send_confirm
+from utils.components import AdminPanel, TextModal, _PanelContext, panel, row, send_confirm
 from utils import db
-from utils.banners import banner
 from utils.public_fetch import fetch_public, validate_url
 from utils.ui import box, error, sep
 from utils.webhook_snapshot import WebhookSnapshot
@@ -27,11 +27,6 @@ from utils.webhook_snapshot import WebhookSnapshot
 MEDIA_EXT = re.compile(r'\.(?:mp4|mov|webm|mkv|avi|gif|png|jpg|jpeg|webp|heic)$', re.I)
 VIDEO_EXT = re.compile(r'\.(?:mp4|mov|webm|mkv|avi|gif)$', re.I)
 URLS = re.compile(r'https?://[^\s<>"\')\]]+', re.I)
-
-
-CLONE_TOGGLES = (('Roles', 'noroles', True), ('Categories', 'nocategories', True),
-                 ('Channels', 'nochannels', True), ('Permissions', 'nopermissions', True),
-                 ('Media', 'messages', False), ('Webhooks', 'webhooks', False))
 
 
 def media_naming(prefix, mode, padding, start, extension):
@@ -76,99 +71,231 @@ def media_urls(message):
 
 
 class ClonePanel(AdminPanel):
-    def __init__(self, ctx, cog):
+    ACTIONS = {
+        'server': ('Server structure', 'Copy roles, categories and channels to another server.', 'clone_server'),
+        'category': ('One category', 'Copy one category into another server or an existing category.', 'clone_category'),
+        'webhooks': ('Webhooks and messages', 'Copy incoming webhooks and replay their messages in another channel.', 'clone_webhooks'),
+        'media': ('Channel media', 'Copy attachments and video links between two channels.', 'clone_media'),
+        'paid': ('Distribute videos', 'Copy a server and alternate videos between two destination channels.', 'clone_paid'),
+        'stop': ('Stop a clone', 'Stop a copy by its destination server or channel.', 'stop_media'),
+        'hide': ('Hide channels', 'Hide a selection of channels from @everyone.', 'hide'),
+        'unhide': ('Restore visibility', 'Restore visibility saved by the Hide action.', 'unhide'),
+    }
+    SERVER_PAIR = (('source', 'Source server', 'guild'), ('target', 'Destination server', 'guild'))
+    CHANNEL_PAIR = (('source', 'Source channel', 'channel'), ('target', 'Destination channel', 'channel'))
+    FIELDS = {
+        'server': SERVER_PAIR,
+        'category': (*SERVER_PAIR, ('category', 'Source category', 'channel'), ('destination', 'Existing destination category', 'optional_channel')),
+        'webhooks': CHANNEL_PAIR,
+        'media': (*CHANNEL_PAIR, ('naming', 'File naming', 'naming')),
+        'paid': (*SERVER_PAIR, ('first', 'First destination channel', 'channel'),
+                 ('second', 'Second destination channel', 'channel'), ('naming', 'File naming', 'naming')),
+        'stop': (('target', 'Destination server or channel', 'either'),),
+        'hide': (('target', 'Server', 'guild'), ('count', 'Channels to hide', 'count')),
+        'unhide': (('target', 'Server', 'guild'),),
+    }
+    SERVER_OPTIONS = (
+        ('Copy roles', 'noroles', True), ('Copy categories', 'nocategories', True),
+        ('Copy channels', 'nochannels', True), ('Copy permissions', 'nopermissions', True),
+        ('Copy media', 'messages', False), ('Copy webhooks and messages', 'webhooks', False),
+        ('Create duplicate channels', 'duplicates', False),
+    )
+
+    def __init__(self, ctx, cog, *, action='server'):
         super().__init__(ctx)
         self.cog = cog
-        self.options = set()
+        self.action = action if action in self.ACTIONS else 'server'
 
     async def allowed(self, interaction):
         if (interaction.user.id != self.author_id or interaction.guild_id != self.guild_id or
                 not await self.cog.bot.is_owner(interaction.user)):
-            await interaction.response.send_message('This panel belongs to the bot owner.', ephemeral=True)
+            await interaction.response.send_message('This workspace belongs to the bot owner who opened it.', ephemeral=True)
             return False
         return True
 
-    async def view(self):
-        select = ui.Select(placeholder='Choose what to copy...', options=[
-            discord.SelectOption(label=label, value=value) for label, value in (
-                ('Server structure', 'server'), ('Category', 'category'), ('Channel media', 'media'),
-                ('Distribute videos', 'paid'), ('Webhooks', 'webhooks'), ('Stop clone', 'stop'),
-                ('Hide channels', 'hide'), ('Restore visibility', 'unhide'))])
+    async def entry(self):
+        open_button = ui.Button(label='Open clone workspace', style=discord.ButtonStyle.primary)
 
-        async def choose(interaction):
-            if not await self.allowed(interaction):
+        async def opened(i):
+            if not await self.allowed(i):
                 return
-            action = select.values[0]
-            fields = {
-                'server': [('Source server ID', '', False, True), ('Target server ID', '', False, True),
-                           ('Options', ' '.join(sorted(self.options)), False, False, 'noroles nocategories webhooks')],
-                'category': [('Source server ID', '', False, True), ('Target server ID', '', False, True),
-                             ('Source category ID', '', False, True), ('Target category ID', '', False, False),
-                             ('Options', 'webhooks' if 'webhooks' in self.options else '', False, False, 'webhooks')],
-                'media': [('Source channel ID', '', False, True), ('Target channel ID', '', False, True),
-                          ('Naming options', '', False, False, 'prefix mode padding start extension')],
-                'paid': [('Source server ID', '', False, True), ('Target server ID', '', False, True),
-                         ('First target channel ID', '', False, True), ('Second target channel ID', '', False, True),
-                         ('Naming options', '', False, False, 'prefix mode padding start extension')],
-                'stop': [('Target server or channel ID', '', False, True)],
-                'webhooks': [('Source channel ID', '', False, True), ('Target channel ID', '', False, True)],
-                'hide': [('Server ID', '', False, True), ('Count', '20', False, False)],
-                'unhide': [('Server ID', '', False, True)],
-            }[action]
+            previous = await self.cog.load_clone_settings(self.author_id, 'workspace')
+            workspace = ClonePanel(self.ctx, self.cog, action=previous.get('action', 'server'))
+            await i.response.send_message(view=await workspace.view(), ephemeral=True,
+                                          allowed_mentions=discord.AllowedMentions.none())
 
-            async def submit(i, values):
-                counts = {'server': 2, 'category': 3, 'media': 2, 'paid': 4, 'stop': 1, 'hide': 1, 'unhide': 1, 'webhooks': 2}
-                required = counts[action]
-                if any(not re.fullmatch(r'[0-9]{1,20}', value.strip()) for value in values[:required]):
-                    return await i.response.send_message('Enter numeric IDs.', ephemeral=True)
-                ids = [int(value.strip()) for value in values[:required]]
-                methods = {'server': self.cog.clone_server, 'category': self.cog.clone_category,
-                           'media': self.cog.clone_media, 'paid': self.cog.clone_paid,
-                           'stop': self.cog.stop_media, 'hide': self.cog.hide, 'unhide': self.cog.unhide,
-                           'webhooks': self.cog.clone_webhooks}
-                callback = methods[action].callback.__get__(self.cog)
-                if action == 'server':
-                    return await self.run(i, callback, *ids, options=values[2].strip())
-                if action == 'category':
-                    destination = values[3].strip() if len(values) > 3 else ''
-                    if destination and not re.fullmatch(r'[0-9]{1,20}', destination):
-                        return await i.response.send_message('Enter a numeric target category ID.', ephemeral=True)
-                    return await self.run(i, callback, *ids, int(destination) if destination else None,
-                                          options=values[4].strip() if len(values) > 4 else '')
-                if action == 'hide':
-                    count = values[1].strip() or '20'
-                    if not count.isdigit():
-                        return await i.response.send_message('Enter a whole number of channels.', ephemeral=True)
-                    return await self.run(i, callback, *ids, int(count))
-                if action in ('media', 'paid'):
-                    settings = values[required].strip().split()
+        open_button.callback = opened
+        return panel(ui.TextDisplay('### Clone\nOpen your private workspace to choose what to copy. '
+                                    'Settings are saved for next time.'), sep(), row(open_button))
+
+    async def settings(self, action):
+        saved = await self.cog.load_clone_settings(self.author_id, action)
+        if action in ('server', 'category', 'paid'):
+            saved.setdefault('source', str(self.guild_id))
+        if action in ('media', 'webhooks') and isinstance(getattr(self.ctx, 'channel', None), discord.TextChannel):
+            saved.setdefault('source', str(self.ctx.channel.id))
+        return saved
+
+    @staticmethod
+    def address(value, kind):
+        if re.fullmatch(r'[0-9]{1,20}', value) and 0 < int(value) < 2**64:
+            return str(int(value))
+        if kind != 'guild' and (mention := re.fullmatch(r'<#([0-9]{1,20})>', value)):
+            return ClonePanel.address(mention[1], kind)
+        match = re.fullmatch(
+            r'https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/channels/([0-9]{1,20})'
+            r'(?:/([0-9]{1,20})(?:/[0-9]{1,20})?)?/?', value, re.I,
+        )
+        if match and (kind in ('guild', 'either') or match[2]):
+            identifier = match[1] if kind == 'guild' else match[2] or match[1]
+            return ClonePanel.address(identifier, kind)
+        raise ValueError('Use a Discord ID or a Discord channel link.')
+
+    @classmethod
+    def clean_inputs(cls, action, values):
+        cleaned = {}
+        for (key, label, kind), value in zip(cls.FIELDS[action], values):
+            value = value.strip()
+            try:
+                if kind == 'naming':
+                    settings = value.split()
                     if len(settings) > 5:
-                        return await i.response.send_message('Use prefix mode padding start extension.', ephemeral=True)
-                    options = (settings + ['liability', 'prefix', '2', '1', 'keep'][len(settings):])
-                    try:
-                        options[2], options[3] = int(options[2]), int(options[3])
-                    except ValueError:
-                        return await i.response.send_message('Padding and start must be whole numbers.', ephemeral=True)
-                    return await self.run(i, callback, *ids, *options)
-                await self.run(i, callback, *ids)
-            await interaction.response.send_modal(TextModal('Clone Setup', fields, submit))
+                        raise ValueError('Use prefix, mode, padding, start and extension.')
+                    args = settings + ['liability', 'prefix', '2', '1', 'keep'][len(settings):]
+                    value = ' '.join(map(str, media_naming(args[0], args[1], int(args[2]), int(args[3]), args[4])))
+                elif kind == 'count':
+                    value = value or '20'
+                    if not value.isdigit() or not 1 <= int(value) <= 200:
+                        raise ValueError('Use a number from 1 to 200.')
+                    value = str(int(value))
+                elif value or kind != 'optional_channel':
+                    value = cls.address(value, kind)
+            except ValueError as exc:
+                raise ValueError(f'{label}: {exc}') from None
+            cleaned[key] = value
+        return cleaned
+
+    @classmethod
+    def endpoint(cls, action, settings):
+        required = {'guild', 'channel', 'either'}
+        return all(settings.get(k) for k, _, kind in cls.FIELDS[action] if kind in required)
+
+    async def run(self, interaction, callback, *args, **kwargs):
+        if not await self.allowed(interaction):
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        await callback(_PanelContext(self.ctx, interaction), *args, **kwargs)
+
+    async def view(self):
+        action = self.action
+        label, description, method = self.ACTIONS[action]
+        settings = await self.settings(action)
+        select = ui.Select(placeholder='Choose an operation', options=[
+            discord.SelectOption(label=name, description=hint, value=key, default=key == action)
+            for key, (name, hint, _) in self.ACTIONS.items()
+        ])
+
+        async def choose(i):
+            if await self.allowed(i):
+                chosen = select.values[0]
+                await self.cog.save_clone_settings(self.author_id, 'workspace', {'action': chosen})
+                workspace = ClonePanel(self.ctx, self.cog, action=chosen)
+                await i.response.edit_message(view=await workspace.view())
 
         select.callback = choose
-        toggles = [ui.ActionRow(), ui.ActionRow()]
-        for index, (label, option, default) in enumerate(CLONE_TOGGLES):
-            enabled = default != (option in self.options)
-            control = ui.Button(label=label, style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary)
-            async def toggle(interaction, key=option):
-                if await self.allowed(interaction):
-                    self.options.symmetric_difference_update({key})
-                    await interaction.response.edit_message(view=await self.view())
-            control.callback = toggle
-            toggles[index // 5].add_item(control)
-        return panel(banner('liability'), header(self.ctx.guild, '> Configure a copy.'), sep(),
-                     ui.TextDisplay('### Clone\nChoose an action. Existing destination content is kept. '
-                                    'Use the buttons to choose what Full Server Clone copies. '
-                                    'Copying or changing visibility requires confirmation.'), sep(), row(select), *toggles)
 
+        async def edit(i):
+            if not await self.allowed(i):
+                return
+            current = await self.settings(action)
+            fields = [(field, current.get(key, ''), False, kind in ('guild', 'channel', 'either'),
+                       'Discord ID or channel link' if kind in ('guild', 'channel', 'either', 'optional_channel') else
+                       'prefix mode padding start extension' if kind == 'naming' else '20')
+                      for key, field, kind in self.FIELDS[action]]
+
+            async def saved(submission, values):
+                if not await self.allowed(submission):
+                    return
+                try:
+                    updated = self.clean_inputs(action, values)
+                except ValueError as exc:
+                    return await submission.response.send_message(str(exc), ephemeral=True)
+                current_settings = await self.settings(action)
+                current_settings.update(updated)
+                await self.cog.save_clone_settings(self.author_id, action, current_settings)
+                await submission.response.edit_message(view=await self.view())
+
+            await i.response.send_modal(TextModal(f'Edit {label}', fields, saved))
+
+        async def review(i):
+            if not await self.allowed(i):
+                return
+            current = await self.settings(action)
+            if not self.endpoint(action, current):
+                return await i.response.send_message('Set the source and destination first.', ephemeral=True)
+            args = [int(current[k]) for k, _, kind in self.FIELDS[action] if kind in ('guild', 'channel', 'either')]
+            opts = {}
+            if action in ('server', 'category', 'webhooks'):
+                opts['options'] = current.get('options', '')
+            if action == 'category':
+                args.append(int(current['destination']) if current.get('destination') else None)
+            if action == 'hide':
+                args.append(int(current.get('count') or '20'))
+            if action in ('media', 'paid') and current.get('naming'):
+                prefix, mode, padding, start, ext = current['naming'].split()
+                args.extend((prefix, mode, int(padding), int(start), ext))
+            callback = getattr(self.cog, method).callback.__get__(self.cog)
+            await self.run(i, callback, *args, **opts)
+
+        details = []
+        for key, field, kind in self.FIELDS[action]:
+            value = settings.get(key)
+            if value and kind in ('guild', 'channel', 'optional_channel'):
+                getter = getattr(self.cog.bot, 'get_guild' if kind == 'guild' else 'get_channel', None)
+                obj = getter(int(value)) if getter else None
+                name = discord.utils.escape_markdown(discord.utils.escape_mentions(obj.name)) if obj else ''
+                value = f'{name} · `{value}`' if name else f'`{value}`'
+            elif value:
+                value = f'`{value}`'
+            else:
+                value = {'destination': 'Create or reuse a matching category',
+                         'naming': 'Default naming', 'count': '20'}.get(key, 'Not set')
+            details.append(f'**{field}:** {value}')
+
+        extra = []
+        if action in ('server', 'category', 'webhooks'):
+            choices = (self.SERVER_OPTIONS if action == 'server' else
+                       (('Copy webhooks and messages', 'webhooks', False),) if action == 'category' else
+                       (('Replay webhook messages', 'profiles-only', True),))
+            current_opts = set(settings.get('options', '').split())
+            options = ui.Select(placeholder='Choose what to include', min_values=0, max_values=len(choices),
+                                options=[discord.SelectOption(label=name, value=key, default=default != (key in current_opts))
+                                         for name, key, default in choices])
+
+            async def configure(i):
+                if not await self.allowed(i):
+                    return
+                current = await self.settings(action)
+                selected = set(options.values)
+                current['options'] = ' '.join(key for _, key, default in choices if (key in selected) != default)
+                await self.cog.save_clone_settings(self.author_id, action, current)
+                await i.response.edit_message(view=await self.view())
+
+            options.callback = configure
+            extra.append(row(options))
+            details.append('**Include:** ' + (', '.join(name for name, key, default in choices
+                                                        if default != (key in current_opts)) or 'None'))
+
+        edit_button = ui.Button(label='Edit settings', style=discord.ButtonStyle.secondary)
+        edit_button.callback = edit
+        run_button = ui.Button(label='Review and run', style=discord.ButtonStyle.primary,
+                               disabled=not self.endpoint(action, settings))
+        run_button.callback = review
+        note = (' Review opens a confirmation.' if action not in ('stop',) else '')
+        return panel(ui.TextDisplay(f'### Clone · {label}\n{description}'), row(select), sep(),
+                     ui.TextDisplay('\n'.join(details)), *extra,
+                     ui.TextDisplay(f'-# Settings are saved for this operation.{note}'),
+                     row(edit_button, run_button), timeout=600)
 
 @dataclass
 class WebhookCopy:
@@ -226,8 +353,22 @@ class Clone(commands.Cog):
                 source_message INTEGER NOT NULL, target_channel INTEGER NOT NULL, target_message INTEGER,
                 PRIMARY KEY (source_message, target_channel)
             );
+            CREATE TABLE IF NOT EXISTS clone_panel_settings (
+                owner_id INTEGER NOT NULL, action TEXT NOT NULL, settings TEXT NOT NULL,
+                PRIMARY KEY (owner_id, action)
+            );
         """)
         await db.conn.commit()
+
+    async def load_clone_settings(self, owner_id, action):
+        record = await db.fetchone('SELECT settings FROM clone_panel_settings WHERE owner_id=? AND action=?',
+                                   owner_id, action)
+        return json.loads(record[0]) if record else {}
+
+    async def save_clone_settings(self, owner_id, action, settings):
+        await db.execute('INSERT INTO clone_panel_settings VALUES (?,?,?) '
+                         'ON CONFLICT (owner_id,action) DO UPDATE SET settings=excluded.settings',
+                         owner_id, action, json.dumps(settings))
 
     def lock_for(self, guild_id):
         return self.locks.setdefault(guild_id, asyncio.Lock())
@@ -237,7 +378,7 @@ class Clone(commands.Cog):
     async def clone(self, ctx):
         """Copy server structures without deleting the destination's existing objects."""
         if ctx.guild:
-            return await ctx.send(view=await ClonePanel(ctx, self).view())
+            return await ctx.send(view=await ClonePanel(ctx, self).entry())
         await ctx.send(view=box(ui.TextDisplay('### Clone\n`clone server <source server ID> <target server ID> [options]`\n'
                                               '`clone category <source server ID> <target server ID> <category ID> [target category ID] [webhooks]`\n'
                                               '`clone webhooks <source channel ID> <target channel ID> [profiles-only]`\n'
@@ -733,7 +874,7 @@ class Clone(commands.Cog):
         async def confirm(interaction):
             nonlocal started
             actor_now = await self.hide_actor(guild, interaction.user.id)
-            if started or not await self.bot.is_owner(interaction.user) or not actor_now:
+            if not actor_now or not await self.bot.is_owner(interaction.user) or started:
                 return await interaction.response.send_message('This action is unavailable.', ephemeral=True)
             started = True
             await interaction.response.defer()
@@ -764,7 +905,7 @@ class Clone(commands.Cog):
                         changed += 1
                     except (discord.HTTPException, asyncio.TimeoutError):
                         failed += 1
-            await interaction.message.edit(embed=None, view=box(ui.TextDisplay(f'Hidden **{changed}** channels · **{failed}** skipped or uncertain. Use `clone unhide {guild.id}` to restore their previous visibility.')))
+            await interaction.edit_original_response(content=None, embed=None, view=box(ui.TextDisplay(f'Hidden **{changed}** channels · **{failed}** skipped or uncertain. Use `clone unhide {guild.id}` to restore their previous visibility.')))
         await send_confirm(ctx, f'Hide **{len(selected)}** selected channels from @everyone? {names}' + (f' and {len(selected)-10} more.' if len(selected) > 10 else '.'), 'Hide Channels', confirm, 'Channel hiding cancelled.')
 
     @clone.command(name='unhide')
@@ -782,7 +923,7 @@ class Clone(commands.Cog):
         async def confirm(interaction):
             nonlocal started
             actor_now = await self.hide_actor(guild, interaction.user.id)
-            if started or not await self.bot.is_owner(interaction.user) or not actor_now:
+            if not actor_now or not await self.bot.is_owner(interaction.user) or started:
                 return await interaction.response.send_message('This action is unavailable.', ephemeral=True)
             started = True
             await interaction.response.defer()
@@ -823,7 +964,7 @@ class Clone(commands.Cog):
                         changed += 1
                     except (discord.HTTPException, asyncio.TimeoutError):
                         failed += 1
-            await interaction.message.edit(embed=None, view=box(ui.TextDisplay(f'Restored **{changed}** channels · **{failed}** skipped.')))
+            await interaction.edit_original_response(content=None, embed=None, view=box(ui.TextDisplay(f'Restored **{changed}** channels · **{failed}** skipped.')))
         await send_confirm(ctx, f'Restore the previous @everyone visibility of up to **{len(rows)}** channels?', 'Restore Visibility', confirm, 'Visibility restore cancelled.')
 
     @staticmethod
