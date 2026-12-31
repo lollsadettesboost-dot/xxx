@@ -43,7 +43,7 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
         scenarios = {
             'server': ['1', '2', 'noroles'], 'category': ['1', '2', '3'],
             'media': ['1', '2', 'name prefix 2 1 keep'], 'paid': ['1', '2', '3', '4', ''],
-            'stop': ['1'], 'hide': ['1', '20'], 'unhide': ['1'],
+            'stop': ['1'], 'hide': ['1', '20'], 'unhide': ['1'], 'webhooks': ['1', '2'],
         }
         for action, values in scenarios.items():
             with self.subTest(action=action):
@@ -56,6 +56,33 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
                 modal = response.send_modal.await_args.args[0]
                 await modal._cb(interaction, values)
         self.assertEqual(session.run.await_count, len(scenarios))
+
+    async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
+        def hook(name, kind=1, avatar=None):
+            return discord.Webhook.from_state({'id': '100', 'type': kind, 'name': name, 'avatar': avatar,
+                                               'token': 'private-source-token'}, SimpleNamespace(http=SimpleNamespace(
+                token=None, _HTTPClient__session=None, proxy_auth=None, proxy=None)))
+
+        source = SimpleNamespace(webhooks=AsyncMock(return_value=[
+            hook('Journal', avatar='abc'), hook('Existing'), hook('Follower', 2), hook('Application', 3), hook('Journal'),
+        ]))
+        target = SimpleNamespace(webhooks=AsyncMock(return_value=[hook('Existing')]), create_webhook=AsyncMock())
+        with patch.object(discord.Asset, 'read', AsyncMock(return_value=b'avatar')):
+            result = await Clone(None).copy_webhooks(source, target)
+        self.assertEqual(result, (1, 4, 0))
+        target.create_webhook.assert_awaited_once_with(name='Journal', avatar=b'avatar', reason='Webhook configuration clone')
+
+    async def test_copies_category_into_existing_target_category(self):
+        source_category = Channel(30, 'Source', discord.ChannelType.category)
+        source_text = Channel(31, 'help', discord.ChannelType.text, 30)
+        target_category = Channel(40, 'Destination', discord.ChannelType.category)
+        source = guild(1, [Role(1, '@everyone')], [source_category, source_text])
+        target = guild(10, [Role(10, '@everyone')], [target_category])
+        target.create_text_channel.return_value = Channel(41, 'help', discord.ChannelType.text, 40)
+        counts, problems, _ = await Clone(None).copy_structure(source, target, 30, target_category_id=40)
+        self.assertEqual((counts, problems), ([0, 0, 1], []))
+        target.create_category.assert_not_awaited()
+        self.assertIs(target.create_text_channel.await_args.kwargs['category'], target_category)
 
     def test_media_rename_modes_and_extension(self):
         self.assertEqual(media_filename(media_naming('name', 'suffix', 3, 7, 'keep'), 1, '.mov'), '008_name.mov')

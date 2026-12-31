@@ -457,10 +457,13 @@ class TicketPanels(commands.Cog):
             await db.conn.execute('ALTER TABLE ticket_pending_deletions ADD COLUMN last_error TEXT')
         await db.conn.commit()
         self.conn = await db.open_connection()
+        await self.refresh_ticket_cache()
+        self.timeout_loop.start()
+
+    async def refresh_ticket_cache(self):
         rows = await db.fetchall('SELECT channel_id,closed FROM ticket_panel_tickets')
         self.known_channels = {channel_id for channel_id, _ in rows}
         self.active_channels = {channel_id for channel_id, closed in rows if not closed}
-        self.timeout_loop.start()
 
     async def cog_unload(self):
         task = self.timeout_loop.get_task()
@@ -509,6 +512,11 @@ class TicketPanels(commands.Cog):
             data = await self.panel(guild_id, -panel_id)
             if data is not None and type(data.get('legacy_index')) is int:
                 return -panel_id, data
+            if panel_id <= 10000:
+                stored_id = legacy_panel_id(guild_id, panel_id - 1)
+                data = await self.panel(guild_id, stored_id)
+                if data is not None and data.get('legacy_index') == panel_id - 1:
+                    return stored_id, data
         return None
 
     async def display_panel_id(self, guild_id, panel_id, data):
@@ -1028,7 +1036,15 @@ class TicketPanels(commands.Cog):
             except (ValueError, TypeError, OverflowError):
                 return await interaction.response.send_message('This panel is unavailable.', ephemeral=True)
             if data.get('categories'):
-                return await interaction.response.send_message('This older panel must be sent again before opening a category.', ephemeral=True)
+                # The old source encoded only an index. Verify the actual button
+                # label before trusting that index after a panel has been edited.
+                message = getattr(interaction, 'message', None)
+                items = [item for row in getattr(message, 'components', ()) for item in getattr(row, 'children', ())]
+                labels = [item['name'] for item in data['categories']]
+                label = next((item.label for item in items if getattr(item, 'custom_id', None) == custom_id), None)
+                if (parts[3] == 'default' or index >= len(labels) or not label or
+                        labels[index] != label or labels.count(label) != 1):
+                    return await interaction.response.send_message('This older panel must be sent again before opening a category.', ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
                 await self.open_ticket(interaction, panel_id, index, expected_version=category_version(data))
@@ -1037,7 +1053,15 @@ class TicketPanels(commands.Cog):
                 await interaction.followup.send('Could not open the ticket.', ephemeral=True)
             return
         if not custom_id.startswith('tp:'):
-            return
+            legacy = re.fullmatch(r'ticket_(close|confirm_close|reopen|delete|transcript):([0-9]{1,20})(?::([0-9]{1,20})(?::[0-9]{1,20})?)?', custom_id)
+            if not legacy:
+                return
+            action, channel_id, _ = legacy.groups()
+            if int(channel_id) != interaction.channel_id:
+                return await interaction.response.send_message('This control belongs to another ticket.', ephemeral=True)
+            custom_id = f'tp:{action}'
+        else:
+            legacy = None
         parts = custom_id.split(':')
         if len(parts) == 3 and parts[1] == 'history':
             try:
@@ -1094,9 +1118,33 @@ class TicketPanels(commands.Cog):
                 text = 'Could not post the transcript. Check the transcript channel and bot permissions.'
             await interaction.followup.send(text, ephemeral=True)
             return
-        if parts[1] == 'close':
+        if parts[1] in ('close', 'confirm_close'):
             if interaction.user.id != row[1] and not staff:
                 return await interaction.response.send_message('You cannot do that in this ticket.', ephemeral=True)
+            if row[10]:
+                return await interaction.response.send_message('This ticket is already closed.', ephemeral=True)
+            if legacy and parts[1] == 'close':
+                view = ui.View(timeout=60)
+                confirm = ui.Button(label='Close', style=discord.ButtonStyle.danger)
+                cancel = ui.Button(label='Cancel', style=discord.ButtonStyle.secondary)
+                async def finish(i, *, closing):
+                    if i.user.id != interaction.user.id or i.channel_id != interaction.channel_id or i.guild_id != interaction.guild_id:
+                        return await i.response.send_message('This confirmation is unavailable.', ephemeral=True)
+                    await i.response.edit_message(content='Closing this ticket...' if closing else 'Close cancelled.', view=None)
+                    view.stop()
+                    if closing:
+                        fresh = await self.ticket(i.channel_id)
+                        if not fresh or fresh[0] != i.guild_id or (i.user.id != fresh[1] and not await is_support(i.user, i.channel_id)):
+                            return await i.followup.send('You cannot close this ticket.', ephemeral=True)
+                        ok, outcome = await close_or_report(self.close, i.channel, i.user)
+                        await i.edit_original_response(content=None, view=close_result_view(ok, outcome))
+                async def yes(i):
+                    await finish(i, closing=True)
+                async def no(i):
+                    await finish(i, closing=False)
+                confirm.callback, cancel.callback = yes, no
+                view.add_item(confirm).add_item(cancel)
+                return await interaction.response.send_message('Close this ticket?', view=view, ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
             ok, outcome = await close_or_report(self.close, interaction.channel, interaction.user)
             await interaction.followup.send(view=close_result_view(ok, outcome), ephemeral=True)
@@ -1193,7 +1241,8 @@ class TicketPanels(commands.Cog):
     async def recover_activity(self):
         await db.execute('UPDATE ticket_panel_tickets SET activity_known=0 WHERE closed=0')
         self.recovery_ready = True
-        rows = await db.fetchall('SELECT channel_id,guild_id,owner_id,opened FROM ticket_panel_tickets WHERE closed=0')
+        rows = await db.fetchall('SELECT channel_id,guild_id,owner_id,opened FROM ticket_panel_tickets WHERE closed=0 AND retry_after<=?',
+                                 int(time.time()))
         for channel_id, guild_id, owner_id, opened in rows:
             await self.recover_one(channel_id, guild_id, owner_id, opened)
 

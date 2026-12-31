@@ -296,6 +296,38 @@ def build_plan(data, *, overwrite=False):
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             reject('guild_configs._generalCfg.ticketPanels.invalid')
 
+    for channel, record in mapping(data.get('ticket_state', {}), 'ticket_state.invalid').items():
+        try:
+            from utils.legacy_ticket import legacy_panel_id
+            channel, guild, owner = number(channel), number(record['guildId']), number(record['creatorId'])
+            ticket_number = number(record['ticketNum'])
+            opened = number(record['openedAt']) // 1000
+            activity = number(record.get('lastActivity', record['openedAt'])) // 1000
+            closed, sent = record.get('closed', False), record.get('creatorMsgSent', False)
+            index, roles = record.get('panelIdx'), record.get('supportRoles', [])
+            if (type(closed) is not bool or type(sent) is not bool or
+                    (index is not None and (type(index) is not int or not 0 <= index < 10000)) or
+                    not isinstance(roles, list) or len(roles) > 25 or not 0 < opened <= activity):
+                raise ValueError('Invalid legacy ticket record.')
+            panel = legacy_panel_id(guild, index) if index is not None else 0
+            transcript = number(record['transcriptChannelId']) if record.get('transcriptChannelId') else None
+            role_ids = json.dumps([role for role in dict.fromkeys(map(number, roles)) if role != guild])
+            retry_after = int(time.time()) + 900
+            # Keep local state and claims. Do not classify an existing basic ticket as advanced.
+            add('ticket_state.record', 'INSERT OR IGNORE INTO ticket_panel_tickets '
+                '(channel_id,guild_id,owner_id,panel_id,number,category_name,support_roles,transcript_id,opened,last_activity,creator_sent,closed,activity_known,retry_after) '
+                'SELECT ?,?,?,?,?,?,?,?,?,?,?,?,0,? WHERE NOT EXISTS (SELECT 1 FROM tickets WHERE channel_id=?)',
+                (channel, guild, owner, panel, ticket_number, 'Support', role_ids, transcript, opened, activity,
+                 int(sent), int(closed), retry_after, channel))
+            add('ticket_state.index', 'INSERT OR IGNORE INTO tickets (channel_id,guild_id,owner_id,number,open) '
+                'SELECT channel_id,guild_id,owner_id,number,1-closed FROM ticket_panel_tickets WHERE channel_id=? AND guild_id=?',
+                (channel, guild))
+            add('ticket_state.counter', 'INSERT INTO ticket_panel_settings (guild_id,counter) VALUES (?,?) '
+                'ON CONFLICT(guild_id) DO UPDATE SET counter=MAX(ticket_panel_settings.counter,excluded.counter)',
+                (guild, ticket_number))
+        except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+            reject('ticket_state.invalid')
+
     for guild, config in mapping(data.get('scraper_cfg', {}), 'scraper_cfg.invalid').items():
         try:
             guild = number(guild)
@@ -901,7 +933,7 @@ def build_plan(data, *, overwrite=False):
     for key, value in data.items():
         if key not in ('economy', 'xp', 'birthdays', 'afk', 'highlights', 'guild_configs', 'music_247', 'bot_vc_last',
                        'cases', 'warns', 'invite_tracker', 'notify_jobs', 'scraper_cfg', 'scraper_cursor',
-                       'legacy_ticket_panels', 'legacy_security', 'legacy_custom_messages') and value:
+                       'legacy_ticket_panels', 'ticket_state', 'legacy_security', 'legacy_custom_messages') and value:
             reject(key)
     return plan, unsupported
 
