@@ -43,8 +43,27 @@ def public_url(value):
     return value
 
 
-def attachment_url(url):
-    return public_url(url) and urlsplit(url).hostname in CDN_HOSTS and urlsplit(url).path.startswith('/attachments/')
+def attachment_path(url):
+    if public_url(url):
+        parsed = urlsplit(url)
+        if parsed.hostname in CDN_HOSTS and parsed.path.startswith('/attachments/'):
+            return parsed.path
+    return None
+
+
+def component_media(components):
+    for component in components:
+        kind = component.get('type')
+        if kind == 11:
+            yield component['media']
+        elif kind == 12:
+            yield from (item['media'] for item in component.get('items', []))
+        elif kind == 13:
+            yield component['file']
+        elif kind in (9, 17):
+            yield from component_media(component.get('components', []))
+            if kind == 9 and (accessory := component.get('accessory')):
+                yield from component_media([accessory])
 
 
 class StaticWebhookLayout(discord.ui.LayoutView):
@@ -91,13 +110,13 @@ class WebhookSnapshot:
         if not isinstance(value, str):
             self.adjusted = True
             return None
-        path = urlsplit(value).path
-        if path in self.uploads and attachment_url(value):
+        path = attachment_path(value)
+        if path in self.uploads:
             return 'attachment://' + self.uploads[path]
         if value.startswith('attachment://'):
             if value[13:] in self.attachment_names:
                 return value
-        elif not attachment_required and not attachment_url(value):
+        elif not attachment_required and path is None:
             if safe := self.link_url(value):
                 return safe
         self.adjusted = True
@@ -179,8 +198,7 @@ class WebhookSnapshot:
         self.adjusted = True
         return []
 
-    def embed(self, value):
-        original = value.to_dict()
+    def embed(self, original):
         result = {k: original[k] for k in ('color', 'timestamp') if k in original}
         for field in ('title', 'description'):
             if value := original.get(field):
@@ -223,7 +241,8 @@ class WebhookSnapshot:
     async def populate(self, message, *, limit, timeout, download):
         remaining = limit
         for attachment in message.attachments:
-            if len(self.files) >= 10 or not attachment_url(attachment.url) or not 0 <= attachment.size <= remaining or remaining == 0:
+            path = attachment_path(attachment.url)
+            if len(self.files) >= 10 or path is None or not 0 <= attachment.size <= remaining or remaining == 0:
                 self.adjusted = True
                 continue
             try:
@@ -237,12 +256,17 @@ class WebhookSnapshot:
             file = discord.File(io.BytesIO(data), filename=filename,
                                 description=self.text(attachment.description) if attachment.description else None)
             self.attachment_names.add(file.filename)
-            self.uploads[urlsplit(attachment.url).path] = file.filename
+            self.uploads[path] = file.filename
             self.files.append(file)
             remaining -= len(data)
 
         v2 = message.flags.components_v2
-        components = [item for comp in message.components for item in self.component(comp.to_dict())]
+        raw_components = [comp.to_dict() for comp in message.components]
+        raw_embeds = [] if v2 else [embed.to_dict() for embed in message.embeds]
+        media = [embed[field] for embed in raw_embeds for field in ('image', 'thumbnail') if field in embed]
+        media.extend(component_media(raw_components))
+        await self.upload_referenced_media(media, remaining=remaining, timeout=timeout, download=download)
+        components = [item for comp in raw_components for item in self.component(comp)]
         if components:
             self.options['view'] = StaticWebhookLayout(components, v2=v2)
         elif v2 and self.files:
@@ -251,7 +275,7 @@ class WebhookSnapshot:
         if not v2:
             if message.content:
                 self.options['content'] = self.text(message.content)
-            embeds = [embed for value in message.embeds if (embed := self.embed(value)) is not None]
+            embeds = [embed for value in raw_embeds if (embed := self.embed(value)) is not None]
             if embeds:
                 self.options['embeds'] = embeds
             if message.flags.suppress_embeds:
@@ -267,6 +291,41 @@ class WebhookSnapshot:
                 self.options['username'] = self.text(name)[:80]
             if avatar := public_url(getattr(getattr(author, 'display_avatar', None), 'url', None)):
                 self.options['avatar_url'] = avatar
+
+    async def upload_referenced_media(self, media, *, remaining, timeout, download):
+        attempted = set()
+        for item in media:
+            if len(self.files) >= 10 or remaining <= 0:
+                break
+            url = item.get('url')
+            path = attachment_path(url)
+            if path is None or path in self.uploads:
+                continue
+            # Embeds can reference CDN files attached to a different message.
+            for candidate in (url, item.get('proxy_url')):
+                if len(attempted) >= 20:
+                    return
+                if candidate in attempted or attachment_path(candidate) != path:
+                    continue
+                attempted.add(candidate)
+                try:
+                    data = await download(candidate, limit=remaining, timeout_seconds=timeout)
+                except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
+                    continue
+                filename = re.sub(r'[^a-zA-Z0-9_.-]', '_', unquote(PurePosixPath(path).name))
+                filename = re.sub(r'^(?:SPOILER_)+', 'SPOILER_', filename)
+                stem = PurePosixPath(filename).stem[:80].strip('.') or 'media'
+                suffix = PurePosixPath(filename).suffix[:12]
+                filename = stem + suffix
+                while filename in self.attachment_names:
+                    stem += '_'
+                    filename = stem + suffix
+                file = discord.File(io.BytesIO(data), filename=filename)
+                self.files.append(file)
+                self.attachment_names.add(file.filename)
+                self.uploads[path] = file.filename
+                remaining -= len(data)
+                break
 
     def close(self):
         for upload in self.files:
