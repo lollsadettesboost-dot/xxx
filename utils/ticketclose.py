@@ -59,3 +59,33 @@ async def set_owner_overwrite(channel, owner_id, member, overwrite, *, reason):
         raise TicketCloseError('Could not update ticket access. Ask staff to check my Manage Roles permission in this channel.') from exc
     except discord.NotFound as exc:
         raise TicketCloseError('Could not update ticket access: Discord could not find the channel or its owner.') from exc
+
+async def close_owner_access(channel, owner_id):
+    """Remove direct access without requiring a new overwrite for an absent member.
+
+    Return the member, its prior overwrite, and whether rollback should restore a
+    live member's permissions. Discord can refuse to create a member overwrite
+    after the creator leaves, even though the channel itself is still present.
+    """
+    owner, previous = owner_overwrite(channel, owner_id)
+    overwrite = discord.PermissionOverwrite.from_pair(*previous.pair())
+    overwrite.view_channel = overwrite.send_messages = False
+    try:
+        await set_owner_overwrite(channel, owner_id, owner, overwrite, reason='Ticket closed')
+    except TicketCloseError as exc:
+        failure = exc.__cause__
+        # An unknown channel, a transient failure, or missing permissions
+        # cannot establish that the owner is gone.
+        if not isinstance(failure, discord.NotFound) or failure.code not in (10007, 10013):
+            raise
+        if previous.view_channel is True or previous.send_messages is True:
+            # If the departed user still has an explicit grant, clear that
+            # single overwrite so a later rejoin does not retain the grant.
+            try:
+                await set_owner_overwrite(channel, owner_id, None, None, reason='Remove departed ticket owner access')
+            except TicketCloseError as cleanup:
+                missing = cleanup.__cause__
+                if not isinstance(missing, discord.NotFound) or missing.code != 10009:
+                    raise
+        return owner, previous, False
+    return owner, previous, True

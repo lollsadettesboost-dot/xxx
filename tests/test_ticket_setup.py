@@ -125,9 +125,9 @@ class TicketSetupTests(unittest.IsolatedAsyncioTestCase):
         modal = start.response.send_modal.await_args.args[0]
         modal.delay._value, modal.maximum._value = '5m', '3'
         if isinstance(modal.pin, discord.ui.Select):
-            modal.pin._values, modal.claims._values = ['1'], ['0']
+            modal.pin._values = ['1']
         else:
-            modal.pin._value, modal.claims._value = True, False
+            modal.pin._value = True
         await modal.on_submit(interaction(self.author, self.guild))
         start = interaction(self.author, self.guild)
         await wizard.display(start)
@@ -157,7 +157,8 @@ class TicketSetupTests(unittest.IsolatedAsyncioTestCase):
         await modal.on_submit(interaction(self.author, self.guild))
         await wizard.save(interaction(self.author, self.guild))
         saved = await self.panels.panel(1, wizard.panel_id)
-        self.assertEqual((saved['delete_delay'], saved['max_open'], saved['auto_pin'], saved['claims']), (300, 3, True, False))
+        self.assertEqual((saved['delete_delay'], saved['max_open'], saved['auto_pin']), (300, 3, True))
+        self.assertNotIn('claims', saved)
         self.assertEqual((saved['name_format'], saved['padding'], saved['placeholder'], saved['mode']), ('username', 2, 'Choose help', 'dropdown'))
         self.assertEqual((saved['panel_channel'], saved['transcript'], saved['parent'], saved['closed_parent']), (111, 111, 222, 222))
         self.assertEqual(saved['welcome_message'], 'Welcome {user} to {category}')

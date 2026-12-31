@@ -17,7 +17,7 @@ from discord.ext import commands, tasks
 from cogs.tickets import is_support
 from utils import db, transcript
 from utils.components import TextModal, send_confirm
-from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, close_result_view, owner_overwrite, set_owner_overwrite
+from utils.ticketclose import ClosedTicket, TicketCloseError, close_or_report, close_owner_access, close_result_view, owner_overwrite, set_owner_overwrite
 from utils.ticketlocks import next_ticket_number, open_ticket_channels, ticket_open_lock
 from utils.legacy_ticket import closed_ticket_topic, legacy_panel_id
 from utils.ui import ACCENT, box, error, neutral_box, success
@@ -32,7 +32,7 @@ def initial_panel():
     return {'name': 'Support', 'description': 'Click below to open a ticket.', 'label': 'Open a Ticket',
             'emoji': '', 'style': 'success', 'parent': None, 'transcript': None, 'panel_channel': None,
             'categories': [], 'roles': [], 'closed_parent': None, 'max_open': 1,
-            'auto_pin': False, 'claims': True, 'delete_delay': 0,
+            'auto_pin': False, 'delete_delay': 0,
             'name_format': 'number', 'padding': 4, 'placeholder': 'Choose a ticket category', 'mode': 'auto',
             'welcome_message': 'Hello {user}, support will be with you shortly.'}
 
@@ -272,11 +272,9 @@ class PanelWizard(ui.LayoutView):
                         discord.SelectOption(label='Disabled', value='0', default=not value),
                     ])
                 self.pin = toggle(wizard.data['auto_pin'])
-                self.claims = toggle(wizard.data['claims'])
                 self.add_item(ui.Label(text='Delete Delay', component=self.delay, description='Time before a deleted ticket is removed'))
                 self.add_item(ui.Label(text='Maximum Open Tickets', component=self.maximum, description='Concurrent tickets per member'))
                 self.add_item(ui.Label(text='Auto-Pin Controls', component=self.pin))
-                self.add_item(ui.Label(text='Claims Enabled', component=self.claims))
 
             async def on_submit(self, i):
                 if not await wizard.guard(i):
@@ -291,10 +289,10 @@ class PanelWizard(ui.LayoutView):
                     delay, maximum = parse_delay(self.delay.value), int(self.maximum.value)
                     if not 1 <= maximum <= 25:
                         raise ValueError('The limit must be between 1 and 25.')
-                    auto_pin, claims = selected(self.pin), selected(self.claims)
+                    auto_pin = selected(self.pin)
                 except ValueError as exc:
                     return await i.response.send_message(str(exc), ephemeral=True)
-                wizard.data.update(delete_delay=delay, max_open=maximum, auto_pin=auto_pin, claims=claims)
+                wizard.data.update(delete_delay=delay, max_open=maximum, auto_pin=auto_pin)
                 wizard.render()
                 await wizard.update_modal(i)
         await interaction.response.send_modal(BehaviourModal())
@@ -587,28 +585,19 @@ class TicketPanels(commands.Cog):
         view.add_item(action)
         return view
 
-    def control_row(self, closed=False, claims=True):
+    def control_row(self, closed=False):
         row = ui.ActionRow()
         if closed:
             row.add_item(ui.Button(label='Reopen', style=discord.ButtonStyle.success, custom_id='tp:reopen'))
             row.add_item(ui.Button(label='Delete', style=discord.ButtonStyle.danger, custom_id='tp:delete'))
         else:
             row.add_item(ui.Button(label='Close', style=discord.ButtonStyle.danger, custom_id='tp:close'))
-            if claims:
-                row.add_item(ui.Button(label='Claim', style=discord.ButtonStyle.success, custom_id='tkt:claim'))
         if closed:
             row.add_item(ui.Button(label='Transcript', style=discord.ButtonStyle.secondary, custom_id='tp:transcript'))
         return row
 
-    def controls(self, closed=False, claims=True):
-        return box(ui.TextDisplay('Ticket controls'), self.control_row(closed, claims))
-
-    async def claims_enabled(self, channel_id):
-        row = await self.ticket(channel_id)
-        if not row:
-            return True
-        data = await self.ticket_panel_config(row)
-        return not data or data.get('claims', True)
+    def controls(self, closed=False):
+        return box(ui.TextDisplay('Ticket controls'), self.control_row(closed))
 
     async def open_tickets(self, guild, owner_id, exclude=None):
         return await open_ticket_channels(guild, owner_id, exclude=exclude)
@@ -785,7 +774,7 @@ class TicketPanels(commands.Cog):
                     text = (f'### {discord.utils.escape_markdown(category)}\n{welcome}\n'
                             f'-# Please reply within {no_response} minutes to keep this ticket open.')
                     controls_message = await channel.send(view=box(ui.TextDisplay(text),
-                                                self.control_row(claims=data.get('claims', True))),
+                                                self.control_row()),
                                        allowed_mentions=discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False))
                     if data.get('auto_pin', False):
                         try:
@@ -853,28 +842,26 @@ class TicketPanels(commands.Cog):
             no_response, inactivity = await self.settings(row[0])
             if self.gateway_disconnected or not self.inactivity_reason(row, int(time.time()), no_response, inactivity):
                 return False
-        owner, previous = owner_overwrite(channel, row[1])
-        overwrite = discord.PermissionOverwrite.from_pair(*previous.pair())
-        overwrite.view_channel = False
-        overwrite.send_messages = False
-        await set_owner_overwrite(channel, row[1], owner, overwrite, reason='Ticket closed')
+        owner, previous, restore_access = await close_owner_access(channel, row[1])
         try:
             if automatic:
                 current = await self.ticket(channel.id)
                 if (self.gateway_disconnected or not current or current[8] != row[8] or
                         not self.inactivity_reason(current, int(time.time()), no_response, inactivity)):
-                    await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
-                                              reason='Ticket activity resumed')
+                    if restore_access:
+                        await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
+                                                  reason='Ticket activity resumed')
                     return False
             async with self.transaction():
                 await self.conn.execute('UPDATE ticket_panel_tickets SET closed=1 WHERE channel_id=?', (channel.id,))
                 await self.conn.execute('UPDATE tickets SET open=0 WHERE channel_id=?', (channel.id,))
         except Exception:
-            try:
-                await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
-                                          reason='Ticket close failed')
-            except Exception:
-                logging.exception('Could not restore ticket permissions after close failure')
+            if restore_access:
+                try:
+                    await set_owner_overwrite(channel, row[1], owner, previous if not previous.is_empty() else None,
+                                              reason='Ticket close failed')
+                except Exception:
+                    logging.exception('Could not restore ticket permissions after close failure')
             raise
         self.active_channels.discard(channel.id)
         try:
@@ -943,7 +930,7 @@ class TicketPanels(commands.Cog):
                     parent = await resolve_channel(channel.guild, data.get('parent'))
                     options = {'category': parent, 'sync_permissions': False} if isinstance(parent, discord.CategoryChannel) else {}
                     await channel.edit(name=channel_name(data, row[3], owner), reason='Ticket reopened', **options)
-                    await channel.send(view=self.controls(claims=data.get('claims', True)), allowed_mentions=discord.AllowedMentions.none())
+                    await channel.send(view=self.controls(), allowed_mentions=discord.AllowedMentions.none())
                 except discord.HTTPException:
                     logging.exception('Ticket reopened, but its controls could not be posted')
                 await self.log_event(channel, row, 'Reopened', by or channel.guild.me)

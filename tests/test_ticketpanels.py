@@ -248,14 +248,12 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.open_ticket(interaction, 1, 0)
         self.assertEqual(self.guild.create_text_channel.await_count, 1)
         self.assertIn('limit reached', interaction.followup.send.await_args.args[0])
-        self.assertFalse(await self.cog.claims_enabled(200))
 
     async def test_delayed_delete_is_archived_and_survives_a_retry(self):
         await self.add_open_ticket(transcript_id=201)
         data = initial_panel()
         data.update(delete_delay=300, claims=False)
         await db.execute('UPDATE ticket_panels SET data=?,deleted=1 WHERE id=?', json.dumps(data), 1)
-        self.assertFalse(await self.cog.claims_enabled(200))
         log = SimpleNamespace(id=201, send=AsyncMock())
         self.channels[201] = log
         with patch('cogs.ticketpanels.transcript.build', AsyncMock(return_value=io.BytesIO(b'test'))), patch('cogs.ticketpanels.time.time', return_value=1000):
@@ -333,30 +331,69 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             await button.callback(confirmation)
             delete.assert_awaited_once_with(self.channel, staff)
 
-    async def test_unclaim_requires_support_and_updates_the_ticket(self):
+    async def test_no_claim_commands_or_controls_for_either_ticket_kind(self):
+        names = {command.name for command in Tickets.ticket.commands}
+        self.assertFalse(names & {'claim', 'unclaim', 'transfer'})
+        self.assertNotIn('tkt:claim', str(self.cog.controls().to_components()))
+        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
+        await Tickets.t_controls.callback(self.tickets, ctx)
+        self.assertNotIn('tkt:claim', str(ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_left_owner_does_not_block_staff_closure_in_either_ticket_kind(self):
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        self.guild.get_member = lambda _: None
+        not_found = discord.NotFound(SimpleNamespace(status=404, reason='Not Found'),
+                                     {'code': 10007, 'message': 'Unknown Member'})
+        self.channel._state = SimpleNamespace(http=SimpleNamespace(
+            edit_channel_permissions=AsyncMock(side_effect=not_found), delete_channel_permissions=AsyncMock()))
+        self.channel.overwrites_for = lambda _: discord.PermissionOverwrite()
+        await self.add_open_ticket()
+        advanced = self.close_interaction()
+        advanced.user = staff
+        with patch.object(self.cog, 'transcript', AsyncMock()) as archive:
+            await self.cog.on_interaction(advanced)
+        self.assertTrue((await self.cog.ticket(200))[10])
+        archive.assert_awaited_once_with(self.channel)
+
+        await db.execute('DELETE FROM ticket_panel_tickets WHERE channel_id=200')
+        await db.execute('UPDATE tickets SET open=1 WHERE channel_id=200')
+        basic = self.close_interaction('tkt:close')
+        basic.user = staff
+        with patch.object(self.tickets, 'send_transcript', AsyncMock()) as archive:
+            await self.tickets.on_interaction(basic)
+        self.assertEqual(await db.fetchone('SELECT open FROM tickets WHERE channel_id=200'), (0,))
+        archive.assert_awaited_once_with(self.channel)
+        self.channel.delete.assert_not_awaited()
+
+    async def test_old_claim_button_does_not_change_ticket_or_permissions(self):
         await self.add_open_ticket()
         await db.execute('UPDATE tickets SET claimed_by=? WHERE channel_id=?', 7, 200)
-        self.bot.get_cog = lambda name: self.cog if name == 'TicketPanels' else None
-        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.owner, send=AsyncMock())
-        await Tickets.t_unclaim.callback(self.tickets, ctx)
-        self.assertEqual(await db.fetchone('SELECT claimed_by FROM tickets WHERE channel_id=?', 200), (7,))
-        staff = Member(7, self.guild)
-        staff.guild_permissions.manage_guild = True
-        ctx.author = staff
-        await Tickets.t_unclaim.callback(self.tickets, ctx)
-        self.assertEqual(await db.fetchone('SELECT claimed_by FROM tickets WHERE channel_id=?', 200), (None,))
-
-    async def test_ticket_claim_transfer_requires_target_to_be_support(self):
-        await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,category_id) VALUES (?,?,?,?,NULL)',
-                         200, 1, 2, 6)
-        target = Member(8, self.guild)
-        target.mention = '<@8>'
-        staff = Member(7, self.guild)
-        staff.guild_permissions.manage_guild = True
-        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=staff, send=AsyncMock())
-        await Tickets.t_transfer.callback(self.tickets, ctx, target)
+        interaction = self.close_interaction('tkt:claim')
+        await self.tickets.on_interaction(interaction)
+        interaction.response.send_message.assert_awaited_once_with('Ticket claiming has been removed.', ephemeral=True)
+        self.assertEqual(await db.fetchone('SELECT claimed_by,open FROM tickets WHERE channel_id=200'), (7, 1))
         self.channel.set_permissions.assert_not_awaited()
-        self.assertIn('Choose a support staff member', str(ctx.send.await_args.kwargs['view'].to_components()))
+
+    async def test_old_bot_claim_button_is_removed_without_removing_close(self):
+        self.bot.user = self.guild.me
+        view = discord.ui.LayoutView(timeout=None)
+        row = discord.ui.ActionRow()
+        row.add_item(discord.ui.Button(label='Close', custom_id='tkt:close'))
+        row.add_item(discord.ui.Button(label='Claim', custom_id='tkt:claim'))
+        view.add_item(discord.ui.Container(discord.ui.TextDisplay('Ticket controls'), row))
+        interaction = self.close_interaction('tkt:claim')
+        interaction.message = SimpleNamespace(author=self.bot.user, channel=self.channel, webhook_id=None,
+                                               flags=discord.MessageFlags(components_v2=True))
+        interaction.response.edit_message = AsyncMock()
+        with patch.object(discord.ui.LayoutView, 'from_message', return_value=view):
+            await self.tickets.on_interaction(interaction)
+        payload = str(interaction.response.edit_message.await_args.kwargs['view'].to_components())
+        self.assertNotIn('tkt:claim', payload)
+        self.assertIn('tkt:close', payload)
+        self.assertIn('Ticket controls', payload)
+        interaction.followup.send.assert_awaited_once_with('Ticket claiming has been removed.', ephemeral=True)
 
     async def test_ticket_move_keeps_overwrites_and_stats_use_recorded_rows(self):
         await self.add_open_ticket()
@@ -426,17 +463,6 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.fetchone('SELECT open FROM tickets WHERE channel_id=?', 200))[0], 0)
         self.assertEqual((await db.fetchone('SELECT closed FROM ticket_panel_tickets WHERE channel_id=?', 200))[0], 1)
 
-    async def test_only_one_concurrent_claim_succeeds(self):
-        await self.add_open_ticket()
-        stale = {'owner': 2, 'claimed': None}
-        first, second = Member(7, self.guild), Member(8, self.guild)
-        send_first, send_second = AsyncMock(), AsyncMock()
-        await asyncio.gather(self.tickets.claim(self.channel, first, stale, send_first),
-                             self.tickets.claim(self.channel, second, stale, send_second))
-        self.assertIn((await db.fetchone('SELECT claimed_by FROM tickets WHERE channel_id=?', 200))[0], (7, 8))
-        responses = str(send_first.await_args.kwargs['view'].to_components()) + str(send_second.await_args.kwargs['view'].to_components())
-        self.assertEqual(responses.count('already claimed or closed'), 1)
-
     async def test_basic_owner_cannot_remove_bot(self):
         await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number,category_id) VALUES (?,?,?,?,?)', 200, 1, 2, 6, 1)
         ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
@@ -488,13 +514,6 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             await self.tickets._open_ticket(self.close_interaction(), cat)
         self.channel.delete.assert_awaited_once()
         self.assertIsNone(await db.fetchone('SELECT 1 FROM tickets WHERE channel_id=200'))
-
-    async def test_nonstaff_ticket_owner_gets_claim_and_transfer_errors(self):
-        await self.add_open_ticket()
-        ctx = SimpleNamespace(author=self.owner, guild=self.guild, channel=self.channel, send=AsyncMock())
-        await Tickets.t_claim.callback(self.tickets, ctx)
-        await Tickets.t_transfer.callback(self.tickets, ctx, self.owner)
-        self.assertEqual(ctx.send.await_count, 2)
 
     async def test_ticket_member_http_errors_are_reported(self):
         await db.execute('INSERT INTO tickets (channel_id,guild_id,owner_id,number) VALUES (200,1,2,6)')
@@ -729,6 +748,34 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
             button.label = 'Support'
             await self.cog.on_interaction(old)
             opened.assert_awaited_once_with(old, panel_id, 0, expected_version=category_version(data))
+
+    async def test_closing_removes_a_departed_owners_stale_grant(self):
+        await self.add_open_ticket()
+        staff = Member(7, self.guild)
+        staff.guild_permissions.manage_guild = True
+        self.guild.get_member = lambda _: None
+        not_found = discord.NotFound(SimpleNamespace(status=404, reason='Not Found'),
+                                     {'code': 10007, 'message': 'Unknown Member'})
+        http = SimpleNamespace(edit_channel_permissions=AsyncMock(side_effect=not_found),
+                               delete_channel_permissions=AsyncMock())
+        self.channel._state = SimpleNamespace(http=http)
+        with patch.object(self.cog, 'transcript', AsyncMock()):
+            await self.cog.close(self.channel, staff)
+        http.delete_channel_permissions.assert_awaited_once_with(200, 2, reason='Remove departed ticket owner access')
+        self.assertTrue((await self.cog.ticket(200))[10])
+
+    async def test_missing_channel_does_not_count_as_departed_owner(self):
+        await self.add_open_ticket()
+        self.guild.get_member = lambda _: None
+        not_found = discord.NotFound(SimpleNamespace(status=404, reason='Not Found'),
+                                     {'code': 10003, 'message': 'Unknown Channel'})
+        http = SimpleNamespace(edit_channel_permissions=AsyncMock(side_effect=not_found),
+                               delete_channel_permissions=AsyncMock())
+        self.channel._state = SimpleNamespace(http=http)
+        i = self.close_interaction()
+        await self.cog.on_interaction(i)
+        self.assertFalse((await self.cog.ticket(200))[10])
+        http.delete_channel_permissions.assert_not_awaited()
 
     async def test_old_close_button_closes_uncached_owner_and_uploads_real_transcript(self):
         await self.add_open_ticket(transcript_id=201)
