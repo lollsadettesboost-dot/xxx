@@ -15,6 +15,8 @@ WEBHOOK_URL = re.compile(
     r'https?://(?:[a-z0-9-]+\.)*(?:discord\.com|discordapp\.com)'
     r'(?::\d+)?/api/(?:v\d+/)?webhooks/[^\s<>()\]\[\x27"]+', re.I,
 )
+EMOJI_TAG = re.compile(r'<a?:[A-Za-z0-9_]{2,32}:([0-9]{1,20})>')
+EMOJI_PATH = re.compile(r'^/emojis/([0-9]{1,20})\.(gif|png|webp|jpe?g)$', re.I)
 API_WEBHOOK_PATH = re.compile(r'^/api/(?:v\d+/)?webhooks(?:/|$)', re.I)
 
 
@@ -57,7 +59,8 @@ class StaticWebhookLayout(discord.ui.LayoutView):
 
 
 class WebhookSnapshot:
-    def __init__(self):
+    def __init__(self, emoji_map=None):
+        self.emoji_map = emoji_map or {}
         self.files = []
         self.adjusted = False
         self.uploads = {}
@@ -68,7 +71,11 @@ class WebhookSnapshot:
         if not isinstance(value, str):
             self.adjusted = True
             return None
-        path = urlsplit(value).path
+        parsed = urlsplit(value)
+        path = parsed.path
+        if (parsed.hostname in CDN_HOSTS and (match := EMOJI_PATH.fullmatch(path)) and
+                (emoji := self.emoji_map.get(int(match[1]))) is not None and public_url(value)):
+            return parsed._replace(path=f'/emojis/{emoji.id}.{match[2]}').geturl()
         if path in self.uploads and attachment_url(value):
             return 'attachment://' + self.uploads[path]
         if value.startswith('attachment://'):
@@ -83,7 +90,14 @@ class WebhookSnapshot:
     def text(self, value):
         cleaned = clean_text(value)
         self.adjusted |= cleaned != value
-        return cleaned
+
+        def replace(match):
+            emoji = self.emoji_map.get(int(match[1]))
+            if emoji is None:
+                return match[0]
+            return f'<{"a" if emoji.animated else ""}:{emoji.name}:{emoji.id}>'
+
+        return EMOJI_TAG.sub(replace, cleaned) if self.emoji_map else cleaned
 
     def component(self, original):
         kind = original.get('type')
@@ -113,6 +127,9 @@ class WebhookSnapshot:
                 # A custom emoji from another server may not be usable by this webhook.
                 if not emoji.get('id') and emoji.get('name'):
                     button['emoji'] = {'name': emoji['name']}
+                elif (str(emoji.get('id')).isdigit() and
+                      (mapped := self.emoji_map.get(int(emoji['id']))) is not None):
+                    button['emoji'] = {'id': str(mapped.id), 'name': mapped.name, 'animated': mapped.animated}
                 else:
                     self.adjusted = True
             if not button.get('emoji') and not button.get('label'):
@@ -168,8 +185,8 @@ class WebhookSnapshot:
         return discord.Embed.from_dict({'type': 'rich', **result}) if len(result.keys() - {'color', 'timestamp', 'url'}) else None
 
     @classmethod
-    async def build(cls, message, *, limit, timeout, download=fetch_public):
-        snapshot = cls()
+    async def build(cls, message, *, limit, timeout, download=fetch_public, emoji_map=None):
+        snapshot = cls(emoji_map)
         try:
             await snapshot.populate(message, limit=limit, timeout=timeout, download=download)
             return snapshot

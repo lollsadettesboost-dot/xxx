@@ -20,7 +20,7 @@ from discord import ui
 from discord.ext import commands
 
 from utils.components import AdminPanel, TextModal, _PanelContext, panel, row, send_confirm
-from utils import db
+from utils import clone_emojis, db
 from utils.public_fetch import fetch_public, validate_url
 from utils.ui import box, error, sep
 from utils.webhook_snapshot import WebhookSnapshot
@@ -85,7 +85,7 @@ class ClonePanel(AdminPanel):
     SERVER_PAIR = (('source', 'Source server', 'guild'), ('target', 'Destination server', 'guild'))
     CHANNEL_PAIR = (('source', 'Source channel', 'channel'), ('target', 'Destination channel', 'channel'))
     FIELDS = {
-        'server': SERVER_PAIR,
+        'server': (*SERVER_PAIR, ('emoji_base', 'Emoji base name', 'emoji_base')),
         'category': (*SERVER_PAIR, ('category', 'Source category name or ID', 'category'),
                      ('destination', 'Existing destination category', 'optional_channel'),
                      ('naming', 'File naming', 'naming')),
@@ -101,6 +101,7 @@ class ClonePanel(AdminPanel):
         ('Copy roles', 'noroles', True), ('Copy categories', 'nocategories', True),
         ('Copy channels', 'nochannels', True), ('Copy permissions', 'nopermissions', True),
         ('Copy media', 'messages', False), ('Copy webhooks and messages', 'webhooks', False),
+        ('Copy and rename custom emojis', 'emojis', False),
         ('Create duplicate channels', 'duplicates', False),
     )
 
@@ -171,6 +172,8 @@ class ClonePanel(AdminPanel):
                     if not value.isdigit() or not 1 <= int(value) <= 200:
                         raise ValueError('Use a number from 1 to 200.')
                     value = str(int(value))
+                elif kind == 'emoji_base':
+                    value = clone_emojis.emoji_base(value or clone_emojis.DEFAULT_EMOJI_BASE)
                 elif kind == 'category':
                     if not value or len(value) > 100:
                         raise ValueError('Enter the category name or ID.')
@@ -224,7 +227,8 @@ class ClonePanel(AdminPanel):
                 inputs = [(field, current.get(key, ''), False, kind in ('guild', 'channel', 'either', 'category'),
                            'Category name or ID' if kind == 'category' else
                            'Discord ID or channel link' if kind in ('guild', 'channel', 'either', 'optional_channel') else
-                           'prefix mode padding start extension' if kind == 'naming' else '20')
+                           'prefix mode padding start extension' if kind == 'naming' else
+                           clone_emojis.DEFAULT_EMOJI_BASE if kind == 'emoji_base' else '20')
                           for key, field, kind in fields]
 
                 async def saved(submission, values):
@@ -253,6 +257,12 @@ class ClonePanel(AdminPanel):
             opts = {}
             if action in ('server', 'category', 'webhooks'):
                 opts['options'] = current.get('options', '')
+            if action == 'server':
+                flags = opts['options'].split()
+                if 'emojis' in flags:
+                    flags.remove('emojis')
+                    flags.append('emojis=' + current.get('emoji_base', clone_emojis.DEFAULT_EMOJI_BASE))
+                    opts['options'] = ' '.join(flags)
             if action == 'category':
                 args.extend((current['category'], int(current['destination']) if current.get('destination') else None))
                 if current.get('naming'):
@@ -291,7 +301,7 @@ class ClonePanel(AdminPanel):
         extra = []
         if action in ('server', 'category'):
             choices = (self.SERVER_OPTIONS if action == 'server' else
-                       tuple(option for option in self.SERVER_OPTIONS if option[1] not in ('messages', 'nocategories')))
+                       tuple(option for option in self.SERVER_OPTIONS if option[1] not in ('messages', 'nocategories', 'emojis')))
             current_opts = set(settings.get('options', '').split())
             options = ui.Select(placeholder='Choose what to include', min_values=0, max_values=len(choices),
                                 options=[discord.SelectOption(label=name, value=key, default=default != (key in current_opts))
@@ -314,6 +324,9 @@ class ClonePanel(AdminPanel):
             if action in ('category', 'server') and 'duplicates' not in current_opts:
                 active.append('Skip duplicates')
             details.append('**Clone options**\n' + (' · '.join(active) or 'None'))
+            if action == 'server' and 'emojis' in current_opts:
+                base = settings.get('emoji_base', clone_emojis.DEFAULT_EMOJI_BASE)
+                details.append(f'**Emoji names**\n`{base}01` → `{base}02` *(preview)*')
 
         if action == 'webhooks':
             modes = {'all': 'All webhook messages', 'incoming-only': 'Mapped incoming messages only',
@@ -342,7 +355,7 @@ class ClonePanel(AdminPanel):
             examples = (media_filename(rename, n, '.mp4') for n in (0, 1))
             first, second = examples
             details.append(f'**Video rename**\n`{first}` → `{second}` *(preview)*')
-        other = [(key, title, kind) for key, title, kind in field_defs if key not in ('source', 'target', 'naming')]
+        other = [(key, title, kind) for key, title, kind in field_defs if key not in ('source', 'target', 'naming', 'emoji_base')]
         if other:
             values = [f'{title}: {display(key, kind)}' for key, title, kind in other if settings.get(key)]
             details.append('**Extra param**\n' + ('\n'.join(values) or
@@ -440,6 +453,7 @@ class Clone(commands.Cog):
                 PRIMARY KEY (owner_id, action)
             );
         """)
+        await db.conn.executescript(clone_emojis.EMOJI_MAP_SCHEMA)
         await db.conn.commit()
 
     async def load_clone_settings(self, owner_id, action):
@@ -468,16 +482,33 @@ class Clone(commands.Cog):
                                               '`clone paid <source server ID> <target server ID> <target channel 1 ID> <target channel 2 ID> [prefix mode padding start extension]`\n'
                                               '`clone stop <target server or channel ID>`\n'
                                               '`clone hide <server ID> [count]` · `clone unhide <server ID>`\n'
-                                              '-# Options: noroles, nocategories, nochannels, nopermissions, duplicates, messages, webhooks. '
+                                              '-# Options: noroles, nocategories, nochannels, nopermissions, duplicates, messages, webhooks, emojis[=base]. '
                                               'Rename modes: prefix, numbered, replace, suffix. Extensions: keep, mp4, mov, webm. Confirmation is required.')))
 
     @clone.command(name='server')
     @commands.is_owner()
     async def clone_server(self, ctx, source_id: int, target_id: int, *, options: str = ''):
-        selected = {item.lower() for item in options.split()}
-        if selected - {'noroles', 'nocategories', 'nochannels', 'nopermissions', 'duplicates', 'messages', 'webhooks'}:
-            return await ctx.send(view=error('Options: noroles, nocategories, nochannels, nopermissions, duplicates, messages, webhooks.'))
-        await self.confirm_clone(ctx, source_id, target_id, None, selected)
+        selected = set()
+        emoji_prefix = None
+        allowed = {'noroles', 'nocategories', 'nochannels', 'nopermissions', 'duplicates', 'messages', 'webhooks'}
+        for item in options.split():
+            key, separator, value = item.partition('=')
+            if key.lower() == 'emojis':
+                if emoji_prefix is not None:
+                    return await ctx.send(view=error('Choose one emoji base name.'))
+                try:
+                    emoji_prefix = clone_emojis.emoji_base(value if separator else clone_emojis.DEFAULT_EMOJI_BASE)
+                except ValueError as exc:
+                    return await ctx.send(view=error(str(exc)))
+            elif item.lower() in allowed:
+                selected.add(item.lower())
+            else:
+                return await ctx.send(view=error('Options: noroles, nocategories, nochannels, nopermissions, '
+                                                 'duplicates, messages, webhooks, emojis[=base].'))
+        await self.confirm_clone(ctx, source_id, target_id, None, selected, emoji_prefix=emoji_prefix)
+
+    async def copy_emojis(self, source, target, prefix, user_id, stop):
+        return await clone_emojis.copy_emojis(source, target, prefix, user_id, stop, timeout=self.media_timeout)
 
     @clone.command(name='category')
     @commands.is_owner()
@@ -537,7 +568,7 @@ class Clone(commands.Cog):
             return False
         return not history or (isinstance(source, discord.TextChannel) and isinstance(target, discord.TextChannel))
 
-    async def copy_webhooks(self, source, target, *, user_id=None, stop=None, history=False, include_unmapped=False):
+    async def copy_webhooks(self, source, target, *, user_id=None, stop=None, history=False, include_unmapped=False, emoji_map=None):
         # discord.py's Webhook model does not expose application_id. Project
         # the authenticated response to metadata without reading its token.
         raw = await source._state.http.channel_webhooks(source.id)
@@ -621,8 +652,12 @@ class Clone(commands.Cog):
                 async def resolve_replay_hook():
                     return await self.replay_webhook(target, existing)
 
+                if emoji_map is None:
+                    emoji_map = await clone_emojis.stored_emoji_map(getattr(source, 'guild', None),
+                                                                   getattr(target, 'guild', None))
                 await self.replay_webhook_messages(source, target, mapped, result, user_id=user_id, stop=stop,
-                                                   replay_hook=resolve_replay_hook if include_unmapped else None)
+                                                   replay_hook=resolve_replay_hook if include_unmapped else None,
+                                                   emoji_map=emoji_map)
         return result
 
     @staticmethod
@@ -654,7 +689,7 @@ class Clone(commands.Cog):
         existing[hook.id] = hook
         return hook
 
-    async def replay_webhook_messages(self, source, target, mapped, result, *, user_id=None, stop=None, replay_hook=None):
+    async def replay_webhook_messages(self, source, target, mapped, result, *, user_id=None, stop=None, replay_hook=None, emoji_map=None):
         def stopped():
             return stop is not None and stop.is_set()
 
@@ -689,7 +724,7 @@ class Clone(commands.Cog):
                 snapshot = None
                 try:
                     snapshot = await WebhookSnapshot.build(message, limit=limit, timeout=self.media_timeout,
-                                                           download=fetch_public)
+                                                           download=fetch_public, emoji_map=emoji_map)
                     if stopped():
                         break
                     if user_id is not None and not await self.webhook_access(
@@ -1243,11 +1278,15 @@ class Clone(commands.Cog):
             return False
         return True
 
-    async def confirm_clone(self, ctx, source_id, target_id, category_id, options=frozenset(), *, target_category_id=None, naming=None):
+    async def confirm_clone(self, ctx, source_id, target_id, category_id, options=frozenset(), *, target_category_id=None, naming=None,
+                            emoji_prefix=None):
         source, target = self.bot.get_guild(source_id), self.bot.get_guild(target_id)
         access_error = 'You and I need Manage Channels in both servers and Manage Roles in the destination.'
+        emoji_error = 'You and I need Manage Expressions in both servers to copy emojis.'
         if not await self.structure_access(source, target, ctx.author.id):
             return await ctx.send(view=error(access_error))
+        if emoji_prefix and not await clone_emojis.emoji_access(source, target, ctx.author.id):
+            return await ctx.send(view=error(emoji_error))
         lock = self.lock_for(target_id)
         if lock.locked():
             return await ctx.send(view=error('A clone is already running in that target server.'))
@@ -1272,8 +1311,20 @@ class Clone(commands.Cog):
                     if not await self.structure_access(source, target, interaction.user.id):
                         started = False
                         return await self.update_progress(progress, access_error)
+                    if emoji_prefix and not await clone_emojis.emoji_access(source, target, interaction.user.id):
+                        started = False
+                        return await self.update_progress(progress, emoji_error)
                     counts, problems, channels = await self.copy_structure(
                         source, target, category_id, options=options, target_category_id=target_category_id, stop=stop)
+                    copied_emojis = None
+                    if emoji_prefix and not stop.is_set():
+                        await self.update_progress(progress, '### Server Clone\nCopying custom emojis…')
+                        copied_emojis = await self.copy_emojis(source, target, emoji_prefix, interaction.user.id, stop)
+                    replay_emoji_map = {}
+                    if 'webhooks' in options and not stop.is_set():
+                        replay_emoji_map = await clone_emojis.stored_emoji_map(source, target)
+                        if copied_emojis is not None:
+                            replay_emoji_map.update(copied_emojis.mapping)
                     media_count = media_linked = media_failed = 0
                     media = category_id is not None or 'messages' in options
                     hook_results = WebhookCopy()
@@ -1290,7 +1341,8 @@ class Clone(commands.Cog):
                                 try:
                                     result = await self.copy_webhooks(source_channel, target_channel,
                                                                      user_id=interaction.user.id, stop=stop, history=text_channel,
-                                                                     include_unmapped=text_channel)
+                                                                     include_unmapped=text_channel,
+                                                                     emoji_map=replay_emoji_map)
                                 except (discord.HTTPException, asyncio.TimeoutError):
                                     hook_results.note('failed', 'Could not list channel webhooks')
                                 else:
@@ -1331,6 +1383,8 @@ class Clone(commands.Cog):
                     if media:
                         text += (f'\n**{media_count}** files uploaded · **{media_linked}** temporary links (not archived) '
                                  f'· **{media_failed}** transfers failed or awaiting verification.')
+                    if copied_emojis is not None:
+                        text += '\n### Emojis\n' + copied_emojis.summary()
                     if 'webhooks' in options:
                         text += '\n### Webhooks\n' + hook_results.summary()
                     if problems:
@@ -1357,6 +1411,9 @@ class Clone(commands.Cog):
             media_note += ' Options: ' + ', '.join(sorted(options)) + '.'
         if 'webhooks' in options:
             media_note += ' Incoming webhook profiles and webhook messages will be copied where permissions allow. Excluded profiles use Liability Replay for their messages. Check destination visibility.'
+        if emoji_prefix:
+            media_note += (f' Custom emojis will be copied with names such as `{emoji_prefix}01`. '
+                           'Previously copied emojis keep their names. Webhook history uses the new IDs.')
         if target_category_id is not None:
             media_note += f' Channels will go into target category `{target_category_id}`.'
         await send_confirm(ctx, f'Copy structure from **{name1}** to **{name2}**? Existing matching roles and channels will be reused.'
