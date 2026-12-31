@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 import os
 import tempfile
@@ -367,6 +368,58 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
         snapshot = await WebhookSnapshot.build(classic, limit=100, timeout=42, download=download)
         try:
             self.assertEqual(snapshot.options['embeds'][0].image.url, 'attachment://image.png')
+        finally:
+            snapshot.close()
+
+    async def test_webhook_embed_uploads_cdn_images_without_message_attachments(self):
+        from utils.webhook_snapshot import WebhookSnapshot
+        image = 'https://cdn.discordapp.com/attachments/1/20/graphic.png?ex=original'
+        thumbnail = 'https://cdn.discordapp.com/attachments/1/21/icon.gif?ex=original'
+        proxy = 'https://media.discordapp.net/attachments/1/21/icon.gif?ex=refreshed'
+        embed = discord.Embed.from_dict({
+            'image': {'url': image},
+            'thumbnail': {'url': thumbnail, 'proxy_url': proxy},
+        })
+        message = SimpleNamespace(attachments=[], author=None, flags=discord.MessageFlags(),
+                                  components=[], content='', embeds=[embed, discord.Embed().set_image(url=proxy)])
+        download = AsyncMock(side_effect=[b'png', ValueError('Expired URL'), b'GIF89a'])
+        snapshot = await WebhookSnapshot.build(message, limit=100, timeout=42, download=download)
+        try:
+            result, duplicate = snapshot.options['embeds']
+            self.assertEqual(result.image.url, 'attachment://graphic.png')
+            self.assertEqual(result.thumbnail.url, 'attachment://icon.gif')
+            self.assertEqual(duplicate.image.url, result.thumbnail.url)
+            self.assertEqual([(f.filename, f.fp.read()) for f in snapshot.files],
+                             [('graphic.png', b'png'), ('icon.gif', b'GIF89a')])
+            self.assertEqual([call.args[0] for call in download.await_args_list], [image, thumbnail, proxy])
+            self.assertEqual([call.kwargs['limit'] for call in download.await_args_list], [100, 97, 97])
+            self.assertFalse(snapshot.adjusted)
+            from discord.http import handle_message_parameters
+            with handle_message_parameters(embeds=snapshot.options['embeds'], files=snapshot.files) as params:
+                payload = json.loads(params.multipart[0]['value'])
+                self.assertEqual(payload['embeds'][0]['thumbnail']['url'], 'attachment://icon.gif')
+                self.assertEqual([file['filename'] for file in payload['attachments']], ['graphic.png', 'icon.gif'])
+        finally:
+            snapshot.close()
+
+    async def test_webhook_layout_uploads_standalone_cdn_thumbnail_and_gallery(self):
+        from utils.webhook_snapshot import WebhookSnapshot
+        image = 'https://cdn.discordapp.com/attachments/1/20/graphic.png?ex=original'
+        component = {'type': 17, 'components': [
+            {'type': 9, 'components': [{'type': 10, 'content': 'Diagram'}],
+             'accessory': {'type': 11, 'media': {'url': image}}},
+            {'type': 12, 'items': [{'media': {'url': image}, 'description': 'Diagram'}]},
+        ]}
+        message = SimpleNamespace(attachments=[], author=None, flags=discord.MessageFlags(components_v2=True),
+                                  components=[SimpleNamespace(to_dict=lambda: component)])
+        download = AsyncMock(return_value=b'png')
+        snapshot = await WebhookSnapshot.build(message, limit=100, timeout=42, download=download)
+        try:
+            section, gallery = snapshot.options['view'].to_components()[0]['components']
+            self.assertEqual(section['accessory']['media']['url'], 'attachment://graphic.png')
+            self.assertEqual(gallery['items'][0]['media']['url'], 'attachment://graphic.png')
+            self.assertEqual(gallery['items'][0]['description'], 'Diagram')
+            download.assert_awaited_once_with(image, limit=100, timeout_seconds=42)
         finally:
             snapshot.close()
 
