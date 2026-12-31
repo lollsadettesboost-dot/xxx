@@ -147,6 +147,7 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             sent = hook.send.await_args.kwargs
             self.assertEqual(sent['embeds'][0].to_dict(), embed.to_dict())
             self.assertEqual(sent['content'], 'Release @everyone')
+            self.assertFalse(sent.get('silent', False))
             self.assertFalse(sent['allowed_mentions'].everyone)
 
     async def test_webhook_layout_copies_v2_structure_without_forwarding_source_credentials(self):
