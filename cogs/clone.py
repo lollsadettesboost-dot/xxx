@@ -64,7 +64,7 @@ def media_urls(message):
     for item in message.attachments:
         add(item.url, item.filename, item.size)
     for item in message.embeds:
-        for media in (item.image, item.video):
+        for media in (item.image, item.video, getattr(item, 'thumbnail', None)):
             add(getattr(media, 'url', None))
     for url in URLS.findall(message.content or ''):
         add(url)
@@ -192,10 +192,68 @@ class ClonePanel(AdminPanel):
     def endpoint(cls, action, settings):
         required = {'guild', 'channel', 'either', 'category'}
         if action not in ('stop', 'hide', 'unhide') and settings.get('source') == settings.get('target'):
-            # Category + Videos can clone a category into a different server only,
-            # matching the existing structure clone confirmation contract.
-            return False
+            if action != 'category' or not settings.get('destination') or settings['destination'] == settings.get('category'):
+                return False
         return all(settings.get(k) for k, _, kind in cls.FIELDS[action] if kind in required)
+
+    async def browse_category(self, interaction, key):
+        if not await self.allowed(interaction):
+            return
+        current = await self.settings('category')
+        source = key == 'source'
+        title = 'Source' if source else 'Target'
+        category_key = 'category' if source else 'destination'
+
+        async def search(submission, values):
+            if not await self.allowed(submission):
+                return
+            try:
+                server_id = self.address(values[0].strip(), 'guild')
+            except ValueError as exc:
+                return await submission.response.send_message(str(exc), ephemeral=True)
+            await submission.response.defer()
+            guild = self.cog.bot.get_guild(int(server_id))
+            if not await self.cog.structure_member_access(guild, self.author_id, destination=not source):
+                return await submission.followup.send('Check server access and clone permissions.', ephemeral=True)
+            try:
+                channels = await guild.fetch_channels()
+            except (discord.HTTPException, asyncio.TimeoutError):
+                return await submission.followup.send('Could not load categories. Try again.', ephemeral=True)
+            query = values[1].strip().casefold()
+            matches = sorted((c for c in channels if c.type is discord.ChannelType.category and
+                              (query in c.name.casefold() or query == str(c.id))), key=lambda c: c.position)
+            if source and not matches:
+                return await submission.followup.send('No categories match. Try another name or ID.', ephemeral=True)
+            choices = [discord.SelectOption(label=c.name[:100], value=str(c.id), description=f'Category · {c.id}')
+                       for c in matches[:25 if source else 24]]
+            if not source:
+                choices.insert(0, discord.SelectOption(label='Match or create by source name', value='auto'))
+            menu = ui.Select(placeholder=f'Choose {title.lower()} category', options=choices)
+            back = ui.Button(label='Back')
+
+            async def select(i):
+                if not await self.allowed(i):
+                    return
+                selected = menu.values[0]
+                settings = await self.settings('category')
+                settings.update({key: server_id, category_key: '' if selected == 'auto' else selected})
+                await self.cog.save_clone_settings(self.author_id, 'category', settings)
+                await i.response.edit_message(view=await self.view())
+
+            async def cancel(i):
+                if await self.allowed(i):
+                    await i.response.edit_message(view=await self.view())
+
+            menu.callback = select
+            back.callback = cancel
+            await submission.edit_original_response(view=panel(
+                ui.TextDisplay(f'### {title} Category\nSelect a category. Search by name or ID to narrow the list.'),
+                row(menu), row(back), timeout=600))
+
+        await interaction.response.send_modal(TextModal(f'Clone · {title} Category', [
+            ('Server ID or channel link', current.get(key, ''), False, True),
+            ('Search categories by name or ID', '', False, False),
+        ], search))
 
     async def run(self, interaction, callback, *args, **kwargs):
         if not await self.allowed(interaction):
@@ -367,7 +425,7 @@ class ClonePanel(AdminPanel):
         if other:
             values = [f'{title}: {display(key, kind)}' for key, title, kind in other if settings.get(key)]
             details.append('**Extra param**\n' + ('\n'.join(values) or
-                           ('*Required — press Extra to set the source category.*' if action == 'category' else '*Optional.*')))
+                           ('*Required — press Source to choose the category.*' if action == 'category' else '*Optional.*')))
 
         controls = []
         for key, title in (('source', 'Source'), ('target', 'Target'), ('extra', 'Extra')):
@@ -375,7 +433,12 @@ class ClonePanel(AdminPanel):
                                                      else item[0] not in ('source', 'target'))]
             if fields:
                 button = ui.Button(label=title, style=discord.ButtonStyle.secondary)
-                button.callback = open_editor(f'Clone · {title}', fields)
+                if action == 'category' and key in ('source', 'target'):
+                    async def browse(i, side=key):
+                        await self.browse_category(i, side)
+                    button.callback = browse
+                else:
+                    button.callback = open_editor(f'Clone · {title}', fields)
                 controls.append(button)
         edit_button = ui.Button(label='Edit settings', style=discord.ButtonStyle.secondary)
         edit_button.callback = open_editor('Clone · Edit settings', field_defs)
@@ -537,7 +600,7 @@ class Clone(commands.Cog):
             category_id = int(category)
         else:
             source, target = self.bot.get_guild(source_id), self.bot.get_guild(target_id)
-            if not await self.structure_access(source, target, ctx.author.id):
+            if not await self.structure_access(source, target, ctx.author.id, same_server=target_category_id is not None):
                 return await ctx.send(view=error('You and I need Manage Channels in both servers and Manage Roles in the destination.'))
             try:
                 categories = await source.fetch_channels()
@@ -1316,26 +1379,34 @@ class Clone(commands.Cog):
                     failed += 1
         return copied, linked, failed, False
 
-    async def structure_access(self, source, target, user_id):
-        if source is None or target is None or source.id == target.id:
+    async def structure_member_access(self, guild, user_id, *, destination=False):
+        if guild is None or not guild.me:
             return False
         try:
-            for guild in (source, target):
-                actor = await guild.fetch_member(user_id)
-                if not guild.me or not all(member.guild_permissions.manage_channels for member in (actor, guild.me)):
-                    return False
-                if guild.id == target.id and not all(member.guild_permissions.manage_roles for member in (actor, guild.me)):
-                    return False
+            actor = await guild.fetch_member(user_id)
         except (discord.HTTPException, asyncio.TimeoutError):
             return False
-        return True
+        return all(member.guild_permissions.manage_channels and
+                   (not destination or member.guild_permissions.manage_roles) for member in (actor, guild.me))
+
+    async def structure_access(self, source, target, user_id, *, same_server=False):
+        if source is None or target is None:
+            return False
+        if source.id == target.id:
+            return same_server and await self.structure_member_access(target, user_id, destination=True)
+        return (await self.structure_member_access(source, user_id) and
+                await self.structure_member_access(target, user_id, destination=True))
 
     async def confirm_clone(self, ctx, source_id, target_id, category_id, options=frozenset(), *, target_category_id=None, naming=None,
                             emoji_prefix=None):
         source, target = self.bot.get_guild(source_id), self.bot.get_guild(target_id)
+        same_server = source is not None and target is not None and source.id == target.id
+        if same_server and category_id is not None and (target_category_id is None or target_category_id == category_id):
+            return await ctx.send(view=error('Choose a different, existing target category in this server.'))
+        allow_same_server = category_id is not None and target_category_id is not None
         access_error = 'You and I need Manage Channels in both servers and Manage Roles in the destination.'
         emoji_error = 'You and I need Manage Expressions in both servers to copy emojis.'
-        if not await self.structure_access(source, target, ctx.author.id):
+        if not await self.structure_access(source, target, ctx.author.id, same_server=allow_same_server):
             return await ctx.send(view=error(access_error))
         if emoji_prefix and not await clone_emojis.emoji_access(source, target, ctx.author.id):
             return await ctx.send(view=error(emoji_error))
@@ -1360,7 +1431,7 @@ class Clone(commands.Cog):
                     if progress is None:
                         started = False
                         return
-                    if not await self.structure_access(source, target, interaction.user.id):
+                    if not await self.structure_access(source, target, interaction.user.id, same_server=allow_same_server):
                         started = False
                         return await self.update_progress(progress, access_error)
                     if emoji_prefix and not await clone_emojis.emoji_access(source, target, interaction.user.id):
@@ -1473,6 +1544,9 @@ class Clone(commands.Cog):
 
     async def copy_structure(self, source, target, category_id=None, *, options=frozenset(), target_category_id=None, stop=None):
         """Copy roles and channels, failing closed on unmapped overwrites."""
+        same_server = source.id == target.id
+        if same_server and (category_id is None or target_category_id is None or category_id == target_category_id):
+            raise ValueError('Choose a different, existing target category in this server.')
         source_roles, target_roles = await asyncio.gather(source.fetch_roles(), target.fetch_roles())
         source_channels, target_channels = await asyncio.gather(source.fetch_channels(), target.fetch_channels())
         source_categories = [c for c in source_channels if c.type == discord.ChannelType.category]
@@ -1505,6 +1579,9 @@ class Clone(commands.Cog):
                 return counts, issues, mapped_channels
             if (role.id == source.id or
                     (category_id is not None and (role.id not in used_roles or 'nopermissions' in options))):
+                continue
+            if same_server:
+                mapped_roles[role.id] = role
                 continue
             if role.managed:
                 bot_id = bot_role_id(role)
