@@ -502,6 +502,54 @@ class CloneTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue({'Source', 'Target', 'Extra', 'Launch'} <= buttons.keys())
             self.assertFalse(buttons['Launch'].disabled)
 
+    async def test_category_source_picker_saves_category_by_id(self):
+        async with temporary_db():
+            actor = SimpleNamespace(id=9, guild_permissions=discord.Permissions(manage_channels=True))
+            cat = Channel(30, 'Exclusive', discord.ChannelType.category)
+            server = guild(1, [Role(1, '@everyone')], [cat, Channel(31, 'Excluded', discord.ChannelType.text, 30)])
+            server.name = 'Server'
+            server.me = actor
+            server.fetch_member = AsyncMock(return_value=actor)
+            bot = SimpleNamespace(is_owner=AsyncMock(return_value=True), get_guild=lambda _: server)
+            cog = Clone(bot)
+            await cog.cog_load()
+            ctx = SimpleNamespace(author=actor, guild=SimpleNamespace(id=1, name='Server'))
+            workspace = ClonePanel(ctx, cog, action='category')
+            panel = await workspace.view()
+            source = next(item for item in panel.walk_children() if getattr(item, 'label', None) == 'Source')
+            interaction = SimpleNamespace(user=actor, guild_id=1,
+                response=SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock(),
+                                         defer=AsyncMock()), edit_original_response=AsyncMock())
+            await source.callback(interaction)
+            modal = interaction.response.send_modal.await_args.args[0]
+            await modal._cb(interaction, ['100000000000001', 'excl'])
+            picker = interaction.edit_original_response.await_args.kwargs['view']
+            menu = next(item for item in picker.walk_children() if isinstance(item, discord.ui.Select))
+            self.assertEqual([(option.label, option.value) for option in menu.options], [('Exclusive', '30')])
+            with patch.object(discord.ui.Select, 'values', ['30']):
+                await menu.callback(interaction)
+            saved = await workspace.settings('category')
+            self.assertEqual((saved['source'], saved['category']), ('100000000000001', '30'))
+
+    async def test_same_server_category_requires_a_different_explicit_destination(self):
+        self.assertFalse(ClonePanel.endpoint('category', {'source': '1', 'target': '1', 'category': '30'}))
+        self.assertTrue(ClonePanel.endpoint('category', {'source': '1', 'target': '1',
+                                                          'category': '30', 'destination': '40'}))
+        self.assertFalse(ClonePanel.endpoint('category', {'source': '1', 'target': '1',
+                                                           'category': '30', 'destination': '30'}))
+        src = Channel(30, 'Source', discord.ChannelType.category)
+        dst = Channel(40, 'Destination', discord.ChannelType.category)
+        video = Channel(31, 'videos', discord.ChannelType.text, 30)
+        server = guild(1, [Role(1, '@everyone')], [src, dst, video])
+        server.create_text_channel.return_value = Channel(41, 'videos', discord.ChannelType.text, 40)
+        cog = Clone(None)
+        with self.assertRaises(ValueError):
+            await cog.copy_structure(server, server, 30, target_category_id=30)
+        server.create_text_channel.assert_not_awaited()
+        counts, issues, mapped = await cog.copy_structure(server, server, 30, target_category_id=40)
+        self.assertEqual((counts, issues, mapped), ([0, 0, 1], [], [(video, server.create_text_channel.return_value)]))
+        self.assertIs(server.create_text_channel.await_args.kwargs['category'], dst)
+
     async def test_copies_webhook_metadata_with_new_credentials_and_skips_followers(self):
         async with temporary_db():
             raw = [
